@@ -6,6 +6,8 @@
 > that does it: it lets a Nostr-aware app honour a guardian's schedule clause
 > for a paired dependant, without the rest of Kintrinsic.
 
+Needs: Linux (apt package) or Android apps built in Rust, or Node.js 22+ for the SDK. Nostr relays and Blossom servers; family Nostr keys sign the rules. No money, no platform account.
+
 Kintrinsic is a libre, self-hosted digital wardship system: a guardian grants
 scoped, revocable screen-time, app, content and comms permissions to a
 child's devices, signed with the family's own keys, enforced on-device, with

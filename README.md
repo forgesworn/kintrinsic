@@ -5,6 +5,8 @@ screen-time, app, content and comms permissions to a child's devices, signed
 with the family's own keys, enforced on-device, with no platform account in the
 middle.**
 
+**Needs:** Linux (apt package) or Android apps built in Rust, or Node.js 22+ for the SDK. Nostr relays and Blossom servers; family Nostr keys sign the rules. No money, no platform account.
+
 Kintrinsic is a companion-parenting tool, not a surveillance one. The guardian
 and ward see the same picture; every limit is transparent; the aim is to hand
 autonomy back over time, not to build a cage. The design principle is that we
