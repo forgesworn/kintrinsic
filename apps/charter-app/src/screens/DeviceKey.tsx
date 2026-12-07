@@ -1,7 +1,7 @@
 import { useState } from "react";
-import type { Child, Device, SignerState } from "../domain/types";
+import type { Child, Device } from "../domain/types";
 import { Button } from "../components/ui";
-import { allowlistNpubs, deviceNpub, localGuardianHex } from "./deviceKeys";
+import { allowlistNpubs, deviceNpub } from "./deviceKeys";
 
 // Display only: each ward device's own public key as an npub, so a guardian
 // running a private relay that admits gift wraps only for allowlisted
@@ -76,11 +76,11 @@ export default function DeviceKey({ device }: { device: Device }) {
   );
 }
 
-/** "Copy keys for a relay allowlist": the guardian's npub, then every paired
- *  device of this ward with a known key, one per line. */
-export function RelayAllowlistCopy({ child, signer }: { child: Child; signer: Pick<SignerState, "kind"> }) {
+/** "Copy keys for a relay allowlist": the guardian's npub (from the connected
+ *  signer, whichever kind), then every paired device of this ward with a known
+ *  key, one per line. */
+export function RelayAllowlistCopy({ child, guardianHex }: { child: Child; guardianHex: string | null }) {
   const [message, setMessage] = useState("");
-  const guardianHex = localGuardianHex(signer);
 
   return (
     <div className="stack" style={{ gap: 8 }}>
@@ -101,9 +101,9 @@ export function RelayAllowlistCopy({ child, signer }: { child: Child; signer: Pi
         Copy keys for a relay allowlist
       </Button>
       <p className="card-sub" style={{ margin: 0 }}>
-        Public keys only, one per line: {guardianHex ? "yours first, then " : ""}each paired device of{" "}
+        Public keys (npubs) only, one per line: {guardianHex ? "yours first, then " : ""}each paired device of{" "}
         {child.name}. Devices whose key isn’t known yet are left out.
-        {!guardianHex && " Your guardian key is held by your signer, so add it to the list yourself."}
+        {!guardianHex && " No signer is connected, so your guardian key isn’t included: connect one, or add it yourself."}
       </p>
       {message && (
         <p role="status" className="card-sub" style={{ margin: 0 }}>

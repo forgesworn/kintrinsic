@@ -1,3 +1,4 @@
+import { nip19 } from "nostr-tools";
 import { describe, expect, it } from "vitest";
 import { shortMachine, unclaimedDevices, UNCLAIMED_FRESH_MS } from "./unclaimedDevices";
 import type { Child } from "../domain/types";
@@ -209,8 +210,11 @@ describe("unclaimedDevices", () => {
 });
 
 describe("shortMachine", () => {
-  it("abbreviates a 64-hex key head-and-tail", () => {
-    expect(shortMachine(M1)).toBe(`${"a".repeat(8)}…${"a".repeat(8)}`);
+  it("abbreviates a 64-hex key as an npub, head-and-tail, never hex", () => {
+    const npub = nip19.npubEncode(M1);
+    expect(shortMachine(M1)).toBe(`${npub.slice(0, 12)}…${npub.slice(-8)}`);
+    expect(shortMachine(M1).startsWith("npub1")).toBe(true);
+    expect(shortMachine(M1)).not.toContain("aaaaaaaa");
   });
 
   it("leaves an already-short value alone", () => {

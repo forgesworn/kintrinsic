@@ -41,6 +41,7 @@
 // again mints a fresh one and the phone echoes it on its next heartbeat. The
 // recovery costs one more tap; the hole it closes cost a child's whole charter.
 
+import { shortNpub } from "../domain/npub";
 import type { Child } from "../domain/types";
 import type { DeviceStatus } from "../wire/status";
 
@@ -112,7 +113,8 @@ export function unclaimedDevices(
     .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
 }
 
-/** Short form for the prompt — a guardian matches a phone by the code it shows. */
+/** Short npub for the prompt: a guardian matches it against the npub on the
+ *  phone's About screen ("Public key for relay allowlists"). Never hex. */
 export function shortMachine(machine: string): string {
-  return machine.length <= 16 ? machine : `${machine.slice(0, 8)}…${machine.slice(-8)}`;
+  return shortNpub(machine);
 }

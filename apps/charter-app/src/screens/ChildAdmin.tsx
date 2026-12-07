@@ -72,7 +72,7 @@ function lastSeenLabel(lastSeenAt: number | undefined, now: number): string | nu
 /** The devices section: one row per device, then "Set up another device". */
 export function ChildDevices({ child }: { child: Child }) {
   const { sessions } = useLocalRoute();
-  const { state, deviceStatus } = useCharter();
+  const { guardianPubkey, deviceStatus } = useCharter();
   const now = Date.now();
   const hasDevices = child.devices.length > 0;
   const hasPaired = child.devices.some((d) => d.pairing === "paired");
@@ -127,7 +127,7 @@ export function ChildDevices({ child }: { child: Child }) {
       </Button>
       {hasPaired && (
         <div style={{ marginTop: 12 }}>
-          <RelayAllowlistCopy child={child} signer={state.signer} />
+          <RelayAllowlistCopy child={child} guardianHex={guardianPubkey} />
         </div>
       )}
     </div>

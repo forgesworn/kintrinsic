@@ -59,9 +59,9 @@ export function UnclaimedPhones() {
             {u.appVersionName ? ` It says it’s running Kintrinsic ${u.appVersionName}.` : ""}
           </div>
           <div className="card-sub" style={{ marginTop: 6 }}>
-            Its device code starts <code>{shortMachine(u.machine)}</code> — check
-            that against the code on the phone’s Kintrinsic screen before you say
-            whose it is.
+            Its public key is <code>{shortMachine(u.machine)}</code> — check that
+            against “Public key for relay allowlists (npub)” on the phone’s
+            Kintrinsic About screen before you say whose it is.
           </div>
           <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", gap: 8 }}>
             {children.map((c) => (

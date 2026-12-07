@@ -1,6 +1,5 @@
-import { getPublicKey, nip19 } from "nostr-tools";
-import type { Child, Device, SignerState } from "../domain/types";
-import { readGuardianKey } from "../signer/guardianKey";
+import { nip19 } from "nostr-tools";
+import type { Child, Device } from "../domain/types";
 import { isValidDevicePubkey } from "./offlineUnlock";
 
 // Every key here leaves as an npub (NIP-19), never hex: keys are stored as hex
@@ -26,13 +25,4 @@ export function allowlistNpubs(guardianHex: string | null, children: Pick<Child,
     }
   }
   return [...new Set(hexes)].map((hex) => nip19.npubEncode(hex));
-}
-
-/** The guardian's public key (hex) when this phone holds it, else null. A
- *  Signet or Heartwood signer keeps the key elsewhere, and a corrupt stored key
- *  must not be guessed at or minted over, so neither yields a key here. */
-export function localGuardianHex(signer: Pick<SignerState, "kind">): string | null {
-  if (signer.kind !== "local") return null;
-  const loaded = readGuardianKey();
-  return loaded.kind === "ok" ? getPublicKey(loaded.key) : null;
 }

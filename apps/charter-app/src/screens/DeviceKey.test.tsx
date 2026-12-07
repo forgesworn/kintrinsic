@@ -4,9 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPublicKey, nip19 } from "nostr-tools";
 import type { Child, Device } from "../domain/types";
 
-const guardian = vi.hoisted(() => ({ load: { kind: "absent" } as { kind: string; key?: Uint8Array } }));
-vi.mock("../signer/guardianKey", () => ({ readGuardianKey: () => guardian.load }));
-
 import DeviceKey, { RelayAllowlistCopy } from "./DeviceKey";
 import { allowlistNpubs, deviceNpub } from "./deviceKeys";
 
@@ -88,7 +85,6 @@ describe("device key UI", () => {
   beforeEach(() => {
     writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    guardian.load = { kind: "ok", key: GUARDIAN_SK };
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -126,7 +122,7 @@ describe("device key UI", () => {
 
   it("copies the guardian then each keyed device, one npub per line, with a count", async () => {
     const child = sam([device(), device({ id: "d2", devicePubkey: "mockpub_x" }), device({ id: "d3", devicePubkey: KEY2 })]);
-    render(<RelayAllowlistCopy child={child} signer={{ kind: "local" }} />);
+    render(<RelayAllowlistCopy child={child} guardianHex={GUARDIAN_HEX} />);
     await act(async () => button("Copy keys for a relay allowlist")!.click());
     const lines = (writeText.mock.calls[0][0] as string).split("\n");
     expect(lines).toHaveLength(3);
@@ -136,9 +132,9 @@ describe("device key UI", () => {
     expect(container.textContent).toContain("3 keys copied");
   });
 
-  it("leaves the guardian out when a remote signer holds the key, and says so", async () => {
-    render(<RelayAllowlistCopy child={sam([device()])} signer={{ kind: "signet" }} />);
-    expect(container.textContent).toContain("add it to the list yourself");
+  it("leaves the guardian out when no signer is connected, and says so", async () => {
+    render(<RelayAllowlistCopy child={sam([device()])} guardianHex={null} />);
+    expect(container.textContent).toContain("No signer is connected");
     await act(async () => button("Copy keys for a relay allowlist")!.click());
     expect(writeText).toHaveBeenCalledWith(DEVICE_NPUB);
     expect(container.textContent).toContain("1 key copied");

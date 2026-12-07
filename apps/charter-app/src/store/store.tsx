@@ -602,6 +602,9 @@ type DecisionSent =
 
 export interface CharterContextValue {
   state: CharterState;
+  /** The connected guardian signer's pubkey (hex), or null with none connected
+   *  (or the demo mock signer, which has no real key). */
+  guardianPubkey: string | null;
   /** The carrier's home-network route, read ONCE per poll here and shared by
    *  every screen (see `useLocalRoute`) — rows never poll the bridge. */
   localRoute: LocalRouteView;
@@ -3240,9 +3243,14 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [syncSigner],
   );
 
+  // Re-read on every SET_SIGNER (connect, pair, disconnect all dispatch one),
+  // so it follows the live signer held in the ref.
+  const guardianPubkey = state.signer.connected ? (signer.current?.guardianPubkey?.() ?? null) : null;
+
   const value = useMemo<CharterContextValue>(
     () => ({
       state,
+      guardianPubkey,
       localRoute: localRouteView,
       addChild,
       editChild,
@@ -3302,6 +3310,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     }),
     [
       state,
+      guardianPubkey,
       localRouteView,
       addChild,
       editChild,
