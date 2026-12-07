@@ -38,8 +38,8 @@ android {
         // reach back further than the ward app's minSdk 34.
         minSdk = 29
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.2.5"
+        versionCode = 29
+        versionName = "0.2.6"
     }
 
     signingConfigs {
