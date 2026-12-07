@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { shortNpub } from "../domain/npub";
 import { Banner, Button } from "../components/ui";
 import { useCharter } from "../store/store";
 import { guardianPubkeyHex } from "../signer/guardianKey";
@@ -94,10 +95,10 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
         // The v2 blob carries the household — install it and boot from it.
         const { importPersistedState } = await import("../store/store");
         importPersistedState(backup.stateJson);
-        setOk(`Restored guardian ${pk.slice(0, 8)}… and your family — reloading.`);
+        setOk(`Restored guardian ${shortNpub(pk)} and your family — reloading.`);
         setTimeout(() => window.location.reload(), 1500);
       } else {
-        setOk(`Restored guardian ${pk.slice(0, 8)}…. Your paired devices are back.`);
+        setOk(`Restored guardian ${shortNpub(pk)}. Your paired devices are back.`);
       }
       setRestoreBlob("");
       setPass("");

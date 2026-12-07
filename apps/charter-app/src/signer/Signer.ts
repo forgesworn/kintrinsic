@@ -182,6 +182,11 @@ export interface Signer {
   /** Current connection + auto-sign state (synchronous snapshot). */
   status(): SignerState;
 
+  /** The connected guardian's pubkey (hex), or null when not connected. For a
+   *  bunker this is NIP-46 `get_public_key`: the user key that signs every
+   *  seal, not the bunker's transport key. Optional: the mock has no real key. */
+  guardianPubkey?(): string | null;
+
   /** Pair a signer of the given kind. Resolves with the new state. */
   connect(kind: SignerKind): Promise<SignerState>;
 

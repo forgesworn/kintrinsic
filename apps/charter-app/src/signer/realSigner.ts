@@ -7,6 +7,7 @@
 // keys + a capture. So this orchestration — the load-bearing part — is fully
 // unit-tested without a live bunker or relay.
 
+import { shortNpub } from "../domain/npub";
 import type { NostrEvent } from "nostr-tools";
 import type { Policy, SignerKind, SignerState } from "../domain/types";
 import { appRulesToGrant, debUpdateToGrant, debuggingToGrant, giftToGrant, policyToClauses, updateToGrant } from "../wire/clause";
@@ -229,6 +230,10 @@ export class RealSigner implements Signer {
 
   status(): SignerState {
     return this.state;
+  }
+
+  guardianPubkey(): string | null {
+    return this.guardian?.pubkey ?? null;
   }
 
   async connect(kind: SignerKind): Promise<SignerState> {
@@ -897,7 +902,7 @@ export class RealSigner implements Signer {
       "clause",
       label
         ? `Disconnect ${label} — it stops following your rules`
-        : `Release device ${machinePubkey.slice(0, 8)}…`,
+        : `Release device ${shortNpub(machinePubkey)}`,
     );
     const wrap = await giftWrapRelease(machinePubkey, guardian, this.deps.now());
     await this.deps.publish(relays, wrap);
@@ -932,7 +937,7 @@ export class RealSigner implements Signer {
     if (newPin !== "" && !/^[0-9]{4,16}$/.test(newPin)) {
       throw new Error("A screen lock PIN is 4 to 16 digits, and nothing else.");
     }
-    const name = device.label ?? `device ${device.machine.slice(0, 8)}…`;
+    const name = device.label ?? `device ${shortNpub(device.machine)}`;
     await this.authorize(
       "clause",
       newPin === ""
@@ -988,7 +993,7 @@ export class RealSigner implements Signer {
     // Only a real 64-hex machine key is a deliverable target.
     if (!/^[0-9a-f]{64}$/.test(machinePubkey)) return { ok: true };
     if (!/^[0-9a-f]{32}$/.test(token)) return { ok: true };
-    await this.authorize("clause", `Connect to computer ${machinePubkey.slice(0, 8)}…`);
+    await this.authorize("clause", `Connect to computer ${shortNpub(machinePubkey)}`);
     const wrap = await giftWrapPairOffer(
       machinePubkey,
       token,
