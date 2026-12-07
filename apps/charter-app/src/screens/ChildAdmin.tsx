@@ -23,6 +23,7 @@ import Home from "./Home";
 import UnlockDevice from "./UnlockDevice";
 import DeviceBattery from "./DeviceBattery";
 import DeviceRelays from "./DeviceRelays";
+import DeviceKey, { RelayAllowlistCopy } from "./DeviceKey";
 import DeviceDebugging from "./DeviceDebugging";
 import DeviceScreenLock from "./DeviceScreenLock";
 import { screenLockSupport } from "../domain/screenLock";
@@ -71,9 +72,10 @@ function lastSeenLabel(lastSeenAt: number | undefined, now: number): string | nu
 /** The devices section: one row per device, then "Set up another device". */
 export function ChildDevices({ child }: { child: Child }) {
   const { sessions } = useLocalRoute();
-  const { deviceStatus } = useCharter();
+  const { state, deviceStatus } = useCharter();
   const now = Date.now();
   const hasDevices = child.devices.length > 0;
+  const hasPaired = child.devices.some((d) => d.pairing === "paired");
 
   return (
     <div>
@@ -123,6 +125,11 @@ export function ChildDevices({ child }: { child: Child }) {
       >
         {hasDevices ? "Set up another device" : "Set up a device"}
       </Button>
+      {hasPaired && (
+        <div style={{ marginTop: 12 }}>
+          <RelayAllowlistCopy child={child} signer={state.signer} />
+        </div>
+      )}
     </div>
   );
 }
@@ -681,6 +688,11 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
       {paired && (
         <div className="card device-section">
           <DeviceRelays child={child} device={device} />
+        </div>
+      )}
+      {paired && (
+        <div className="card device-section">
+          <DeviceKey device={device} />
         </div>
       )}
       {paired && device.platform === "android" && (

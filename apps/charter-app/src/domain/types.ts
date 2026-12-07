@@ -405,7 +405,7 @@ export interface Device {
   platform: "linux" | "android"; // charterd computer, or Kintrinsic-managed phone
   pairing: PairingState;
   pairedAt?: number; // epoch ms
-  devicePubkey?: string | null; // the DEVICE's own key — mock hex for now
+  devicePubkey?: string | null; // the DEVICE's own key, 64 lowercase hex (demo/seed devices carry a non-hex `mockpub_…`)
   lastSeenAt?: number; // epoch ms
   /**
    * The relays THIS pairing actually uses — set from the pair offer/accept at
