@@ -206,3 +206,22 @@ describe("Android problem reports", () => {
     ).toEqual(["usage access is off, so screen time isn't counted", "refused an update"]);
   });
 });
+
+describe("pairing floor refusals and unblockable home screens", () => {
+  it("counts refused rules, offers a resend, and is silent at zero", () => {
+    expect(deviceHealthNotes({ pairingFloorRefusals: 0 }).notes).toEqual([]);
+    const one = deviceHealthNotes({ pairingFloorRefusals: 1 }).notes[0];
+    expect(one.key).toBe("pairingFloorRefusals");
+    expect(one.text).toContain("refused one rule from you as signed before it was paired");
+    expect(one.text).toContain("Send rules again to this device");
+  });
+
+  it("names each app it cannot block through the guardian's own names", () => {
+    const names: Record<string, string> = { "com.example.home": "Home Launcher (com.example.home)" };
+    const { notes } = deviceHealthNotes({ unenforceableApps: ["com.example.home"] }, Date.now(), (p) => names[p] ?? p);
+    expect(notes[0].text).toContain("can't block Home Launcher (com.example.home): it is the phone's only home screen");
+    const two = deviceHealthNotes({ unenforceableApps: ["a.b", "c.d"] }).notes[0];
+    expect(two.text).toContain("can't block a.b and c.d: they are its home screens");
+    expect(deviceHealthNotes({ unenforceableApps: [] }).notes).toEqual([]);
+  });
+});
