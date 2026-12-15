@@ -509,20 +509,27 @@ fn unlock_panel_text(u: &UnlockState, now: Instant) -> LockText {
 /// journal is the only forensic trail for "why did the box shut down").
 /// `CHARTER_LOCK_DRYRUN=1` logs the action without executing it, so the panel
 /// can be exercised on a live desktop session.
+///
+/// For "Ask for more time" the result comes back on the returned channel
+/// (`true` only when `charter` accepted the ask), so the panel confirms only
+/// an ask that was actually sent.
 fn perform(
     action: Action,
     uid: Option<u32>,
     ask_time: Option<&str>,
     ask_minutes: u32,
     dry_run: bool,
-) {
+) -> Option<std::sync::mpsc::Receiver<bool>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let report = (action == Action::AskMoreTime).then_some(rx);
     if let Some(argv) = action_argv(action, uid, ask_time, ask_minutes) {
         eprintln!(
             "charter-lock: click -> {action:?} ({argv:?}){}",
             if dry_run { " [dry-run]" } else { "" }
         );
         if dry_run {
-            return;
+            let _ = tx.send(true);
+            return report;
         }
         // Fire-and-forget: never block the lock's event loop on the action
         // (terminate-user against a frozen session can wait out logind's stop
@@ -545,12 +552,34 @@ fn perform(
         {
             Ok(mut child) => {
                 std::thread::spawn(move || {
-                    let _ = child.wait();
+                    let ok = child.wait().is_ok_and(|s| s.success());
+                    let _ = tx.send(ok);
                 });
             }
-            Err(e) => eprintln!("charter-lock: action {argv:?} failed to spawn: {e}"),
+            Err(e) => {
+                eprintln!("charter-lock: action {argv:?} failed to spawn: {e}");
+                let _ = tx.send(false);
+            }
         }
+    } else {
+        let _ = tx.send(false);
     }
+    report
+}
+
+/// Shown while an ask is on its way to `charter`.
+const ASK_SENDING: &str = "Sending your ask…";
+/// Shown once `charter` accepted it.
+const ASK_SENT: &str = "Asked! Your guardian will see it shortly.";
+/// Shown when it was not accepted; the button comes back.
+const ASK_FAILED: &str = "That ask didn't go through. Try again, or pick another time.";
+
+/// Settle an ask on the panel: drop the sending (or an earlier failure)
+/// line and say how it went. Returns whether the ask button comes back.
+fn settle_ask(lines: &mut Vec<String>, accepted: bool) -> bool {
+    lines.retain(|l| l != ASK_SENDING && l != ASK_FAILED);
+    lines.push(if accepted { ASK_SENT } else { ASK_FAILED }.to_string());
+    !accepted
 }
 
 fn main() {
@@ -1033,6 +1062,8 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
         }
     }
     let mut last_tick = std::time::Instant::now();
+    // The outcome of an ask still being sent.
+    let mut ask_pending: Option<std::sync::mpsc::Receiver<bool>> = None;
     loop {
         while let Some(event) = conn.poll_for_event()? {
             match event {
@@ -1062,7 +1093,7 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                             paint(&canvas, true)?;
                             continue;
                         }
-                        perform(
+                        let report = perform(
                             action,
                             uid,
                             picker.time_arg(ask_sel.get()),
@@ -1070,11 +1101,12 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                             dry_run,
                         );
                         if action == Action::AskMoreTime {
-                            // One-shot: swap the primary for a confirmation
-                            // line so the child knows the ask is on its way.
+                            // Hide the button while it is sent; the outcome
+                            // (below) confirms it or brings the button back.
                             can_ask = false;
-                            text.lines
-                                .push("Asked! Your guardian will see it shortly.".into());
+                            ask_pending = report;
+                            text.lines.retain(|l| l != ASK_FAILED);
+                            text.lines.push(ASK_SENDING.into());
                             buttons =
                                 layout(dims.get().0, dims.get().1, text.lines.len() as u16, false);
                             canvas = compose(&text, &buttons);
@@ -1279,6 +1311,20 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
             }
         }
         seize_step(&conn, win, &mut grab)?;
+        let settled = match ask_pending.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(ok)) => Some(ok),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(false),
+            _ => None,
+        };
+        if let Some(ok) = settled {
+            ask_pending = None;
+            can_ask = settle_ask(&mut text.lines, ok);
+            if !unlock.as_ref().is_some_and(|u| u.active) && !recovery_notice {
+                buttons = layout(dims.get().0, dims.get().1, text.lines.len() as u16, can_ask);
+                canvas = compose(&text, &buttons);
+                paint(&canvas, true)?;
+            }
+        }
         if last_tick.elapsed() >= Duration::from_secs(1) {
             // While the unlock panel is up, recompose it each tick so the
             // rate-limit countdown ("wait Ns") ticks down live.
@@ -1329,6 +1375,28 @@ mod tests {
         // blank env is ignored, falls through to default
         let t = LockText::resolve(Some("   ".into()), None, None, &[]);
         assert_eq!(t.title, "Time's up for now");
+    }
+
+    #[test]
+    fn only_an_accepted_ask_is_confirmed_and_a_refused_one_can_be_retried() {
+        let mut lines = vec!["Time's up".to_string(), ASK_SENDING.to_string()];
+        assert!(settle_ask(&mut lines, false));
+        assert_eq!(lines, ["Time's up", ASK_FAILED]);
+        // A retry replaces the failure line rather than stacking it.
+        lines.push(ASK_SENDING.to_string());
+        assert!(!settle_ask(&mut lines, true));
+        assert_eq!(lines, ["Time's up", ASK_SENT]);
+    }
+
+    #[test]
+    fn a_failed_spawn_reports_the_ask_as_not_sent() {
+        // No CHARTER_LOCK_USER in a test run: the ask has no argv at all.
+        if std::env::var("CHARTER_LOCK_USER").is_ok() {
+            return;
+        }
+        let rx = perform(Action::AskMoreTime, Some(1001), None, 15, false).unwrap();
+        assert!(!rx.recv().unwrap());
+        assert!(perform(Action::NextAskTime, None, None, 15, false).is_none());
     }
 
     #[test]

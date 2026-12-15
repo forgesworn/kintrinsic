@@ -1100,6 +1100,8 @@ struct LockState {
     /// reason changes (a closed window, then a guardian's stand-down) must be
     /// replaced, or it keeps offering an ask that cannot help.
     proc_stood_down: bool,
+    /// The "Ask for more time" environment `proc` was spawned with.
+    proc_ask: Vec<(&'static str, String)>,
     /// Set when a running lock comes down (its session may have just died);
     /// cleared once the glass is confirmed on (or moved to) a live VT.
     vt_heal_pending: bool,
@@ -1410,14 +1412,17 @@ fn lock_reason_of(d: &ChildDecision) -> Option<charter_schedule::LockReason> {
 /// Whether the lock already running is the right one for this child now: the
 /// same child, and showing the same kind of wall. A stand-down card and an
 /// ordinary one differ (no ask, other words), so a flip either way replaces the
-/// running card; the freeze holds throughout.
+/// running card; the freeze holds throughout. So does a change to what its
+/// "Ask for more time" offers (a guardian added or removed a named time), or
+/// the ward would pick a choice that no longer exists.
 fn running_lock_is_current(
-    running_uid: u32,
-    running_stood_down: bool,
+    running: (u32, bool, &[(&'static str, String)]),
     uid: u32,
     stood_down: bool,
+    ask_env: &[(&'static str, String)],
 ) -> bool {
-    running_uid == uid && running_stood_down == stood_down
+    let (running_uid, running_stood_down, running_ask) = running;
+    running_uid == uid && running_stood_down == stood_down && running_ask == ask_env
 }
 
 /// The environment that turns on the lock panel's "Ask for more time", as
@@ -1567,8 +1572,21 @@ async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockS
     let lock_bin = ctx.lock_bin;
     let lock_infos = ctx.infos;
     let stood_down = is_stand_down(d);
+    let ask_env = lock_ask_env(
+        may_ask(ctx.paired, ctx.ask_uid, d.uid),
+        stood_down,
+        user_for_uid(passwd, d.uid).as_deref(),
+        ctx.asks.get(&d.uid),
+    );
     let already = match lock.proc.as_mut() {
-        Some((u, c)) if running_lock_is_current(*u, lock.proc_stood_down, d.uid, stood_down) => {
+        Some((u, c))
+            if running_lock_is_current(
+                (*u, lock.proc_stood_down, &lock.proc_ask),
+                d.uid,
+                stood_down,
+                &ask_env,
+            ) =>
+        {
             c.try_wait().map(|w| w.is_none()).unwrap_or(false)
         }
         _ => false,
@@ -1618,12 +1636,7 @@ async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockS
         // Never on a stand-down: no grant can lift it, so the button
         // would contradict "talk to them to come back on". The
         // guardian-code unlock below is a separate path and stays.
-        for (key, value) in lock_ask_env(
-            may_ask(ctx.paired, ctx.ask_uid, d.uid),
-            stood_down,
-            user_for_uid(passwd, d.uid).as_deref(),
-            ctx.asks.get(&d.uid),
-        ) {
+        for (key, value) in &ask_env {
             cmd.env(key, value);
         }
         // Offline guardian unlock (paired only): a FRESH per-lock
@@ -1670,6 +1683,7 @@ async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockS
             }
             lock.proc = Some((d.uid, child));
             lock.proc_stood_down = stood_down;
+            lock.proc_ask = ask_env;
             lock.holding = holding;
             return true;
         }
@@ -5001,13 +5015,56 @@ mod tests {
 
     #[test]
     fn a_running_lock_is_replaced_when_it_flips_to_or_from_a_stand_down() {
-        assert!(super::running_lock_is_current(1002, false, 1002, false));
-        assert!(super::running_lock_is_current(1002, true, 1002, true));
+        assert!(super::running_lock_is_current(
+            (1002, false, &[]),
+            1002,
+            false,
+            &[]
+        ));
+        assert!(super::running_lock_is_current(
+            (1002, true, &[]),
+            1002,
+            true,
+            &[]
+        ));
         // Schedule card up, then the stand-down lands (and the reverse).
-        assert!(!super::running_lock_is_current(1002, false, 1002, true));
-        assert!(!super::running_lock_is_current(1002, true, 1002, false));
+        assert!(!super::running_lock_is_current(
+            (1002, false, &[]),
+            1002,
+            true,
+            &[]
+        ));
+        assert!(!super::running_lock_is_current(
+            (1002, true, &[]),
+            1002,
+            false,
+            &[]
+        ));
         // Another child's lock is never this child's.
-        assert!(!super::running_lock_is_current(1003, false, 1002, false));
+        assert!(!super::running_lock_is_current(
+            (1003, false, &[]),
+            1002,
+            false,
+            &[]
+        ));
+        // A named time added or removed: the card's choices are refreshed.
+        let before = vec![("CHARTER_LOCK_ASK_TIMES", "free\tFree time".to_string())];
+        let after = vec![(
+            "CHARTER_LOCK_ASK_TIMES",
+            "free\tFree time\nhomework\tHomework".to_string(),
+        )];
+        assert!(super::running_lock_is_current(
+            (1002, false, &before),
+            1002,
+            false,
+            &before
+        ));
+        assert!(!super::running_lock_is_current(
+            (1002, false, &before),
+            1002,
+            false,
+            &after
+        ));
     }
 
     #[test]
