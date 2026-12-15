@@ -693,7 +693,7 @@ function vTime(){
     <p class="eyebrow">Your day</p>
     <h2 class="title">The rules</h2>
     <p class="lede">This is what has been agreed for this computer. Only a grown-up can change it.</p>
-    ${c.paired?`<div class="banner info" style="margin-top:14px"><span>These are the <b>fallback limits</b> kept on this computer. Rules your guardian sets from their phone take priority over them, so what you can actually use may differ — see <b>Today</b> for the real time left.</span></div>`:""}
+    ${c.paired&&c.guardianRules===false?`<div class="banner info" style="margin-top:14px"><span>These limits are in force: your guardian has not set time rules from their phone. If they do, theirs take priority.</span></div>`:c.paired&&c.guardianRules===true?`<div class="banner info" style="margin-top:14px"><span>Your guardian's rules from their phone are in force, so these <b>fallback limits</b> are not what you are kept to — see <b>Today</b> for the real time left.</span></div>`:c.paired?`<div class="banner info" style="margin-top:14px"><span>These are the <b>fallback limits</b> kept on this computer. Rules your guardian sets from their phone take priority over them, so what you can actually use may differ — see <b>Today</b> for the real time left.</span></div>`:""}
     <div class="card pad-lg" style="margin-top:26px">
       <div class="facts" style="margin-top:0;padding-top:0;border-top:0">
         <div class="fact"><div class="k">Screen allowed</div><div class="v">${esc(fmtWindow(c.wake,c.bedtime))}</div></div>
@@ -712,7 +712,7 @@ function vTime(){
   return `
     <p class="eyebrow">Screen time · ${esc(cap(c.user))}</p>
     <h2 class="title">Set the limits</h2>
-    <p class="lede">${c.paired?"These are this computer's <b>fallback limits</b>. This child is connected to a guardian, and rules set from their phone take priority over what you save here; <b>Today</b> shows what is actually being kept.":"Choose when the computer can be used, and how long each day. Changes take effect within seconds."}</p>
+    <p class="lede">${c.paired&&c.guardianRules===false?"These limits are <b>in force</b>: this child is connected to a guardian who has not set time rules from their phone. If they do, theirs take priority over what you save here.":c.paired&&c.guardianRules===true?"These are this computer's <b>fallback limits</b>. The guardian's rules from their phone are <b>in force</b> for this child, so what you save here applies only if they lift them; <b>Today</b> shows what is actually being kept.":c.paired?"These are this computer's <b>fallback limits</b>. This child is connected to a guardian, and rules set from their phone take priority over what you save here; <b>Today</b> shows what is actually being kept.":"Choose when the computer can be used, and how long each day. Changes take effect within seconds."}</p>
     <div class="card pad-lg stack" style="margin-top:26px">
       ${picker}
       <div>

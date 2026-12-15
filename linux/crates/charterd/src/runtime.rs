@@ -3708,6 +3708,8 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                             local_adjust_minutes: crate::local_adjust::AdjustRecord::load(*uid)
                                 .net_minutes_since(now - 24 * 3600),
                             paired,
+                            guardian_rules_in_force: pol.source
+                                == charter_spine::child_policy::PolicySource::Guardian,
                             paused_by_admin: false,
                             enforcement_gap_secs,
                             transport_unavailable,

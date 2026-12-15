@@ -249,7 +249,11 @@ fn handle_command(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>
             let bedtime = msg.get("bedtime").and_then(|v| v.as_str()).unwrap_or("");
             let daily = msg.get("daily").and_then(|v| v.as_u64()).unwrap_or(0);
             let paired = child_is_paired(user);
-            Some(run_limits(user, wake, bedtime, daily).map(|_| limits_saved_message(paired)))
+            let in_force = guardian_rules_in_force(user);
+            Some(
+                run_limits(user, wake, bedtime, daily)
+                    .map(|_| limits_saved_message(paired, in_force)),
+            )
         }
         "pair" => {
             let link = msg.get("link").and_then(|v| v.as_str()).unwrap_or("");
@@ -674,14 +678,42 @@ fn child_is_paired(user: &str) -> bool {
         .is_some_and(|v| v.get("subject").and_then(|s| s.as_str()).is_some())
 }
 
-/// What to tell the guardian after a save. For a child bound to a guardian,
-/// these device limits are the fallback: the guardian's own rules, once they
-/// have set any, are what is enforced, so "takes effect" would overpromise.
-fn limits_saved_message(paired: bool) -> &'static str {
-    if paired {
-        "Saved as this computer's fallback limits. Rules set from the guardian's phone take priority."
-    } else {
-        "Limits saved."
+/// Whether the guardian's own time rules govern this child now, as the
+/// daemon last published it (`guardianRulesInForce`). `None` when it has
+/// published nothing recent, or is too old to say.
+fn guardian_rules_in_force(user: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(format!("{STATE_DIR}/{user}.json")).ok()?;
+    rules_in_force_from_state(&text, unix_now())
+}
+
+fn rules_in_force_from_state(text: &str, now: i64) -> Option<bool> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let at = v.get("at").and_then(|x| x.as_i64())?;
+    if now.saturating_sub(at) > 120 {
+        return None;
+    }
+    v.get("guardianRulesInForce").and_then(|x| x.as_bool())
+}
+
+/// What to tell the guardian after a save. For a child bound to a guardian
+/// who has set time rules, these device limits are only the fallback; with
+/// none set yet they are in force until the guardian sets some. When the
+/// daemon has not said which, the save is called a fallback, the cautious
+/// reading.
+fn limits_saved_message(paired: bool, guardian_rules: Option<bool>) -> &'static str {
+    match (paired, guardian_rules) {
+        (false, _) => "Limits saved.",
+        (true, Some(false)) => {
+            "Limits saved, and in force: the guardian has not set time rules from their phone. \
+             If they do, theirs take priority."
+        }
+        (true, Some(true)) => {
+            "Saved as this computer's fallback limits. The guardian's rules from their phone \
+             are in force for this child and take priority."
+        }
+        (true, None) => {
+            "Saved as this computer's fallback limits. Rules set from the guardian's phone take priority."
+        }
     }
 }
 
@@ -950,6 +982,10 @@ fn read_children() -> Vec<Value> {
             "bedtime": bedtime,
             "daily": daily,
             "paired": subject.is_some(),
+            // Whether the guardian's own time rules govern this child now
+            // (null when the daemon has not said), so the page can say
+            // which limits are in force rather than guess.
+            "guardianRules": guardian_rules_in_force(user),
             "learningKhan": learning_khan,
             // The rule above is what was AGREED; this is what is actually
             // happening right now. Showing only the first is how the console
@@ -993,13 +1029,7 @@ fn current_username() -> Option<String> {
         .or_else(|| std::env::var("LOGNAME").ok())
         // USER/LOGNAME are the human name; PKEXEC_UID won't apply here (we run as
         // the user), so USER is the real answer.
-        .and_then(|v| {
-            if v.chars().all(|c| c.is_ascii_digit()) {
-                None
-            } else {
-                Some(v)
-            }
-        })
+        .filter(|v| !v.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn read_device_code() -> Option<String> {
@@ -1055,12 +1085,47 @@ fn qr_svg(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::limits_saved_message;
+    use super::{limits_saved_message, rules_in_force_from_state};
 
     #[test]
     fn a_paired_childs_save_is_called_a_fallback() {
-        assert!(limits_saved_message(true).contains("fallback"));
-        assert!(limits_saved_message(true).contains("take priority"));
-        assert_eq!(limits_saved_message(false), "Limits saved.");
+        assert!(limits_saved_message(true, None).contains("fallback"));
+        assert!(limits_saved_message(true, None).contains("take priority"));
+        assert_eq!(limits_saved_message(false, None), "Limits saved.");
+        assert_eq!(limits_saved_message(false, Some(true)), "Limits saved.");
+    }
+
+    /// The daemon says whether the guardian's rules are in force, so the
+    /// save says exactly which limits apply.
+    #[test]
+    fn the_save_says_which_limits_are_in_force() {
+        let governed = limits_saved_message(true, Some(true));
+        assert!(governed.contains("fallback") && governed.contains("are in force"));
+        let local = limits_saved_message(true, Some(false));
+        assert!(local.contains("in force") && !local.contains("fallback"));
+    }
+
+    #[test]
+    fn only_a_recent_state_says_whether_the_guardian_rules() {
+        let state = |at: i64, v: &str| format!(r#"{{"at":{at},"guardianRulesInForce":{v}}}"#);
+        assert_eq!(
+            rules_in_force_from_state(&state(1000, "true"), 1060),
+            Some(true)
+        );
+        assert_eq!(
+            rules_in_force_from_state(&state(1000, "false"), 1060),
+            Some(false)
+        );
+        assert_eq!(
+            rules_in_force_from_state(&state(1000, "true"), 2000),
+            None,
+            "stale"
+        );
+        assert_eq!(
+            rules_in_force_from_state(r#"{"at":1000}"#, 1060),
+            None,
+            "older daemon"
+        );
+        assert_eq!(rules_in_force_from_state("junk", 1060), None);
     }
 }
