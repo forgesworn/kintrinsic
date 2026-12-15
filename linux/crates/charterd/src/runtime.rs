@@ -1852,8 +1852,9 @@ async fn apply_child_decisions(
 /// re-read here from the `/proc` entry, never trusted from elsewhere), so root
 /// and every other user's processes are untouchable. The `blocked_by_uid` map
 /// is already filtered to managed, lockable children by the caller. SIGTERM is
-/// best-effort (a failed signal is never fatal). Returns the `(uid, pkg, pid)`
-/// terminations for the caller to log.
+/// best-effort (a failed signal is never fatal) and can be ignored, so the
+/// `(uid, pkg, pid)` it returns go to [`crate::term_watch::TermWatch`], which
+/// escalates to SIGKILL and reports a close only once the process is gone.
 /// NUL-split `/proc/<pid>/cmdline`. Empty when the process has gone or has no
 /// cmdline at all (kernel threads) — both of which must read as "no identity"
 /// rather than as an empty-string identity that matches every bare `pkg`.
@@ -2200,6 +2201,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // iteration to reach it saves regardless of cadence.
     let mut ledgers_saved_this_run = false;
     let mut lock = LockState::default();
+    let mut term_watch = crate::term_watch::TermWatch::default();
     let lock_bin =
         std::env::var("CHARTER_LOCK_BIN").unwrap_or_else(|_| "/usr/bin/charter-lock".into());
 
@@ -3832,6 +3834,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             // …and the site-app runtime lockdown, which needs the sweep even
             // when nothing is blocked: a child with educational windows in
             // force has Chromium demoted from browser to runtime.
+            let mut sigtermed = Vec::new();
             if !blocked_by_uid.is_empty() || !site_apps_by_uid.is_empty() {
                 let map = blocked_by_uid.clone();
                 let sites = site_apps_by_uid.clone();
@@ -3839,10 +3842,30 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                     tokio::task::spawn_blocking(move || terminate_blocked_processes(&map, &sites))
                         .await
                         .unwrap_or_default();
-                for (uid, pkg, pid) in acted {
-                    eprintln!(
-                        "charterd: per-app rule — terminated blocked {pkg} (pid {pid}) for uid {uid}"
-                    );
+                sigtermed = acted;
+            }
+            // Follow each SIGTERM through: killed if the sweep still finds it
+            // two ticks later, and reported closed only once it has gone.
+            let mut watch = std::mem::take(&mut term_watch);
+            let (events, watch) = tokio::task::spawn_blocking(move || {
+                let root = std::path::Path::new("/proc");
+                let events = watch.tick(root, &sigtermed, |f| {
+                    crate::proc_facts::kill_if_unchanged(root, f)
+                });
+                (events, watch)
+            })
+            .await
+            .unwrap_or_default();
+            term_watch = watch;
+            for ev in events {
+                match ev {
+                    crate::term_watch::TermEvent::Closed { uid, pkg, pid } => eprintln!(
+                        "charterd: per-app rule — closed blocked {pkg} (pid {pid}) for uid {uid}"
+                    ),
+                    crate::term_watch::TermEvent::Killed { uid, pkg, pid } => eprintln!(
+                        "charterd: per-app rule — blocked {pkg} (pid {pid}) for uid {uid} \
+                         ignored SIGTERM; sent SIGKILL"
+                    ),
                 }
             }
         } else {
