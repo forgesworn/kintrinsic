@@ -363,8 +363,91 @@ fn tz_is_valid(tz: &str) -> bool {
             .exists()
 }
 
+/// The guardian subject (hex) bound to `uid`'s account in `limits.d`, if any.
+pub fn subject_for_uid(
+    passwd: &str,
+    configs: &[(String, ChildConfig)],
+    uid: u32,
+) -> Option<String> {
+    let user = user_for_uid(passwd, uid)?;
+    configs
+        .iter()
+        .find(|(u, _)| *u == user)
+        .and_then(|(_, c)| c.subject.as_deref())
+        .map(str::to_lowercase)
+}
+
+/// The account bound to guardian subject `subject_hex`, if any.
+pub fn uid_for_subject(
+    passwd: &str,
+    configs: &[(String, ChildConfig)],
+    subject_hex: &str,
+) -> Option<u32> {
+    configs
+        .iter()
+        .find(|(_, c)| {
+            c.subject
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(subject_hex))
+        })
+        .and_then(|(u, _)| uid_for_user(passwd, u))
+}
+
+/// Whether a request from an account bound to `caller_subject` may be filed
+/// with the guardian paired for `pairing_subject`: the subject comes from the
+/// caller's own binding, never from whoever the pairing happens to be for.
+/// The error is written for the ward to read.
+pub fn check_ask_subject(
+    caller_subject: Option<&str>,
+    pairing_subject: &str,
+) -> Result<(), String> {
+    match caller_subject {
+        None => Err(
+            "This account isn't set up as a child of the paired guardian, so there is \
+                     no one to send this request to."
+                .into(),
+        ),
+        Some(s) if s.eq_ignore_ascii_case(pairing_subject) => Ok(()),
+        Some(_) => Err(
+            "This computer's guardian pairing is for another child, so a request \
+                        from this account can't be sent."
+                .into(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_request_takes_its_subject_from_the_callers_own_binding() {
+        use super::*;
+        let passwd = "sam:x:1001:1001::/nonexistent:/bin/sh\nkit:x:1002:1002::/nonexistent:/bin/sh\nann:x:1003:1003::/nonexistent:/bin/sh\n";
+        let a = "aa".repeat(32);
+        let b = "bb".repeat(32);
+        let cfg = |subject: Option<&str>| ChildConfig {
+            subject: subject.map(str::to_string),
+            ..Default::default()
+        };
+        let configs = vec![
+            ("sam".to_string(), cfg(Some(&a))),
+            ("kit".to_string(), cfg(Some(&b))),
+            ("ann".to_string(), cfg(None)),
+        ];
+        assert_eq!(
+            subject_for_uid(passwd, &configs, 1001).as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(subject_for_uid(passwd, &configs, 1003), None);
+        assert_eq!(subject_for_uid(passwd, &configs, 0), None);
+        assert_eq!(uid_for_subject(passwd, &configs, &b), Some(1002));
+        // Paired for sam: sam may ask; kit (another child) and ann (no
+        // binding) are refused rather than filed under sam's name.
+        assert!(check_ask_subject(subject_for_uid(passwd, &configs, 1001).as_deref(), &a).is_ok());
+        assert!(check_ask_subject(subject_for_uid(passwd, &configs, 1002).as_deref(), &a).is_err());
+        assert!(check_ask_subject(subject_for_uid(passwd, &configs, 1003).as_deref(), &a).is_err());
+        assert!(check_ask_subject(None, &a).is_err());
+    }
+
     use super::*;
 
     const HEX64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

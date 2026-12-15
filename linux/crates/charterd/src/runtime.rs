@@ -1442,6 +1442,18 @@ fn lock_ask_env(
     env
 }
 
+/// Whether `uid`'s lock may offer "Ask for more time": paired, and the
+/// pairing is bound to this ward.
+fn may_ask(paired: bool, bound: Option<u32>, uid: u32) -> bool {
+    paired && bound == Some(uid)
+}
+
+/// Which ward an approved extension credits: the uid recorded as asking when
+/// that is a lockable ward, else (an older record) the pairing's ward.
+fn credit_uid(recorded: Option<u32>, lockable: impl Fn(u32) -> bool, bound: u32) -> u32 {
+    recorded.filter(|u| lockable(*u)).unwrap_or(bound)
+}
+
 /// A guardian's stand-down is the one lock no ask can lift (the cap applies
 /// after every pool), so its card offers no "Ask for more time", in any time.
 fn is_stand_down(d: &ChildDecision) -> bool {
@@ -1492,6 +1504,9 @@ struct LockSpawnCtx<'a> {
     /// a child with no named time — the ask stays untyped, as before.
     asks: &'a std::collections::BTreeMap<u32, LockAsk>,
     paired: bool,
+    /// The ward the pairing is bound to: the only one offered "Ask for more
+    /// time" (another child's ask would reach the guardian in their name).
+    ask_uid: Option<u32>,
     /// `Some` (paired) → derive a per-lock challenge + expected code and hand
     /// both to `charter-lock`; `None` (device-only) → no offline unlock.
     ///
@@ -1589,7 +1604,7 @@ async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockS
         // would contradict "talk to them to come back on". The
         // guardian-code unlock below is a separate path and stays.
         for (key, value) in lock_ask_env(
-            ctx.paired,
+            may_ask(ctx.paired, ctx.ask_uid, d.uid),
             stood_down,
             user_for_uid(passwd, d.uid).as_deref(),
             ctx.asks.get(&d.uid),
@@ -2429,7 +2444,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // end of the match, so one line after "serving …" the name was gone and
     // every user surface (CLI, tray, the lock's ask) read "daemon unavailable"
     // while enforcement ran on, headless and silent.
-    let _dbus_conn = match serve(broker.clone(), time_left_snapshots.clone()).await {
+    let _dbus_conn = match serve(
+        broker.clone(),
+        time_left_snapshots.clone(),
+        brokered_subject_hex.clone(),
+        config.child_limits_dir.clone(),
+    )
+    .await
+    {
         Ok(conn) => {
             // The signal pump only exists when a broker emits request updates.
             if let (Some(b), Some(rx)) = (broker.clone(), signal_rx) {
@@ -2914,20 +2936,27 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             multi.set_stand_down(uid, stand_down);
         }
 
+        // The ward the pairing is for: the only one whose lock offers an ask.
+        let bound_ward_uid = brokered_subject_hex
+            .as_deref()
+            .and_then(|sh| crate::device_limits::uid_for_subject(&passwd, &configs, sh));
+
         // 1b) Apply any guardian-approved time.extend grants the broker enacted to
         //     the brokered child's LIVE ledger (so an extension actually extends/
         //     unlocks them, not just the D-Bus readout). Mapped subject -> uid via
         //     the child config that charter-pair bound; only drained once the uid
         //     resolves, so a not-yet-set-up child never loses an extension.
-        if let Some(uid) = brokered_subject_hex.as_deref().and_then(|sh| {
-            configs
-                .iter()
-                .find(|(_, c)| c.subject.as_deref() == Some(sh))
-                .and_then(|(u, _)| uid_for_user(&passwd, u))
-        }) {
+        if let Some(bound_uid) = bound_ward_uid {
             let pending =
                 std::mem::take(&mut *extension_inbox.lock().unwrap_or_else(|e| e.into_inner()));
             for p in pending {
+                // Credit whoever the request record says asked, not whoever
+                // the pairing is for.
+                let recorded = broker
+                    .as_ref()
+                    .and_then(|b| b.status(&p.req_id).into_iter().next())
+                    .and_then(|r| r.caller_uid);
+                let uid = credit_uid(recorded, |u| roster.is_lockable(u), bound_uid);
                 // A per-group grant (`bucket_id` set) credits that bucket's
                 // own pool; a TYPED grant (§Times, `time_id` set) credits that
                 // named time's own pool — never Free's, which would unlock
@@ -3767,6 +3796,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                     infos: &lock_infos,
                     asks: &lock_asks,
                     paired: broker.is_some(),
+                    ask_uid: bound_ward_uid,
                     unlock_conv_key: unlock_conv_key.as_deref(),
                 },
                 &roster,
@@ -4867,6 +4897,19 @@ mod tests {
         // The old gates still hold.
         assert!(env(false, false, Some("sam"), Some(&times)).is_empty());
         assert!(env(true, false, None, None).is_empty());
+    }
+
+    #[test]
+    fn only_the_bound_ward_is_offered_an_ask_and_the_asker_is_credited() {
+        use super::{credit_uid, may_ask};
+        assert!(may_ask(true, Some(1001), 1001));
+        assert!(!may_ask(true, Some(1001), 1002));
+        assert!(!may_ask(true, None, 1001));
+        assert!(!may_ask(false, Some(1001), 1001));
+        let lockable = |u: u32| u == 1001 || u == 1002;
+        assert_eq!(credit_uid(Some(1002), lockable, 1001), 1002);
+        assert_eq!(credit_uid(None, lockable, 1001), 1001);
+        assert_eq!(credit_uid(Some(0), lockable, 1001), 1001);
     }
 
     #[test]

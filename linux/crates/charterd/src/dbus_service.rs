@@ -196,6 +196,10 @@ pub async fn signal_pump(
 pub struct CharterInterface {
     broker: Option<Arc<RealBroker>>,
     snapshots: TimeLeftSnapshots,
+    /// The pairing's subject (hex); `None` when unpaired.
+    subject_hex: Option<String>,
+    /// `limits.d`, where each child's account is bound to a subject.
+    limits_dir: String,
 }
 
 impl CharterInterface {
@@ -325,6 +329,19 @@ impl CharterInterface {
         // refuses outright, having no managed tree to check the path against.
         let caller = caller_uid(conn, &hdr).await;
 
+        // The request is filed under the caller's OWN binding: an account
+        // bound to another child, or to none, is refused rather than sent,
+        // approved and credited in the paired child's name.
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let configs = crate::device_limits::load_child_configs(&self.limits_dir);
+        let caller_subject =
+            caller.and_then(|uid| crate::device_limits::subject_for_uid(&passwd, &configs, uid));
+        crate::device_limits::check_ask_subject(
+            caller_subject.as_deref(),
+            self.subject_hex.as_deref().unwrap_or_default(),
+        )
+        .map_err(zbus::fdo::Error::Failed)?;
+
         // §Times: a typed `time.extend` may only name a time this daemon
         // offers this caller right now — checked against the caller's own
         // snapshot (the same `TimesView.ask` their lock card and tray read)
@@ -346,7 +363,6 @@ impl CharterInterface {
                 zbus::fdo::Error::Failed("couldn't identify the requesting user".into())
             })?;
             // A caller may only admit paths under THEIR OWN managed tree.
-            let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
             let managed_root = home_for_uid(&passwd, uid).ok_or_else(|| {
                 zbus::fdo::Error::Failed("no home directory for the requesting user".into())
             })?;
@@ -500,8 +516,15 @@ impl CharterInterface {
 pub async fn serve(
     broker: Option<Arc<RealBroker>>,
     snapshots: TimeLeftSnapshots,
+    subject_hex: Option<String>,
+    limits_dir: String,
 ) -> zbus::Result<zbus::Connection> {
-    let iface = CharterInterface { broker, snapshots };
+    let iface = CharterInterface {
+        broker,
+        snapshots,
+        subject_hex,
+        limits_dir,
+    };
     zbus::connection::Builder::system()?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, iface)?
