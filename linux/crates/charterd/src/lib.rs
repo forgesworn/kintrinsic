@@ -26,6 +26,7 @@ pub mod dbus_surface;
 pub mod device_limits;
 pub mod enactors;
 pub mod enforcer_runtime;
+pub mod escape_sweep;
 pub mod exec_guard;
 #[cfg(feature = "real")]
 pub mod focus;
@@ -37,6 +38,7 @@ pub mod pair_commit;
 pub mod pair_listener;
 pub mod pair_token;
 pub mod pairing_setup;
+pub mod proc_facts;
 pub mod release_check;
 #[cfg(feature = "real")]
 pub mod runtime;

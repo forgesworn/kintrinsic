@@ -1012,6 +1012,8 @@ struct LockState {
     /// Display-manager restarts attempted for the CURRENT downed lock — see
     /// [`VT_HEAL_MAX_DM_RESTARTS`].
     vt_dm_restarts: u8,
+    /// Which escaped processes have already been named in the journal.
+    escape_log: crate::escape_sweep::LogOnce,
 }
 
 impl LockState {
@@ -1295,6 +1297,33 @@ struct LockSpawnCtx<'a> {
     unlock_conv_key: Option<&'a [u8; 32]>,
 }
 
+/// SIGKILL every process of a locked ward that runs outside their slice and
+/// that charterd did not start (see [`crate::escape_sweep`]), on the blocking
+/// pool. Each kill re-checks the process through a pidfd first.
+async fn kill_escapees(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
+    if locked.is_empty() {
+        return;
+    }
+    let locked = locked.to_vec();
+    let killed = tokio::task::spawn_blocking(move || {
+        let root = std::path::Path::new("/proc");
+        let warden = crate::escape_sweep::Warden::current();
+        crate::escape_sweep::sweep(root, &locked, &warden, |f| {
+            crate::proc_facts::kill_if_unchanged(root, f)
+        })
+    })
+    .await
+    .unwrap_or_default();
+    for (uid, name, pid) in killed {
+        if log.first(uid, &name) {
+            eprintln!(
+                "charterd: killed {name} (pid {pid}), run by locked uid {uid} outside their session; \
+                 further kills of it are not logged"
+            );
+        }
+    }
+}
+
 /// Apply each child's freeze/thaw to **their** app.slice, and show/kill the
 /// fullscreen lock for the active (foreground) child when they're locked —
 /// targeting that child's display so the lock draws on their session. `lock`
@@ -1311,6 +1340,15 @@ async fn apply_child_decisions(
     let lock_bin = ctx.lock_bin;
     let lock_infos = ctx.infos;
     let mut active_locked: Option<&ChildDecision> = None;
+    // Before any lock is spawned, and every locked tick after: nothing of a
+    // locked ward's may run outside their frozen slice (a cron job could
+    // otherwise close the lock or hold the input grab).
+    let locked_wards: Vec<u32> = decisions
+        .iter()
+        .filter(|d| d.locked && d.uid != 0 && roster.is_lockable(d.uid))
+        .map(|d| d.uid)
+        .collect();
+    kill_escapees(&locked_wards, &mut lock.escape_log).await;
     for d in decisions {
         // Defense-in-depth: only ever freeze/lock a charter-managed CHILD — never
         // the parent/admin/root/system (the policy list is already roster-filtered;
