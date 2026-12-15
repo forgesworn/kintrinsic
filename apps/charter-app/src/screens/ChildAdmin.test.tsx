@@ -62,6 +62,7 @@ function makeStore(children: Child[], extra: Record<string, unknown> = {}) {
     unpairDevice: vi.fn(async () => ({ outcome: "released" })),
     removeDevice: vi.fn(async () => ({ outcome: "released" })),
     retryRelease: vi.fn(async () => ({ outcome: "released" })),
+    resendRules: vi.fn(async () => ({ outcome: "sent", message: "Their rules went to Sam's laptop" })),
     reconnectDevice: vi.fn(),
     sendLinuxUpdate: vi.fn(async () => true),
     sendCharterUpdate: vi.fn(async () => true),
@@ -184,6 +185,23 @@ describe("child administration", () => {
         expect(s.unpairDevice).toHaveBeenCalledWith("c1", "d1");
         expect(window.location.hash).toBe("#/ward/c1/device/d1");
       }
+    });
+
+    it("says so when a paired device reports no rules while the child has some, and resends on demand", async () => {
+      const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
+      const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "unconstrained" } } });
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      expect(container.textContent).toContain("says it has no rules from you");
+      await clickAndSettle("Send rules again to Sam's laptop");
+      expect(s.resendRules).toHaveBeenCalledWith("c1", "Sam's laptop");
+      expect(container.textContent).toContain("Their rules went to Sam's laptop");
+    });
+
+    it("has no such note for a device that holds the rules", () => {
+      const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
+      const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "guardian" } } });
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      expect(container.textContent).not.toContain("says it has no rules from you");
     });
 
     it("shows a pending release with a way to try again", async () => {

@@ -112,6 +112,11 @@ export class MockSigner implements Signer {
     return { ok: true };
   }
 
+  async signClauses(_childId: string, policies: Policy[], detail: string): Promise<{ ok: true }[]> {
+    await this.authorize("clause", detail);
+    return policies.map(() => ({ ok: true as const }));
+  }
+
   // `url` is omitted deliberately: the mock signs nothing, so it has no use
   // for the download location. TypeScript allows an implementation to take
   // fewer parameters than its interface declares.

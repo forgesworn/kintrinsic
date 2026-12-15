@@ -213,6 +213,13 @@ export interface Signer {
   signClause(childId: string, policy: Policy): Promise<SignOutcome>;
 
   /**
+   * Send several of a child's policies under ONE confirmation, each reported
+   * on its own (`error` when that one did not go). Throws `SignerCancelled`
+   * when the guardian cancels.
+   */
+  signClauses(childId: string, policies: Policy[], detail: string): Promise<Array<SignOutcome | { error: unknown }>>;
+
+  /**
    * Publish each device its consolidated cross-device usage view
    * (USAGE_SYNC 31115 — B3 pooled budget). Optional: only signers with a real
    * publish path implement it; the store no-ops when absent.

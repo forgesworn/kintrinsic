@@ -3,6 +3,7 @@ import { Avatar, Banner, Button, Card, Pill, SectionLabel } from "../components/
 import { liveness, livenessChip } from "../domain/liveness";
 import { useLocalRoute } from "../carrier/useLocalRoute";
 import { appLockNote, deviceHealthNotes } from "../domain/deviceHealth";
+import { rulesMissingOnDevice } from "../domain/rulesMissing";
 import { deviceProblemLine } from "./deviceProblem";
 import type { Child, Device } from "../domain/types";
 import { wardPath, wardSettingsPath } from "../domain/wardRoute";
@@ -487,10 +488,25 @@ export function DevicePage({
 }
 
 function DeviceDetail({ child, device, onDone }: { child: Child; device: Device; onDone: () => void }) {
-  const { unpairDevice, removeDevice, retryRelease, reconnectDevice, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
+  const { unpairDevice, removeDevice, retryRelease, reconnectDevice, resendRules, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
     useCharter();
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [releasing, setReleasing] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendNote, setResendNote] = useState<string | null>(null);
+
+  async function sendRulesAgain() {
+    setResending(true);
+    setResendNote(null);
+    try {
+      const r = await resendRules(child.id, device.label);
+      setResendNote(r.outcome === "nothing" ? `${child.name} has no rules to send yet.` : r.message);
+    } catch (e) {
+      setResendNote(e instanceof Error ? e.message : "Couldn't send their rules.");
+    } finally {
+      setResending(false);
+    }
+  }
 
   // A release changes nothing until it is signed and sent: cancel leaves the
   // device as it was, failure marks it release pending (shown below).
@@ -653,6 +669,12 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
             </div>
           )}
           {updateArrived && <div className="card-sub">Updated ✓</div>}
+          {rulesMissingOnDevice(child, device, status) && (
+            <div className="card-sub" style={WARN} role="alert">
+              {device.label} says it has no rules from you, but {child.name} has rules here. Use
+              “Send rules again” below.
+            </div>
+          )}
           {healthNotes.length > 0 && healthStale && (
             <div className="card-sub" style={WARN}>
               This device hasn't reported in a while — the notes below may be out of date.
@@ -753,10 +775,25 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
       <Card className="device-section">
         {paired ? (
           <>
+            <Button
+              variant="secondary"
+              block
+              disabled={resending}
+              aria-label={`Send rules again to ${device.label}`}
+              onClick={() => void sendRulesAgain()}
+            >
+              {resending ? "Sending…" : "Send rules again"}
+            </Button>
+            {resendNote && (
+              <p className="card-sub" aria-live="polite" style={{ margin: "8px 0" }}>
+                {resendNote}
+              </p>
+            )}
             {!confirmingDisconnect && (
               <Button
                 variant="secondary"
                 block
+                style={{ marginTop: 8 }}
                 aria-label={`Disconnect ${device.label}`}
                 onClick={() => setConfirmingDisconnect(true)}
               >

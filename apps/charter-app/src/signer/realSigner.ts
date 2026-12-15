@@ -412,13 +412,43 @@ export class RealSigner implements Signer {
   }
 
   async signClause(childId: string, policy: Policy): Promise<SignOutcome> {
+    if (!this.guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    await this.authorize("clause", `Rule change for ${target.name ?? childId} (${policy.id})`);
+    return this.sendClause(childId, policy);
+  }
+
+  /**
+   * Send several of a child's policies under ONE confirmation (a resend of
+   * the standing rules to a newly paired device). Each is sent on its own and
+   * reported on its own: one that fails never hides or stops the others.
+   */
+  async signClauses(
+    childId: string,
+    policies: Policy[],
+    detail: string,
+  ): Promise<Array<SignOutcome | { error: unknown }>> {
+    if (!this.guardian) throw new Error("signer not connected");
+    if (!this.deps.resolveChild(childId)) throw new Error(`unknown child: ${childId}`);
+    await this.authorize("clause", detail);
+    const out: Array<SignOutcome | { error: unknown }> = [];
+    for (const policy of policies) {
+      try {
+        out.push(await this.sendClause(childId, policy));
+      } catch (error) {
+        out.push({ error });
+      }
+    }
+    return out;
+  }
+
+  private async sendClause(childId: string, policy: Policy): Promise<SignOutcome> {
     const guardian = this.guardian;
     if (!guardian) throw new Error("signer not connected");
     const target = this.deps.resolveChild(childId);
     if (!target) throw new Error(`unknown child: ${childId}`);
     const held = new SendBatch();
-
-    await this.authorize("clause", `Rule change for ${target.name ?? childId} (${policy.id})`);
 
     const issuedAt = this.nextIssuedAt();
     if (policy.scope.kind === "app") {

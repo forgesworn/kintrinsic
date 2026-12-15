@@ -47,6 +47,10 @@ export class DisconnectedSigner implements Signer {
     this.refuse();
   }
 
+  async signClauses(): Promise<never> {
+    this.refuse();
+  }
+
   async signUpdateClause(): Promise<never> {
     this.refuse();
   }

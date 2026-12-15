@@ -608,6 +608,11 @@ function failedOutcome(failed: Map<string, string>): ReleaseOutcome {
   return { outcome: "failed", message: [...new Set(failed.values())].join(" ") };
 }
 
+/** What became of "send their rules again". */
+export type ResendOutcome =
+  | { outcome: "nothing" }
+  | { outcome: "sent" | "queued" | "not-sent" | "cancelled"; message: string };
+
 export interface PendingSignature {
   action: "clause" | "decision";
   /** Present iff `action === "decision"` — which way the guardian's request
@@ -665,6 +670,9 @@ export interface CharterContextValue {
   ) => Device | undefined;
   /** Re-pair using the stored real key; undefined = no real key to reuse. */
   reconnectDevice: (childId: string, deviceId: string) => Device | undefined;
+  /** Send every standing rule of the child again, under one confirmation;
+   *  `to` names the device for the sheet and the log. */
+  resendRules: (childId: string, to: string) => Promise<ResendOutcome>;
   /**
    * Adopt a phone we have heard from but never recorded — the far side of a
    * split-brain pairing. Undefined if the key is malformed or already claimed.
@@ -1237,7 +1245,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // The phone has received NOTHING yet — park a resend of the child's
       // standing charter, released once the claim is committed (the device
       // is not in state until the next render; see ./resendOnClaim).
-      pendingResends.current.push({ childId, machine });
+      pendingResends.current.push({ childId, machine, label: device.label });
       return { ...device, pairing: "paired", pairedAt, devicePubkey: machine, relays: DEFAULT_RELAYS };
     },
     [addDevice, addActivity],
@@ -1269,6 +1277,9 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // and make a real pairing look like a failure (and invite a duplicate on
       // retry). Success is determined solely by the code parsing above.
       addActivity(childId, "enacted", `You connected ${device.label}`);
+      // It has received nothing yet: send the standing rules once it is in
+      // state (see ./resendOnClaim).
+      pendingResends.current.push({ childId, machine: devicePubkey, label: device.label });
       return { ...device, pairing: "paired", pairedAt, devicePubkey, relays: DEFAULT_RELAYS };
     },
     [addActivity],
@@ -1294,6 +1305,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         devicePubkey: key,
       });
       addActivity(childId, "enacted", `You reconnected ${device.label}`);
+      // A released device dropped every clause: send them again.
+      pendingResends.current.push({ childId, machine: key, label: device.label });
       return { ...device, pairing: "paired", pairedAt };
     },
     [addActivity],
@@ -2596,38 +2609,65 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [resolveChild, queuedDelivery],
   );
 
-  // Close the claim loop: a just-claimed phone has never been a target of any
-  // rule save, so the guardian's standing charter goes to it by itself the
-  // moment the claim is committed — instead of an instruction to re-save.
+  // Send a child's standing rules again, every policy under ONE
+  // confirmation. A newly paired device was never a target of any earlier
+  // save, so it has no clause until this runs. Logged either way.
+  const resendRules = useCallback(
+    async (childId: string, to: string): Promise<ResendOutcome> => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      const policies = child?.policies ?? [];
+      if (!child || policies.length === 0) return { outcome: "nothing" };
+      const blocked = clauseDeliveryPrecheck(
+        signer.current!.status().connected,
+        resolveChild(childId)?.devices.length ?? 0,
+      );
+      const retry = `use “Send rules again” on ${to} to retry`;
+      if (blocked) {
+        const message = `Their rules have not reached ${to}${undeliveredNote(blocked)}`;
+        addActivity(childId, "rule-changed", message);
+        return { outcome: "not-sent", message };
+      }
+      let results: Array<{ ok: true; wraps?: string[] } | { error: unknown }>;
+      try {
+        results = await signer.current!.signClauses(childId, policies, `Send ${child.name}'s rules to ${to}`);
+      } catch (err) {
+        if (err instanceof SignerCancelled) {
+          const message = `Their rules were not sent to ${to} — ${retry}`;
+          addActivity(childId, "rule-changed", message);
+          return { outcome: "cancelled", message };
+        }
+        results = policies.map(() => ({ error: err }));
+      }
+      const failed = results.filter((r): r is { error: unknown } => "error" in r);
+      if (failed.length === 0) {
+        const message = `Their rules went to ${to}`;
+        addActivity(childId, "rule-changed", message);
+        return { outcome: "sent", message };
+      }
+      const queued = failed.every((f) => f.error instanceof QueuedForHomeNetworkError);
+      const first = failed[0].error;
+      const why = queued
+        ? queuedDelivery(first as QueuedForHomeNetworkError).message
+        : first instanceof Error
+          ? first.message
+          : "Couldn't send them.";
+      const message = `Their rules have not all reached ${to}: ${why} If this lasts, ${retry}.`;
+      addActivity(childId, "rule-changed", message);
+      return { outcome: queued ? "queued" : "not-sent", message };
+    },
+    [resolveChild, addActivity, queuedDelivery],
+  );
+
+  // Close the pairing loop: a just-paired device has never been a target of
+  // any rule save, so the standing charter goes to it by itself the moment
+  // the device is committed — instead of an instruction to re-save.
   const pendingResends = useRef<PendingResend[]>([]);
   useEffect(() => {
     const ready = readyResends(pendingResends.current, state.children);
     if (ready.length === 0) return;
     pendingResends.current = pendingResends.current.filter((p) => !ready.includes(p));
-    for (const p of ready) {
-      const policies =
-        state.children.find((c) => c.id === p.childId)?.policies ?? [];
-      if (policies.length === 0) continue; // nothing to send is not a failure
-      void (async () => {
-        let allSent = true;
-        for (const policy of policies) {
-          try {
-            const d = await signClauseIfConnected(p.childId, policy);
-            if (d.outcome !== "sent") allSent = false;
-          } catch {
-            allSent = false;
-          }
-        }
-        addActivity(
-          p.childId,
-          "rule-changed",
-          allSent
-            ? "Their rules went to the new phone"
-            : "Their rules could not all reach the new phone — save them again to retry",
-        );
-      })();
-    }
-  }, [state.children, signClauseIfConnected, addActivity]);
+    for (const p of ready) void resendRules(p.childId, p.label ?? "the new phone");
+  }, [state.children, resendRules]);
 
   const setSchedule = useCallback(
     async (childId: string, scopeId: string, schedule: Schedule) => {
@@ -3397,6 +3437,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       claimDevice,
       unclaimed,
       reconnectDevice,
+      resendRules,
       deviceStatus,
       usageHistory,
       updateManifest,
@@ -3458,6 +3499,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       claimDevice,
       unclaimed,
       reconnectDevice,
+      resendRules,
       deviceStatus,
       usageHistory,
       updateManifest,
