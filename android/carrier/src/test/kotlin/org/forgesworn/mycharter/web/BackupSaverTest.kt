@@ -7,6 +7,8 @@ import org.junit.Test
 class BackupSaverTest {
     private val launched = mutableListOf<String>()
     private val written = mutableMapOf<String, ByteArray>()
+    private val discarded = mutableListOf<String>()
+    private var clock = 1_000L
 
     private fun saver(failWrite: Boolean = false) = BackupSaver<String>(
         launch = { launched += it },
@@ -14,7 +16,28 @@ class BackupSaverTest {
             if (failWrite) throw java.io.IOException("disk full")
             written[doc] = bytes.copyOf()
         },
+        discard = { discarded += it },
+        now = { clock },
     )
+
+    @Test fun aPickerThatNeverAnswersFailsInsteadOfStayingBusy() {
+        val s = saver()
+        s.begin("A", "a.txt")
+        assertEquals("busy", s.begin("B", "b.txt"))
+        clock += BackupSaver.PICK_TIMEOUT_MS
+        assertEquals("""{"phase":"failed","error":"The file picker didn't answer."}""", s.stateJson())
+        assertEquals("started", s.begin("B", "b.txt"))
+    }
+
+    @Test fun aLateAnswerAfterTheTimeoutWritesNothingAndRemovesTheEmptyFile() {
+        val s = saver()
+        s.begin("A", "a.txt")
+        clock += BackupSaver.PICK_TIMEOUT_MS
+        s.onPicked("doc1")
+        assertEquals(emptyMap<String, ByteArray>(), written)
+        assertEquals(listOf("doc1"), discarded)
+        assertEquals("""{"phase":"failed","error":"The file picker didn't answer."}""", s.stateJson())
+    }
 
     @Test fun savedOnlyOnceTheBytesAreWritten() {
         val s = saver()
@@ -55,6 +78,7 @@ class BackupSaverTest {
         s.onPicked("doc1")
         assertEquals("""{"phase":"idle","error":null}""", s.stateJson())
         assertEquals(emptyMap<String, ByteArray>(), written)
+        assertEquals(listOf("doc1"), discarded)
     }
 
     @Test fun theSuggestedNameIsAPlainFileName() {

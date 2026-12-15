@@ -44,20 +44,14 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
             backupSaver.onPicked(uri)
         }
-    private val backupSaver: BackupSaver<Uri> = BackupSaver(
-        launch = { name -> runOnUiThread { createBackupDoc.launch(name) } },
-        write = { uri, bytes ->
-            val out = contentResolver.openOutputStream(uri, "wt") ?: error("no output stream")
-            out.use {
-                it.write(bytes)
-                it.flush()
-            }
-        },
-    )
+    // One saver for the process: the picker's answer can reach a recreated
+    // activity (a rotation), and must still find the text it is for.
+    private val backupSaver: BackupSaver<Uri> by lazy { sharedBackupSaver(applicationContext) }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        live = java.lang.ref.WeakReference(this)
         webView = WebView(this)
         setContentView(webView)
 
@@ -244,7 +238,33 @@ class MainActivity : ComponentActivity() {
             else -> ""
         }
 
+    override fun onDestroy() {
+        if (live?.get() === this) live = null
+        super.onDestroy()
+    }
+
     companion object {
+        /** The activity on screen, which launches the backup picker. */
+        @Volatile private var live: java.lang.ref.WeakReference<MainActivity>? = null
+        private var backupSaverInstance: BackupSaver<Uri>? = null
+
+        @Synchronized
+        private fun sharedBackupSaver(app: android.content.Context): BackupSaver<Uri> =
+            backupSaverInstance ?: BackupSaver<Uri>(
+                launch = { name ->
+                    val a = live?.get() ?: error("no activity")
+                    a.runOnUiThread { a.createBackupDoc.launch(name) }
+                },
+                write = { uri, bytes ->
+                    val out = app.contentResolver.openOutputStream(uri, "wt") ?: error("no output stream")
+                    out.use {
+                        it.write(bytes)
+                        it.flush()
+                    }
+                },
+                discard = { uri -> android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri) },
+            ).also { backupSaverInstance = it }
+
         const val EXTRA_ROUTE = "route"
         const val ROUTE_APPROVALS = "approvals"
         /** The Activity feed — where an emergency-unlock alert lands. */
