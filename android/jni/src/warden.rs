@@ -44,12 +44,6 @@ pub type AndroidBroker = Broker<AndroidSystem, AndroidTransportFacade, OsEntropy
 /// suspend/resume must never credit as a burst (I14; runtime.rs:810-829).
 const MAX_TICK_ELAPSED_SECS: i64 = 300;
 
-/// Poll cursor lookback — matches the broker's 2-day rule (broker.rs:28-39,
-/// == the NIP-59 wrap-jitter bound): relay `since` filters must never
-/// permanently exclude a backdated wrap; reprocessing is idempotent (the
-/// per-(subject,kind) issuedAt floor).
-const POLL_LOOKBACK_SECS: u64 = 2 * 24 * 60 * 60;
-
 /// STATUS heartbeat: emit on displayable state change OR every 60s
 /// (status_emit.rs:60-76). Its absence is the guardian's wipe-detection tell.
 const STATUS_HEARTBEAT_SECS: u64 = 60;
@@ -563,6 +557,13 @@ pub struct Warden {
     /// Consecutive broker rounds that reached no relay at all — STATUS
     /// `relayUnreachablePolls` (absent while 0), charterd's counter.
     consecutive_unreachable: u32,
+    /// When this warden's own inbox read last covered its whole window
+    /// (`<base>/poll-cursor`, kept across restarts): the next `since` is
+    /// `nip59::poll_since` from it. Moves only on a complete read.
+    last_ok_poll: Option<u64>,
+    /// The poll window's state as last logged, `(incomplete, flooded
+    /// seconds)`, so a change is logged once rather than every round.
+    poll_window_logged: (bool, u32),
     /// A `clockSteppedBackFrom` stamp whose STATUS reached no relay, carried
     /// until one lands (`status_emit::clock_stepped_back_from`). Memory only:
     /// after a restart nothing is carried, and the guardian keeps its older,
@@ -818,6 +819,8 @@ impl Warden {
             debugging_open: None,
             debugging_memory: Mutex::new(DebuggingMemory::default()),
             consecutive_unreachable: 0,
+            last_ok_poll: load_poll_cursor(&base_for_seq),
+            poll_window_logged: (false, 0),
             status_step_undelivered: None,
             status_seq: charter_spine::status_emit::StatusSeq::resume(
                 load_status_seq(&base_for_seq),
@@ -1267,6 +1270,9 @@ impl Warden {
         self.battery_settings = None;
         self.paired_at = 0;
         self.pair_token = None;
+        // The next pairing reads its inbox from the full lookback.
+        self.last_ok_poll = None;
+        let _ = std::fs::remove_file(poll_cursor_path(&self.base));
         self.relay = None;
         self.broker = None;
         // A short grace so the ACK for a release that arrived over the link
@@ -3400,7 +3406,7 @@ impl Warden {
         match &self.relay {
             Some(r) => Ok((
                 r.clone(),
-                now.saturating_sub(POLL_LOOKBACK_SECS),
+                charter_transport::nip59::poll_since(now, self.last_ok_poll),
                 self.broker.clone(),
                 self.rt.clone(),
             )),
@@ -3540,6 +3546,37 @@ impl Warden {
         if let Some(from) = status.clock_stepped_back_from {
             self.status_step_undelivered = Some(from);
         }
+    }
+
+    /// This round's own inbox read: a complete one moves the cursor (kept
+    /// across restarts); an incomplete or failed one leaves it, so the
+    /// window is asked for again.
+    fn note_inbox_read(&mut self, now: u64, complete: bool) {
+        if !complete {
+            return;
+        }
+        self.last_ok_poll = Some(now);
+        if let Err(e) = store_poll_cursor(&self.base, now) {
+            eprintln!("charter: could not store the poll cursor ({:?})", e.kind());
+        }
+    }
+
+    /// Log the poll window's state when it changes: a window not read to the
+    /// end, or seconds a relay could not serve in full, may hide a rule.
+    fn note_poll_window(&mut self, incomplete: bool, flooded_seconds: u32) {
+        let now = (incomplete, flooded_seconds);
+        if now == self.poll_window_logged {
+            return;
+        }
+        self.poll_window_logged = now;
+        eprintln!(
+            "charter: relay window {}; {flooded_seconds} flooded second(s) owed",
+            if incomplete {
+                "not read to the end"
+            } else {
+                "read"
+            }
+        );
     }
 
     /// One relay round's reachability, for STATUS `relayUnreachablePolls`:
@@ -5577,6 +5614,32 @@ fn store_status_seq(base: &Path, seq: u64) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
+/// Where the last complete inbox read's time lives, beside `status-seq` in
+/// device-protected storage, so it reads before the first unlock.
+fn poll_cursor_path(base: &Path) -> PathBuf {
+    base.join("poll-cursor")
+}
+
+/// The stored last complete inbox read, or `None` when missing or
+/// unreadable (the next poll then looks back the full clause window).
+fn load_poll_cursor(base: &Path) -> Option<u64> {
+    std::fs::read_to_string(poll_cursor_path(base))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// Store the last complete inbox read atomically (temp, fsync, rename).
+fn store_poll_cursor(base: &Path, at: u64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = base.join("poll-cursor.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(at.to_string().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, poll_cursor_path(base))
+}
+
 /// Wall-clock unix milliseconds (0 if the clock reads before the epoch).
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -5852,15 +5915,16 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
         out.reason = format!("spool: {spool_sent} retried");
     }
 
-    // A guardian RELEASE wins over anything else this round — if the parent
-    // unpaired the device, we must stop enforcing, not process one more clause.
-    // Pull (unlocked), verify + apply (locked); on release, return immediately.
-    // The same query brings any SCREEN_LOCK_RESET, handled next (one query
-    // for both: each one fetches and opens every wrap in the window).
-    if let Ok(commands) = relay.poll_device_commands(since, now) {
-        if !commands.releases.is_empty() {
+    // ONE read of the inbox this round, resuming whatever a relay left
+    // unread last time. A guardian RELEASE wins over anything else in it — if
+    // the parent unpaired the device, we must stop enforcing, not process one
+    // more clause. Verify + apply (locked); on release, return immediately.
+    // Any SCREEN_LOCK_RESET in it is handled next.
+    let inbox = relay.poll_inbox(since, now);
+    if let Ok(read) = &inbox {
+        if !read.releases.is_empty() {
             if let Some(w) = guard(lock).as_mut() {
-                let (applied, detail) = w.try_apply_releases(&commands.releases, now);
+                let (applied, detail) = w.try_apply_releases(&read.releases, now);
                 if applied {
                     out.released = true;
                     out.reason = format!("released by guardian | {detail}");
@@ -5869,9 +5933,9 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
                 out.reason = detail;
             }
         }
-        if !commands.screen_lock_resets.is_empty() {
+        if !read.screen_lock_resets.is_empty() {
             if let Some(w) = guard(lock).as_mut() {
-                let detail = w.absorb_screen_lock_resets(&commands.screen_lock_resets, now);
+                let detail = w.absorb_screen_lock_resets(&read.screen_lock_resets, now);
                 if !detail.is_empty() {
                     out.reason = if out.reason.is_empty() {
                         detail
@@ -5882,10 +5946,14 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
             }
         }
     }
+    let (inbox_complete, inbox_flooded) = inbox
+        .as_ref()
+        .map(|r| (r.complete, r.flooded_seconds))
+        .unwrap_or((false, 0));
 
     // With a broker, ONE authoritative round pulls grants + clauses + curator
     // lists, verifies, stores, and enacts (the spine path — same as
-    // charterd). Without one (legacy/test), pull clause wraps directly.
+    // charterd). Without one (legacy/test), the inbox read's clauses.
     // The broker path does the pulling, verifying and storing itself, so there
     // is nothing left for `poll_absorb` to absorb — but its counts are the ONLY
     // honest answer to "did anything arrive?". Reporting the empty vec's zeros
@@ -5896,8 +5964,8 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
         broker_counts = rt.block_on(b.poll_once());
         Vec::new()
     } else {
-        match relay.poll_clauses(since, now) {
-            Ok(r) => r,
+        match inbox {
+            Ok(r) => r.clauses,
             Err(e) => {
                 // Offline is routine on a phone: keep enforcing from the
                 // cached clauses; report and retry next slow tick.
@@ -5930,6 +5998,13 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
                 // The legacy path leaves the counts at default (reached).
                 w.note_relay_health(broker_counts.relays_unreachable);
                 let (seen, accepted, due) = w.poll_absorb(received, now);
+                // After this round's clauses are filed, so a window is
+                // passed only once what it brought is in.
+                w.note_inbox_read(now, inbox_complete);
+                w.note_poll_window(
+                    !inbox_complete || broker_counts.window_incomplete,
+                    inbox_flooded.saturating_add(broker_counts.flooded_seconds),
+                );
                 // Exactly one of these is ever non-zero: the broker path leaves
                 // `received` empty, the legacy path leaves the broker counts at
                 // default. Summing keeps both honest without a second branch.
@@ -8419,6 +8494,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A relay that serves like the mock but says whether its window was read
+    /// to the end, as a paging relay that hit its ceiling would.
+    #[derive(Clone)]
+    struct WindowRelay {
+        inner: charter_sys::relay::MockRelayTransport,
+        complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl charter_sys::relay::RelayTransport for WindowRelay {
+        async fn publish(
+            &self,
+            relays: &[charter_sys::relay::RelayUrl],
+            ev: NostrEvent,
+        ) -> Vec<(
+            charter_sys::relay::RelayUrl,
+            charter_sys::relay::PublishOutcome,
+        )> {
+            self.inner.publish(relays, ev).await
+        }
+        async fn query(
+            &self,
+            relays: &[charter_sys::relay::RelayUrl],
+            filter: charter_sys::relay::Filter,
+        ) -> Result<Vec<NostrEvent>, charter_sys::relay::RelayIoError> {
+            self.inner.query(relays, filter).await
+        }
+        async fn query_window(
+            &self,
+            relays: &[charter_sys::relay::RelayUrl],
+            filter: charter_sys::relay::Filter,
+        ) -> Result<charter_sys::relay::WindowRead, charter_sys::relay::RelayIoError> {
+            Ok(charter_sys::relay::WindowRead {
+                events: self.inner.query(relays, filter).await?,
+                complete: self.complete.load(std::sync::atomic::Ordering::SeqCst),
+                flooded: Vec::new(),
+            })
+        }
+    }
+
+    /// The poll's `since` moves only past a window read to the end, for the
+    /// warden's own read and the broker's alike, and the warden's survives a
+    /// restart.
+    #[test]
+    fn the_poll_cursor_moves_only_on_a_complete_read_and_survives_a_restart() {
+        use charter_transport::nip59::{poll_since, CLAUSE_WRAP_MAX_AGE_SECS, MAX_JITTER_SECS};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        let t0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        w.pair(&uri, t0 - 100).unwrap();
+        let complete = std::sync::Arc::new(AtomicBool::new(false));
+        w.wire_test_relay(WindowRelay {
+            inner: charter_sys::relay::MockRelayTransport::new(),
+            complete: complete.clone(),
+        })
+        .unwrap();
+        let lock = Mutex::new(Some(w));
+        // The broker's cursor is on its own clock: wide while unread.
+        let broker_cursor = |lock: &Mutex<Option<Warden>>| {
+            let g = lock.lock().unwrap();
+            g.as_ref().unwrap().broker.as_ref().unwrap().cursor()
+        };
+        let wide = |c: u64| c + CLAUSE_WRAP_MAX_AGE_SECS < t0 + 3_600;
+
+        assert!(poll_once_locked(&lock, t0).polled);
+        {
+            let g = lock.lock().unwrap();
+            assert_eq!(g.as_ref().unwrap().last_ok_poll, None, "not read through");
+        }
+        assert!(
+            wide(broker_cursor(&lock)),
+            "the broker keeps the window too"
+        );
+        assert_eq!(load_poll_cursor(&base), None);
+
+        complete.store(true, Ordering::SeqCst);
+        assert!(poll_once_locked(&lock, t0 + 15).polled);
+        {
+            let g = lock.lock().unwrap();
+            assert_eq!(g.as_ref().unwrap().last_ok_poll, Some(t0 + 15));
+        }
+        assert!(!wide(broker_cursor(&lock)), "the broker moved on");
+        assert_eq!(load_poll_cursor(&base), Some(t0 + 15));
+
+        complete.store(false, Ordering::SeqCst);
+        assert!(poll_once_locked(&lock, t0 + 30).polled);
+        {
+            let g = lock.lock().unwrap();
+            assert_eq!(g.as_ref().unwrap().last_ok_poll, Some(t0 + 15), "held");
+        }
+
+        // A restart keeps it: the next read looks back the jitter window,
+        // not the whole clause lookback.
+        drop(lock);
+        let w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert_eq!(w2.last_ok_poll, Some(t0 + 15));
+        assert_eq!(
+            poll_since(t0 + 30, w2.last_ok_poll),
+            t0 + 30 - MAX_JITTER_SECS
+        );
+        drop(w2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// An emergency-call audit journaled while the relays are down is built
     /// once, like the break-glass one: however many rounds it waits, the link
     /// is offered one wrap and every relay retry is that same event.
@@ -9869,8 +10058,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A release, once applied, keeps living on the relay — the 48h poll
-    /// lookback (`POLL_LOOKBACK_SECS`) and the release's own 48h freshness
+    /// A release, once applied, keeps living on the relay — the poll
+    /// lookback (`nip59::poll_since`) and the release's own 48h freshness
     /// window mean it authenticates cleanly for up to two days. If the
     /// guardian re-pairs the SAME device to the SAME guardian within that
     /// window (exactly "disconnect, then set up again" — caught live
