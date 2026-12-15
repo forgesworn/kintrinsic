@@ -26,7 +26,7 @@ pub use clause::{
     GrantAppRules, GrantBuckets, GrantBudget, GrantSchedule, GrantScheduleWindow, ScheduleWindow,
     TimeModel, WeekStart, WeeklySchedule, APP_RULES_VERSION, BUCKETS_VERSION,
     BUCKETS_VERSION_WEEKLY, BUDGET_VERSION, CMDLINE_ID_PREFIX, MAX_BUCKET_WEEK_MINUTES,
-    MIN_CMDLINE_NEEDLE, SCHEDULE_VERSION, SITE_ID_PREFIX,
+    MIN_CMDLINE_NEEDLE, SCHEDULE_VERSION, SITE_ID_PREFIX, UNREADABLE_SCHEDULE_V,
 };
 pub use connections::{
     evaluate_connections, evaluate_connections_json, BluetoothAccess, ConnectionsPosture,

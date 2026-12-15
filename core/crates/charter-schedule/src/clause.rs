@@ -100,6 +100,12 @@ impl WeeklySchedule {
 /// implements. See [`GrantSchedule::is_supported_version`].
 pub const SCHEDULE_VERSION: u32 = 1;
 
+/// The `v` of a stand-in for a schedule clause that is present but cannot be
+/// read. No build implements it, so the stand-in evaluates as
+/// [`ScheduleStatus::Unparseable`](crate::ScheduleStatus) and no extension
+/// pool can hold the device open over a clause nobody can read.
+pub const UNREADABLE_SCHEDULE_V: u32 = u32::MAX;
+
 /// The runtime-canonical schedule clause (the device authority).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
