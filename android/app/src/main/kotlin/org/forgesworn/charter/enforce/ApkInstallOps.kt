@@ -206,7 +206,10 @@ class DpmApkInstallOps(
             // The clause's url first, then every canonical mirror the pin
             // implies — a dead named url must not strand a ward (2026-08-27).
             val sources = listOf(url) + UrlStager.contentAddressedFallbacks(pinnedApkSha)
-            when (stager.stageAny(sources, pinnedApkSha, apk)) {
+            // An archive already staged and still matching its pin (a retry
+            // after an install failure) is used as it is, not fetched again.
+            val staged = apk.isFile && sha256Of(apk) == pinnedApkSha.lowercase()
+            when (if (staged) UrlStager.StageResult.OK else stager.stageAny(sources, pinnedApkSha, apk)) {
                 UrlStager.StageResult.HASH_MISMATCH -> {
                     failure = "the download didn't match its checksum"
                     return CharterCore.InstallOutcome.TERMINAL
@@ -246,6 +249,8 @@ class DpmApkInstallOps(
             failure = verdict.failure
             Log.e(TAG, "install of ${item.packageName} refused: ${verdict.failure}")
         }
+        // A url download is kept only while it may yet be installed.
+        if (item.source == "url" && verdict.outcome == CharterCore.InstallOutcome.OK) apk.delete()
         return verdict.outcome
     }
 

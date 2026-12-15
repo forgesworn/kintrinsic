@@ -20,6 +20,8 @@ class UrlStagerTest {
     private lateinit var server: ServerSocket
     private lateinit var serverThread: Thread
     private lateinit var tmpDir: File
+    /** Every `Range: bytes=N-` the server was asked for. */
+    private val ranges = java.util.concurrent.CopyOnWriteArrayList<Int>()
     private val payload = ByteArray(300_000) { (it % 251).toByte() }
     private val payloadSha = MessageDigest.getInstance("SHA-256")
         .digest(payload)
@@ -37,11 +39,16 @@ class UrlStagerTest {
                         sock.use { s ->
                             val reader = s.getInputStream().bufferedReader()
                             val requestLine = reader.readLine() ?: return@use
-                            // Drain headers to the blank line.
+                            // Drain headers to the blank line, keeping any Range.
+                            var rangeFrom: Int? = null
                             while (true) {
                                 val l = reader.readLine() ?: break
                                 if (l.isEmpty()) break
+                                if (l.startsWith("Range: bytes=")) {
+                                    rangeFrom = l.removePrefix("Range: bytes=").substringBefore('-').toIntOrNull()
+                                }
                             }
+                            if (rangeFrom != null) ranges += rangeFrom
                             val out = s.getOutputStream()
                             val path = requestLine.split(" ").getOrNull(1) ?: ""
                             // A GitHub Release download 302s to its asset CDN;
@@ -61,6 +68,37 @@ class UrlStagerTest {
                                         "Content-Length: 0\r\n" +
                                         "Connection: close\r\n\r\n").toByteArray(),
                                 )
+                            } else if (path == "/cut") {
+                                // Declares the whole, sends half, hangs up.
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                                out.write(payload, 0, payload.size / 2)
+                            } else if (path == "/slow") {
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                                out.write(payload, 0, 1000)
+                                out.flush()
+                                Thread.sleep(1500)
+                                runCatching { out.write(payload, 1000, payload.size - 1000) }
+                            } else if (path == "/ranged" && rangeFrom != null) {
+                                val from = rangeFrom!!
+                                out.write(
+                                    ("HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Range: bytes $from-${payload.size - 1}/${payload.size}\r\n" +
+                                        "Content-Length: ${payload.size - from}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                                out.write(payload, from, payload.size - from)
+                            } else if (path == "/ranged") {
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                                out.write(payload)
                             } else if (path == "/nolength") {
                                 // No Content-Length: only the streaming cap can stop it.
                                 out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray())
@@ -322,5 +360,34 @@ class UrlStagerTest {
         val r = UrlStager().stageAny(listOf(url("/nolength"), url("/apk")), payloadSha, dest, maxBytes = 1_000)
         assertEquals(UrlStager.StageResult.HASH_MISMATCH, r)
         assertFalse(dest.exists())
+    }
+
+    // --- resume and deadline: a slow link still gets there ---
+
+    @Test
+    fun aCutDownloadResumesFromWhereItStopped() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        val cut = UrlStager().stage(url("/cut"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.NETWORK, cut)
+        val part = File(tmpDir, "org.forgesworn.charter.apk.part")
+        assertEquals(payload.size / 2L, part.length())
+        val r = UrlStager().stage(url("/ranged"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.OK, r)
+        assertEquals(listOf(payload.size / 2), ranges.toList())
+        assertArrayEquals(payload, dest.readBytes())
+        assertFalse(part.exists())
+    }
+
+    @Test
+    fun aRunOutOfTimeStopsAndKeepsWhatItHas() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        val r = UrlStager(redirectSchemes = setOf("http"), deadlineMs = 300)
+            .stageAny(listOf(url("/slow")), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.NETWORK, r)
+        assertFalse(dest.exists())
+        assertTrue(File(tmpDir, "org.forgesworn.charter.apk.part").length() >= 1000)
+        // The next run picks up the rest.
+        assertEquals(UrlStager.StageResult.OK, UrlStager().stage(url("/ranged"), payloadSha, dest))
+        assertArrayEquals(payload, dest.readBytes())
     }
 }

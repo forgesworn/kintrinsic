@@ -21,6 +21,10 @@ class UrlStager(
      * reach a loopback http server.
      */
     private val redirectSchemes: Set<String> = setOf("https"),
+    /** How long one staging run may take in all, across every source. Past it
+     *  the download stops as a network failure, keeping what it has, and the
+     *  next run resumes from there. */
+    private val deadlineMs: Long = DEFAULT_DEADLINE_MS,
 ) {
 
     enum class StageResult {
@@ -55,8 +59,9 @@ class UrlStager(
     ): StageResult {
         var sawNetwork = false
         var sawMismatch = false
+        val deadline = System.nanoTime() + deadlineMs * 1_000_000
         for (url in urls.distinct()) {
-            when (stage(url, expectedSha256, dest, maxBytes)) {
+            when (stage(url, expectedSha256, dest, maxBytes, deadline)) {
                 StageResult.OK -> return StageResult.OK
                 StageResult.HASH_MISMATCH -> sawMismatch = true
                 StageResult.NETWORK -> sawNetwork = true
@@ -77,6 +82,7 @@ class UrlStager(
         expectedSha256: String,
         dest: File,
         maxBytes: Long = DEFAULT_MAX_BYTES,
+        deadlineNanos: Long = System.nanoTime() + deadlineMs * 1_000_000,
     ): StageResult {
         // A non-absolute destination can never be written to: an Android
         // process's working directory is `/`. Catch it HERE with a distinct
@@ -91,22 +97,50 @@ class UrlStager(
             Log.e(TAG, "stage $url: cannot create staging dir ${parent.path}")
             return StageResult.NETWORK
         }
+        // A download cut short (a network drop, the deadline, a killed
+        // process) leaves its bytes in `.part`, and the next run asks only for
+        // the rest. The archive is content-addressed, so any source's rest
+        // will do; the whole is still hashed before it is used.
         val tmp = File(parent, dest.name + ".part")
+        var have = if (tmp.isFile) tmp.length() else 0L
+        if (have > maxBytes) {
+            tmp.delete()
+            have = 0L
+        }
         var conn: HttpURLConnection? = null
         try {
-            conn = openFollowing(url) ?: return StageResult.NETWORK
+            conn = openFollowing(url, have) ?: return StageResult.NETWORK
+            val resumed = have > 0 && conn.responseCode == 206 &&
+                conn.getHeaderField("Content-Range")?.startsWith("bytes $have-") == true
+            if (!resumed) have = 0L
             val declared = conn.contentLengthLong
-            if (declared > maxBytes) {
-                Log.e(TAG, "stage $url: declares $declared bytes, over the $maxBytes cap")
+            if (declared >= 0 && have + declared > maxBytes) {
+                Log.e(TAG, "stage $url: declares ${have + declared} bytes, over the $maxBytes cap")
+                tmp.delete()
                 return StageResult.HASH_MISMATCH
             }
             val digest = MessageDigest.getInstance("SHA-256")
-            var total = 0L
-            var overCap = false
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { out ->
+            if (resumed) {
+                tmp.inputStream().use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
+            }
+            var total = have
+            var overCap = false
+            var outOfTime = false
+            conn.inputStream.use { input ->
+                java.io.FileOutputStream(tmp, resumed).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        if (System.nanoTime() > deadlineNanos) {
+                            outOfTime = true
+                            break
+                        }
                         val n = input.read(buf)
                         if (n < 0) break
                         total += n
@@ -124,6 +158,15 @@ class UrlStager(
                 tmp.delete()
                 return StageResult.HASH_MISMATCH
             }
+            if (outOfTime) {
+                Log.w(TAG, "stage $url: out of time at $total bytes; resuming next run")
+                return StageResult.NETWORK
+            }
+            if (declared >= 0 && total < have + declared) {
+                // Cut short of what it declared: a dropped link, not wrong bytes.
+                Log.w(TAG, "stage $url: cut off at $total of ${have + declared} bytes; resuming next run")
+                return StageResult.NETWORK
+            }
             val got = digest.digest().joinToString("") { "%02x".format(it) }
             if (got != expectedSha256.lowercase()) {
                 Log.e(TAG, "stage $url: sha256 $got != pinned $expectedSha256")
@@ -139,8 +182,8 @@ class UrlStager(
             }
             return StageResult.OK
         } catch (t: Exception) {
+            // Kept for the next run to resume.
             Log.w(TAG, "stage $url: ${t.javaClass.simpleName}: ${t.message}")
-            tmp.delete()
             return StageResult.NETWORK
         } finally {
             conn?.disconnect()
@@ -157,13 +200,14 @@ class UrlStager(
      * whoever serves them; each hop must still land on an allowed scheme.
      * Returns a connection answering 200, or null (logged) for anything else.
      */
-    private fun openFollowing(url: String): HttpURLConnection? {
+    private fun openFollowing(url: String, from: Long = 0L): HttpURLConnection? {
         var current = URL(url)
         for (hop in 0..MAX_REDIRECTS) {
             val conn = (current.openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
+                if (from > 0) setRequestProperty("Range", "bytes=$from-")
             }
             val code = try {
                 conn.responseCode
@@ -171,7 +215,7 @@ class UrlStager(
                 conn.disconnect()
                 throw t
             }
-            if (code == 200) return conn
+            if (code == 200 || (code == 206 && from > 0)) return conn
             val location = conn.getHeaderField("Location")
             conn.disconnect()
             if (code !in REDIRECT_CODES) {
@@ -200,6 +244,10 @@ class UrlStager(
         private const val TAG = "UrlStager"
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 60_000
+
+        /** The whole-run budget: well inside a poll's life, and long enough
+         *  for most of an update on a slow link; the rest resumes next run. */
+        const val DEFAULT_DEADLINE_MS: Long = 8 * 60_000L
 
         /**
          * The download cap when the caller has no signed size to hold the

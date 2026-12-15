@@ -249,6 +249,10 @@ fn any_enforceable(stored: &[u16]) -> bool {
         .any(|k| stored.contains(&k.store_key()))
 }
 
+/// How long a url update the platform refused for good waits before it is
+/// tried again: the same six hours the Linux warden keeps.
+const TERMINAL_RETRY_SECS: u64 = 6 * 3600;
+
 /// The lock reason while usage access is off on a metered ward.
 pub(crate) const USAGE_ACCESS_REASON: &str = "usage-access";
 /// How long usage access may be off on a metered ward before the lock stands
@@ -1334,14 +1338,29 @@ impl Warden {
         // outcomes it records are never erased by a release (the ward's own
         // notice history is Kotlin's, also outside the cleared stores).
         self.screen_lock_pending = None;
+        // Installs approved under this guardian go with their authority.
+        self.installs.clear();
     }
 
     /// Every guardian-approved install currently parked, oldest-first — Kotlin
     /// drains this each slow tick, performs each install (verifying signing
     /// continuity against `signerCertSha256` BEFORE committing), and reports
     /// each outcome back via [`Warden::install_result`].
+    /// Each is counted as an attempt here, before Kotlin starts it, so one
+    /// that never returns (a process killed mid-download) still shows.
     pub fn drain_installs(&self, now: u64) -> Vec<crate::install::PendingInstall> {
-        self.installs.list(now)
+        let due: Vec<_> = self
+            .installs
+            .list(now)
+            .into_iter()
+            .filter(|i| i.due(now))
+            .collect();
+        for item in &due {
+            let mut counted = item.clone();
+            counted.attempts = counted.attempts.saturating_add(1);
+            self.installs.update(&counted);
+        }
+        due
     }
 
     /// Record the outcome of an install Kotlin attempted. `ok`/`terminal` clear
@@ -1350,22 +1369,30 @@ impl Warden {
     /// queued for the next tick (a transient failure — the enactors are
     /// idempotent, so a retry of an already-present version is a no-op success).
     pub fn install_result(&self, req_id: &str, status: &str, reason: &str) {
-        if matches!(status, "ok" | "terminal") {
+        let Some(mut item) = self.installs.get(req_id) else {
+            return;
+        };
+        if status == "ok" || (status == "terminal" && item.source != "url") {
             self.installs.remove(req_id);
             return;
         }
         // Transient: it stays queued and retries — but RECORD that it failed,
         // and why. A directive retrying forever in silence is what let a phone
         // sit two days behind while the guardian saw nothing but an Update
-        // button that kept coming back (2026-07-24..26).
-        if let Some(mut item) = self.installs.get(req_id) {
-            item.attempts = item.attempts.saturating_add(1);
-            item.last_error = (!reason.is_empty()).then(|| {
-                // Bounded: this goes out on STATUS.
-                reason.chars().take(120).collect::<String>()
-            });
-            self.installs.update(&item);
+        // button that kept coming back (2026-07-24..26). The attempt itself
+        // was counted when it was drained.
+        item.last_error = (!reason.is_empty()).then(|| {
+            // Bounded: this goes out on STATUS.
+            reason.chars().take(120).collect::<String>()
+        });
+        if status == "terminal" {
+            // A url update the platform refused for good stays, marked, so
+            // the standing clause does not park it afresh and download it
+            // again every round; it is tried again after a long back-off.
+            item.terminal = true;
+            item.retry_at = Some(now_unix_ms() / 1000 + TERMINAL_RETRY_SECS);
         }
+        self.installs.update(&item);
     }
 
     /// Has a guardian said no since we last looked? True at most once per
@@ -1493,22 +1520,30 @@ impl Warden {
     /// is healthy. Deliberately reports the DIRECTIVE, not the app inventory —
     /// per-app detail is not the guardian's business (see the per-device memo).
     pub fn install_health(&self, now: u64) -> String {
+        // An attempt is counted as it starts, so the first one in flight is
+        // not yet news; a failure, or a second attempt, is.
         let worst = self
             .installs
             .list(now)
             .into_iter()
-            .filter(|i| i.attempts > 0)
+            .filter(|i| i.attempts > 1 || i.last_error.is_some() || i.terminal)
             .min_by_key(|i| i.at);
         match worst {
             None => String::new(),
-            Some(i) => serde_json::json!({
-                "packageName": i.package_name,
-                "versionCode": i.version_code,
-                "attempts": i.attempts,
-                "sinceUnix": i.at,
-                "lastError": i.last_error,
-            })
-            .to_string(),
+            Some(i) => {
+                let mut v = serde_json::json!({
+                    "packageName": i.package_name,
+                    "versionCode": i.version_code,
+                    "attempts": i.attempts,
+                    "sinceUnix": i.at,
+                    "lastError": i.last_error,
+                });
+                if i.terminal {
+                    v["terminal"] = serde_json::Value::Bool(true);
+                    v["retryAtUnix"] = serde_json::json!(i.retry_at);
+                }
+                v.to_string()
+            }
         }
     }
 
@@ -2563,35 +2598,57 @@ impl Warden {
     /// an already-present version, and a device at-or-past the clause does
     /// nothing. Invalid bodies are ignored fail-closed.
     pub fn check_self_update(&mut self, now: u64) {
-        let Some(subject) = self.subject else {
+        let wanted = self.self_update_wanted();
+        // A url install no current clause names is dropped: superseded by a
+        // newer one, withdrawn, or already reached.
+        for item in self.installs.list(now) {
+            if item.source == "url" && wanted.as_ref().map(|w| &w.req_id) != Some(&item.req_id) {
+                self.installs.remove(&item.req_id);
+            }
+        }
+        let Some(mut want) = wanted else {
             return;
         };
-        let stored = self.child_clauses.get_child_clause(
-            &subject.to_hex(),
-            charter_proto::ClauseKind::Update.store_key(),
-        );
-        let Ok(Some(body)) = stored else {
-            return;
-        };
-        let body = match serde_json::from_str::<charter_proto::UpdateAppBody>(&body) {
-            Ok(b) => b,
-            Err(_) => return,
-        };
+        want.at = now;
+        match self.installs.get(&want.req_id) {
+            None => self.installs.put(&want),
+            // The same archive re-issued with another url: use it, and a
+            // refusal that may have been the old url's is tried again now.
+            Some(mut have) if have.url != want.url => {
+                have.url = want.url;
+                have.terminal = false;
+                have.retry_at = None;
+                self.installs.update(&have);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The self-update the stored `update` clause asks for, if it is valid,
+    /// for this app, and newer than what runs.
+    fn self_update_wanted(&self) -> Option<crate::install::PendingInstall> {
+        let subject = self.subject?;
+        let body = self
+            .child_clauses
+            .get_child_clause(
+                &subject.to_hex(),
+                charter_proto::ClauseKind::Update.store_key(),
+            )
+            .ok()??;
+        let body = serde_json::from_str::<charter_proto::UpdateAppBody>(&body).ok()?;
         // An unknown body version installs nothing (fail-closed): serde drops
         // fields it does not know, so a future shape could otherwise read as
         // a perfectly valid v1 directive.
         if body.v != charter_proto::CLAUSE_VERSION
             || body.validate().is_err()
             || body.package_name != OWN_PACKAGE
+            || body.version_code <= self.app_version_code
         {
-            return;
-        }
-        if body.version_code <= self.app_version_code {
-            return;
+            return None;
         }
         // The queue is filename-keyed and hex-guarded; the archive digest is
         // the natural key — same artifact, same directive, idempotent.
-        self.installs.put(&crate::install::PendingInstall {
+        Some(crate::install::PendingInstall {
             req_id: body.apk_sha256.to_hex(),
             package_name: body.package_name.clone(),
             version_code: Some(body.version_code),
@@ -2599,10 +2656,12 @@ impl Warden {
             source: "url".into(),
             url: Some(body.url.clone()),
             apk_sha256: Some(body.apk_sha256.to_hex()),
-            at: now,
+            at: 0,
             attempts: 0,
             last_error: None,
-        });
+            terminal: false,
+            retry_at: None,
+        })
     }
 
     /// The ward's effective web-content policy rendered as a `DnsFilterPlan`
@@ -6532,6 +6591,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base2);
     }
 
+    /// A url update the platform refuses for good is kept, reported and backed
+    /// off, not parked afresh and downloaded again every round; a new url for
+    /// the same archive tries again, a newer archive supersedes it, and a
+    /// release clears the queue.
+    #[test]
+    fn a_terminal_self_update_is_kept_reported_and_backed_off() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let ward = TestGuardian::from_seed(0x46);
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        let issue = |w: &mut Warden, issued_at: u64, url: &str, sha: &str| {
+            let ev = ClauseBuilder {
+                kind: charter_proto::ClauseKind::Update,
+                issued_at,
+                body: json!({}),
+                created_at: issued_at,
+                subject: None,
+            }
+            .subject(ward.pubkey())
+            .body(json!({
+                "v": 1, "packageName": "org.forgesworn.charter", "versionCode": 21,
+                "versionName": "0.21.0", "url": url, "apkSha256": sha,
+                "signerCertSha256": sha_b,
+            }))
+            .build(&guardian);
+            assert!(
+                w.ingest_clause(&serde_json::to_string(&ev).unwrap(), 1_000)
+                    .accepted
+            );
+        };
+        issue(&mut w, 1, "https://example.org/a.apk", &sha_a);
+        w.check_self_update(1_000);
+        assert_eq!(w.drain_installs(1_000).len(), 1);
+        // Counted as it started, before any result.
+        assert_eq!(w.installs.get(&sha_a).unwrap().attempts, 1);
+        w.install_result(&sha_a, "terminal", "the app isn't compatible");
+
+        // The next round neither re-parks nor re-downloads it.
+        w.check_self_update(1_001);
+        assert!(w.drain_installs(1_001).is_empty(), "backed off");
+        let health: serde_json::Value = serde_json::from_str(&w.install_health(1_001)).unwrap();
+        assert_eq!(health["terminal"], json!(true));
+        assert_eq!(health["attempts"], json!(1));
+        assert_eq!(health["lastError"], json!("the app isn't compatible"));
+        // After the back-off it is tried again.
+        let later = now_unix_ms() / 1000 + TERMINAL_RETRY_SECS + 1;
+        assert_eq!(w.drain_installs(later).len(), 1);
+        w.install_result(&sha_a, "terminal", "still not");
+
+        // The same archive at a new url: tried again now, at the new url.
+        issue(&mut w, 2, "https://example.org/a2.apk", &sha_a);
+        w.check_self_update(1_002);
+        let q = w.drain_installs(1_002);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].url.as_deref(), Some("https://example.org/a2.apk"));
+
+        // A newer archive supersedes it.
+        issue(&mut w, 3, "https://example.org/c.apk", &sha_c);
+        w.check_self_update(1_003);
+        assert!(w.installs.get(&sha_a).is_none(), "the old one is dropped");
+        assert!(w.installs.get(&sha_c).is_some());
+
+        // A release takes the queue with it.
+        w.apply_release(1_004);
+        assert!(w.installs.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The D8 mirror: "" before any charter; once a schedule lands, the view
     /// carries the week lines from the SHARED spine composer.
     #[test]
@@ -9772,6 +9904,8 @@ mod update_health_tests {
             at: 1_000,
             attempts: 0,
             last_error: None,
+            terminal: false,
+            retry_at: None,
         };
         q.put(&item);
 

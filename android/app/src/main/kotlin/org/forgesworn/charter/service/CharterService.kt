@@ -151,7 +151,11 @@ class CharterService : Service() {
             // on-metal gates (offline reasons are routine, not silent).
             Log.i(TAG, "poll: $r")
             // Same worker (both are blocking IO): enact any guardian-approved
-            // installs the poll just delivered a grant for.
+            // installs the poll just delivered a grant for. Off the poll
+            // watchdog: a download on a slow link is not a wedged relay, and
+            // killing the process for it meant a slow phone never updated.
+            // The download keeps its own deadline and resumes next round.
+            pollStartedAt = 0L
             val installed = controller.drainAndInstall()
             if (installed > 0) Log.i(TAG, "drained $installed install(s)")
         } catch (t: Throwable) {
