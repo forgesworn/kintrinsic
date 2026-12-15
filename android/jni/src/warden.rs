@@ -2987,7 +2987,17 @@ impl Warden {
     /// `Debug` string `RateLimited("…")`, so every refusal read "Couldn't
     /// reach your guardian" — telling a ward who had asked twelve times to
     /// try again at once.
+    ///
+    /// The whole ask under whatever lock the caller holds (tests); production
+    /// goes through [`submit_request_locked`].
+    #[cfg(test)]
     pub fn submit_request(&self, op: &str, params_json: &str) -> Result<String, SubmitError> {
+        self.prepare_submit(op, params_json)?.send()
+    }
+
+    /// Validate an ask and take what sending it needs, so the send itself
+    /// can run with the warden lock released ([`submit_request_locked`]).
+    fn prepare_submit(&self, op: &str, params_json: &str) -> Result<PreparedSubmit, SubmitError> {
         let broker = self
             .broker
             .as_ref()
@@ -3021,10 +3031,12 @@ impl Warden {
                 .map_err(|e| invalid(format!("bad app.open params: {e}")))?;
             p.validate().map_err(|e| invalid(format!("{e:?}")))?;
         }
-        self.rt
-            .block_on(broker.submit(op, params, None))
-            .map(|id| id.to_hex())
-            .map_err(SubmitError::from_broker)
+        Ok(PreparedSubmit {
+            broker: broker.clone(),
+            rt: self.rt.clone(),
+            op,
+            params,
+        })
     }
 
     /// Newest-first request records (the child/UI surface).
@@ -5658,6 +5670,43 @@ fn load_pairing(store: &RealPairingStore) -> Result<LoadedPairing, String> {
 
 /// The process-global warden.
 pub static WARDEN: Mutex<Option<Warden>> = Mutex::new(None);
+
+/// A validated ask, ready to send without the warden lock.
+pub struct PreparedSubmit {
+    broker: std::sync::Arc<AndroidBroker>,
+    rt: std::sync::Arc<tokio::runtime::Runtime>,
+    op: charter_proto::OpType,
+    params: serde_json::Value,
+}
+
+impl PreparedSubmit {
+    /// Publish it: network I/O, up to a relay's connect and reply timeouts.
+    pub fn send(self) -> Result<String, SubmitError> {
+        self.rt
+            .block_on(self.broker.submit(self.op, self.params, None))
+            .map(|id| id.to_hex())
+            .map_err(SubmitError::from_broker)
+    }
+}
+
+/// Send an ask with the warden lock held only to validate it, never across
+/// the publish: a relay that accepts the connection and then says nothing
+/// would otherwise stall every enforcement tick and the emergency unlock
+/// behind it, as [`poll_once_locked`] already avoids for the poll.
+pub fn submit_request_locked(
+    lock: &Mutex<Option<Warden>>,
+    op: &str,
+    params_json: &str,
+) -> Result<String, SubmitError> {
+    let prepared = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(w) => w.prepare_submit(op, params_json)?,
+            None => return Err(SubmitError::new(SubmitError::NOT_PAIRED, "not initialized")),
+        }
+    };
+    prepared.send()
+}
 
 /// One full slow-tick poll against `lock`, holding it only around state
 /// transitions — both network phases (clause poll, STATUS publish) run with
@@ -8569,6 +8618,42 @@ mod tests {
                 "no route".into(),
             ))
         }
+    }
+
+    /// An ask sent to a relay that never answers holds the warden lock only
+    /// to validate it: ticks and the emergency unlock are not kept waiting.
+    #[test]
+    fn an_ask_does_not_hold_the_warden_lock_across_the_publish() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        w.pair(&uri, IN_WINDOW as u64 - 100).unwrap();
+        w.wire_test_relay(HangRelay).unwrap();
+        let lock = std::sync::Arc::new(Mutex::new(Some(w)));
+        let sender = lock.clone();
+        std::thread::spawn(move || {
+            let _ = submit_request_locked(
+                &sender,
+                "time.extend",
+                "{\"minutesRequested\":30,\"reason\":\"\",\"limitHit\":\"budget\"}",
+            );
+        });
+        // Give the send time to reach the publish that never answers.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut free = false;
+        while std::time::Instant::now() < deadline {
+            if lock.try_lock().is_ok() {
+                free = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(free, "the warden lock is free while the ask is in flight");
     }
 
     /// W9 + W10: a release never waits under the warden lock for a relay that

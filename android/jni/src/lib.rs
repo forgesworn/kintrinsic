@@ -265,10 +265,15 @@ pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterS
         Ok(s) => s,
         Err(e) => return out(&env, &err_json(&e)),
     };
-    with_warden(&env, |w| match w.submit_request(&op, &params) {
-        Ok(req_id) => format!("{{\"reqId\":\"{req_id}\"}}"),
-        Err(e) => e.to_json(),
+    // The lock is held to validate the ask, never across the publish.
+    let res = std::panic::catch_unwind(|| {
+        match crate::warden::submit_request_locked(&WARDEN, &op, &params) {
+            Ok(req_id) => format!("{{\"reqId\":\"{req_id}\"}}"),
+            Err(e) => e.to_json(),
+        }
     })
+    .unwrap_or_else(|_| err_json("internal error (panic recovered)"));
+    out(&env, &res)
 }
 
 /// Newest-first request records (`[RequestRecord]` JSON).
