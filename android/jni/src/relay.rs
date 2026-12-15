@@ -32,9 +32,11 @@ impl Entropy for OsEntropy {
 /// half WITHOUT holding the global warden lock — a wedged relay must cost a
 /// poll, never an enforcement tick (the hard-timeout lesson, hardening #14).
 pub trait WardenRelay: Send + Sync {
-    /// Pull delivered CLAUSE wraps since `since` (unverified — the warden's
-    /// ingest path authenticates each one).
-    fn poll_clauses(&self, since: u64, now: u64) -> Result<Vec<ReceivedClause>, String>;
+    /// Read this machine's whole inbox in `since..=now` once
+    /// (`CharterTransport::poll_inbox`), resuming whatever a relay left
+    /// unread last time. Every event is unverified. `Err` when no relay
+    /// could be reached.
+    fn poll_inbox(&self, since: u64, now: u64) -> Result<WardenInbox, String>;
     /// Pull delivered RELEASE events (guardian-signed unpair) since `since`,
     /// as `(event, seal_author)` — unverified; the warden runs verify_release.
     fn poll_releases(
@@ -42,15 +44,6 @@ pub trait WardenRelay: Send + Sync {
         since: u64,
         now: u64,
     ) -> Result<Vec<(charter_primitives::NostrEvent, PubKey)>, String>;
-    /// Pull delivered RELEASE and SCREEN_LOCK_RESET events in ONE relay
-    /// query (each is `(event, seal_author)`, unverified): the warden handles
-    /// both itself, before the broker's round, and every query downloads and
-    /// opens every wrap in the window, so two kinds cost one query, not two.
-    fn poll_device_commands(
-        &self,
-        since: u64,
-        now: u64,
-    ) -> Result<charter_transport::DeviceCommands, String>;
     /// Gift-wrap + publish a STATUS payload. Returns how many relays accepted;
     /// zero acceptances is an Err carrying the relays' rejection text.
     fn emit_status(&self, status_json: &str, now: u64) -> Result<usize, String>;
@@ -79,6 +72,50 @@ pub trait WardenRelay: Send + Sync {
     fn probe_raw_wraps(&self, since: u64) -> Result<usize, String>;
     /// The pinned relay set (for display/diagnostics).
     fn relays(&self) -> &[RelayUrl];
+}
+
+/// One read of the inbox, sorted for the warden: the RELEASE and
+/// SCREEN_LOCK_RESET events it handles itself before the broker's round, and
+/// the clauses its legacy (broker-less) path ingests. Each event is
+/// `(event, seal_author)` and unverified. No `Debug`: a SCREEN_LOCK_RESET
+/// carries a PIN.
+#[derive(Default)]
+pub struct WardenInbox {
+    pub releases: Vec<(charter_primitives::NostrEvent, PubKey)>,
+    pub screen_lock_resets: Vec<(charter_primitives::NostrEvent, PubKey)>,
+    pub clauses: Vec<ReceivedClause>,
+    /// At least one relay was read across the whole window: only then may
+    /// the next `since` move on.
+    pub complete: bool,
+    /// Seconds a relay could not serve in full, one per relay and second.
+    pub flooded_seconds: u32,
+}
+
+impl WardenInbox {
+    /// Sort an inbox read by inner kind; kinds the warden does not read
+    /// itself are dropped (the broker reads its own).
+    pub fn sort(read: charter_transport::InboxRead) -> WardenInbox {
+        use charter_primitives::kinds;
+        let mut out = WardenInbox {
+            complete: read.complete,
+            flooded_seconds: u32::try_from(read.flooded.len()).unwrap_or(u32::MAX),
+            ..WardenInbox::default()
+        };
+        for (ev, seal_author) in read.events {
+            match ev.kind {
+                kinds::CHARTER_DEVICE_RELEASE => out.releases.push((ev, seal_author)),
+                kinds::CHARTER_DEVICE_SCREEN_LOCK_RESET => {
+                    out.screen_lock_resets.push((ev, seal_author))
+                }
+                kinds::CHARTER_DEVICE_CLAUSE => out.clauses.push(ReceivedClause {
+                    clause: ev,
+                    seal_author,
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 /// Blocking adapter over any `RelayTransport`: owns the transport and a
@@ -154,9 +191,10 @@ impl<R: RelayTransport + Send + Sync + Clone> BlockingRelay<R> {
 }
 
 impl<R: RelayTransport + Send + Sync + Clone> WardenRelay for BlockingRelay<R> {
-    fn poll_clauses(&self, since: u64, now: u64) -> Result<Vec<ReceivedClause>, String> {
+    fn poll_inbox(&self, since: u64, now: u64) -> Result<WardenInbox, String> {
         self.rt
-            .block_on(self.transport.poll_clauses(since, now))
+            .block_on(self.transport.poll_inbox(since, now))
+            .map(WardenInbox::sort)
             .map_err(|e| format!("relay poll: {e:?}"))
     }
 
@@ -168,16 +206,6 @@ impl<R: RelayTransport + Send + Sync + Clone> WardenRelay for BlockingRelay<R> {
         self.rt
             .block_on(self.transport.poll_releases(since, now))
             .map_err(|e| format!("relay poll (release): {e:?}"))
-    }
-
-    fn poll_device_commands(
-        &self,
-        since: u64,
-        now: u64,
-    ) -> Result<charter_transport::DeviceCommands, String> {
-        self.rt
-            .block_on(self.transport.poll_device_commands(since, now))
-            .map_err(|e| format!("relay poll (device commands): {e:?}"))
     }
 
     fn emit_status(&self, status_json: &str, now: u64) -> Result<usize, String> {
@@ -322,6 +350,15 @@ impl RelayTransport for DynRelay {
         filter: charter_sys::relay::Filter,
     ) -> Result<Vec<charter_primitives::NostrEvent>, charter_sys::relay::RelayIoError> {
         self.0.query(relays, filter).await
+    }
+    // Forwarded, or the default would read one page and call it complete:
+    // the real relay's paging and resume would never run on this path.
+    async fn query_window(
+        &self,
+        relays: &[RelayUrl],
+        filter: charter_sys::relay::Filter,
+    ) -> Result<charter_sys::relay::WindowRead, charter_sys::relay::RelayIoError> {
+        self.0.query_window(relays, filter).await
     }
 }
 
@@ -496,6 +533,27 @@ impl charter_spine::TransportFacade for AndroidTransportFacade {
         self.transport
             .unwrap_inbound(wrap, now)
             .map(|(ev, author)| charter_spine::classify_inbound(ev, author))
+    }
+    /// The whole inbox from one read that resumes what a relay left unread,
+    /// so the broker moves its `since` only past a window it has seen. Its
+    /// RELEASEs are dropped, as in `poll_releases` above: the warden applies
+    /// a release itself, from its own read.
+    async fn poll_inbox(&self, since: u64, now: u64) -> Option<charter_spine::PolledInbox> {
+        Some(match self.transport.poll_inbox(since, now).await {
+            Ok(read) => {
+                let flooded = u32::try_from(read.flooded.len()).unwrap_or(u32::MAX);
+                charter_spine::PolledInbox {
+                    flooded_seconds: flooded,
+                    releases: Vec::new(),
+                    ..charter_spine::PolledInbox::sort(read.events, read.complete)
+                }
+            }
+            Err(charter_sys::relay::RelayIoError::Unreachable(_)) => {
+                self.relay_unreachable
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                charter_spine::PolledInbox::default()
+            }
+        })
     }
     /// Read-and-reset, once per broker `poll_once` round.
     fn poll_health(&self) -> charter_spine::transport_facade::PollHealth {

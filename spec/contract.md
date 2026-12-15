@@ -2129,8 +2129,26 @@ interface StatusPayload {
   screenLockResetSupported?: boolean; // Android: false = the platform refuses a reset token on this device for good (it had a screen lock before Kintrinsic became Device Owner); see "Screen-lock reset"
   screenLockResets?: { id: string; result: string; at: number }[]; // Android: recent screen-lock reset outcomes, newest first, at most 16 — see "Screen-lock reset"
   pairingFloorRefusals?: number; // distinct clauses refused as older than this pairing since the warden started (at most 256); absent when none — see "Clauses from an earlier pairing"
+  chargeableMinutesToday?: string; // THIS device's chargeable minutes today (learning excluded), MinuteSet base64url; absent when none — see USAGE_SYNC
+  updateHealth?: {                 // our own update keeps failing; absent when nothing is stuck
+    packageName: string;
+    versionCode?: number;
+    attempts: number;              // attempts so far, each counted as it starts
+    sinceUnix: number;             // when the directive was first parked
+    lastError?: string;
+    terminal?: true;               // the platform refused this update for good; tried again only after a long back-off
+    retryAtUnix?: number;          // with `terminal`: when it is next tried
+  };
+  usageAccessOff?: true;           // Android: the platform denies the ward app usage access, so the meter is blind
+  unreadableClauses?: string[];    // stored clause kinds (wire `kind`, or the store key as a decimal string for a kind this build does not know) that are present but will not read
+  ledgerUnreadable?: true;         // Android: a usage or extension ledger will not read; a stand-in meters in its place
+  unenforceableApps?: string[];    // Android: packages a guardian rule names that the phone cannot suspend (a third-party Home with no system launcher to fall back to)
 }
 ```
+
+The device's own problem reports (`usageAccessOff`, `unreadableClauses`,
+`ledgerUnreadable`, `unenforceableApps`, and `updateHealth.terminal`) are absent
+in the ordinary state, never `false` or empty: absent means nothing to report.
 
 **A consumer MUST NOT reject a STATUS it cannot fully name.** An unrecognised
 `lockReason` (or `source`) has to DEGRADE — drop the field, keep the report —

@@ -128,6 +128,11 @@ pub fn build_status(
         screen_lock_reset_ready: None,
         screen_lock_reset_supported: None,
         screen_lock_resets: None,
+        // Stamped by the Android loop from its own state; absent elsewhere.
+        usage_access_off: None,
+        unreadable_clauses: None,
+        ledger_unreadable: None,
+        unenforceable_apps: None,
     }
 }
 

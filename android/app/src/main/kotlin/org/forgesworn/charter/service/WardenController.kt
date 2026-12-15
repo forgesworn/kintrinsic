@@ -301,7 +301,12 @@ class WardenController(
      */
     fun drainAndInstall(nowUnix: Long = System.currentTimeMillis() / 1000): Int {
         if (!initialized || !Provisioning.isDeviceOwner(context)) return 0
-        val pending = CharterCore.drainInstalls(nowUnix)
+        // Draining counts an attempt per directive, and before the first
+        // unlock the private copy in credential-encrypted storage cannot be
+        // made: each round would spend an attempt on a certain failure.
+        val pending = drainWhenUnlocked(userUnlockedNow(context)) {
+            CharterCore.drainInstalls(nowUnix)
+        }
         for (p in pending) {
             var reason = ""
             val outcome = try {
@@ -1392,6 +1397,19 @@ class ActivityLockController(private val context: Context) : WardenController.Lo
  *   that is opening while the keyguard is still going away.
  * Never while [inCall]: the ringing or in-call screen stays in front.
  */
+/** Drain the install queue only once the user has unlocked since boot, when
+ *  credential-encrypted storage (where a staged update is copied and
+ *  verified) is readable. Before then nothing is drained, so no attempt is
+ *  counted: the core counts one as each directive is drained. */
+internal fun <T> drainWhenUnlocked(userUnlocked: Boolean, drain: () -> List<T>): List<T> =
+    if (userUnlocked) drain() else emptyList()
+
+/** The platform's answer to "has the user unlocked since boot?". A call that
+ *  fails reads as locked: the queue waits, and loses nothing by waiting. */
+internal fun userUnlockedNow(context: Context): Boolean = runCatching {
+    context.getSystemService(android.os.UserManager::class.java).isUserUnlocked
+}.getOrDefault(false)
+
 internal fun shadeRaiseWanted(
     screenOff: Boolean,
     secure: Boolean,

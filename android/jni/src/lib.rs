@@ -6,6 +6,8 @@
 //! the JVM main thread — every call takes the global warden lock.
 
 mod breakglass;
+#[cfg(test)]
+mod dns_vectors;
 mod dto;
 pub mod install;
 mod link;

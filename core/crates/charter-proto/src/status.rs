@@ -339,6 +339,25 @@ pub struct StatusPayload {
     /// recorded one. Never carries a PIN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_lock_resets: Option<Vec<ScreenLockResetOutcome>>,
+    /// Android: `true` while the platform denies the ward app usage access,
+    /// so the meter is blind. Absent (never `false`) otherwise. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_access_off: Option<bool>,
+    /// Stored clause kinds (their wire `kind`, or the store key as a number
+    /// for one this build does not know) that are present but will not read.
+    /// Absent when every stored clause reads. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_clauses: Option<Vec<String>>,
+    /// Android: `true` while a usage or extension ledger will not read and a
+    /// stand-in is metering in its place. Absent (never `false`) otherwise.
+    /// Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_unreadable: Option<bool>,
+    /// Android: packages a guardian rule names that this phone cannot
+    /// suspend (a third-party Home with no system launcher to fall back to).
+    /// Absent when there are none. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unenforceable_apps: Option<Vec<String>>,
 }
 
 /// Most screen-lock reset outcomes a STATUS carries (the device's ring).
@@ -465,6 +484,14 @@ pub struct UpdateHealth {
     pub since_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The platform refused this update for good; it is tried again only
+    /// after a long back-off. Absent (never `false`) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<bool>,
+    /// When a refused update is next tried (unix secs). Present only with
+    /// `terminal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
 }
 
 /// One installed launchable app on the device: its package name (the control
@@ -580,6 +607,10 @@ mod tests {
             screen_lock_reset_ready: None,
             screen_lock_reset_supported: None,
             screen_lock_resets: None,
+            usage_access_off: None,
+            unreadable_clauses: None,
+            ledger_unreadable: None,
+            unenforceable_apps: None,
         }
     }
 
@@ -665,6 +696,58 @@ mod tests {
             ),
             "{json}"
         );
+        assert_eq!(StatusPayload::from_json(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn device_problem_fields_omit_when_none_and_round_trip_camel_case() {
+        let mut s = sample();
+        let json = s.to_json();
+        for key in [
+            "usageAccessOff",
+            "unreadableClauses",
+            "ledgerUnreadable",
+            "unenforceableApps",
+        ] {
+            assert!(!json.contains(key), "{key} absent when nothing to report");
+        }
+        s.usage_access_off = Some(true);
+        s.unreadable_clauses = Some(vec!["lifeline".into(), "250".into()]);
+        s.ledger_unreadable = Some(true);
+        s.unenforceable_apps = Some(vec!["com.example.home".into()]);
+        let json = s.to_json();
+        for part in [
+            "\"usageAccessOff\":true",
+            "\"unreadableClauses\":[\"lifeline\",\"250\"]",
+            "\"ledgerUnreadable\":true",
+            "\"unenforceableApps\":[\"com.example.home\"]",
+        ] {
+            assert!(json.contains(part), "{json}");
+        }
+        assert_eq!(StatusPayload::from_json(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn update_health_carries_a_refusal_and_its_retry() {
+        let mut s = sample();
+        s.update_health = Some(UpdateHealth {
+            package_name: "org.forgesworn.charter".into(),
+            version_code: Some(21),
+            attempts: 2,
+            since_unix: 1_700_000_000,
+            last_error: Some("the app isn't compatible".into()),
+            terminal: None,
+            retry_at_unix: None,
+        });
+        let json = s.to_json();
+        assert!(!json.contains("terminal") && !json.contains("retryAtUnix"));
+        if let Some(h) = s.update_health.as_mut() {
+            h.terminal = Some(true);
+            h.retry_at_unix = Some(1_700_086_400);
+        }
+        let json = s.to_json();
+        assert!(json.contains("\"terminal\":true"), "{json}");
+        assert!(json.contains("\"retryAtUnix\":1700086400"), "{json}");
         assert_eq!(StatusPayload::from_json(&json).unwrap(), s);
     }
 

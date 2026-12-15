@@ -96,6 +96,20 @@ class DirectBootTest {
     }
 
     @Test
+    fun `the install queue is not drained before the first unlock`() {
+        assertEquals(false, userUnlockedNow(LockedContext()))
+        var drained = 0
+        val none = drainWhenUnlocked(userUnlockedNow(LockedContext())) {
+            drained++
+            listOf("update")
+        }
+        assertEquals(emptyList<String>(), none)
+        assertEquals("no attempt is counted", 0, drained)
+        assertEquals(listOf("update"), drainWhenUnlocked(true) { drained++; listOf("update") })
+        assertEquals(1, drained)
+    }
+
+    @Test
     fun `the Home pin record lives in device-protected storage`() {
         val store = HomePinStore(LockedContext())
         assertEquals(null, store.read().getOrThrow())
