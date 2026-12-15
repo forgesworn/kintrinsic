@@ -278,6 +278,8 @@ pub struct MultiChildEnforcer {
     /// default) keeps the ledgers' pure high-water day key; see
     /// [`set_clock_trusted`](Self::set_clock_trusted).
     clock_trusted: bool,
+    /// See [`set_keep_pre_roll`](Self::set_keep_pre_roll).
+    keep_pre_roll: bool,
 }
 
 impl MultiChildEnforcer {
@@ -292,6 +294,12 @@ impl MultiChildEnforcer {
     /// ledger untrusted, which is the fail-safe (and Android's) behaviour.
     pub fn set_clock_trusted(&mut self, trusted: bool) {
         self.clock_trusted = trusted;
+    }
+
+    /// Say whether a forward clock step may still be only partly undone (see
+    /// `UsageLedger::set_keep_pre_roll`). Applies from the next tick.
+    pub fn set_keep_pre_roll(&mut self, keep: bool) {
+        self.keep_pre_roll = keep;
     }
 
     /// The managed uids currently tracked.
@@ -546,6 +554,7 @@ impl MultiChildEnforcer {
                 (None, None) => (c.tz.clone(), WeekStart::Mon),
             };
             c.usage.set_clock_trusted(self.clock_trusted);
+            c.usage.set_keep_pre_roll(self.keep_pre_roll);
             c.usage.reconcile(&usage_tz, week_start, now);
             c.extension.reconcile(&c.tz, now);
 

@@ -2737,6 +2737,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             eprintln!("{line}");
         }
         multi.set_clock_trusted(synced && !clock_stepped);
+        multi.set_keep_pre_roll(clock_guard.step_open());
 
         // Who may be frozen/locked this tick: charter-managed CHILDREN only —
         // never the parent/admin/root/system (the lock-out-recovery guarantee).

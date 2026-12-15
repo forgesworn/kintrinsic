@@ -9,10 +9,13 @@
 //!
 //! The step is persisted with the anchor (wall − boottime, kept per boot id)
 //! and outlives a reboot, so rebooting at the fake time does not make it
-//! trusted. It is forgotten when the clock comes back: within the boot that
-//! saw it, back within reach of its pre-step reading; in a later boot, earlier
-//! than the step's target. Then the ledgers trust the clock again and merge
-//! what was spent either side of it. Failing that, it is forgotten after
+//! trusted. Within the boot that saw it, it is forgotten once the clock is
+//! back within reach of its pre-step reading. In a later boot nothing says how
+//! long the machine was off, so a clock earlier than the step's target is
+//! trusted (the ledgers move their day back and merge what was spent either
+//! side) but the step stays OPEN: the return may be only part of the way, so
+//! the ledgers keep what they set aside for earlier days
+//! ([`ClockGuard::step_open`]). Either way it is forgotten after
 //! [`TRUST_AFTER_SECS`] of synchronised running time since the step, added
 //! up across boots (suspend not counted). Untrusted only keeps the ledger's
 //! high-water mark and its pre-roll chain; it never locks, and a day still
@@ -21,9 +24,7 @@
 //! Residuals: an honest large correction forward after boot (a dead firmware
 //! battery set right by NTP) keeps the ledgers untrusted for that day of
 //! running time. A step made before the daemon's first tick of a boot, or in
-//! the firmware while the machine is off, is not seen. In a later boot, a step
-//! back that lands short of the target, still ahead of the real time, is
-//! taken as the return.
+//! the firmware while the machine is off, is not seen.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,9 +46,16 @@ pub struct Anchor {
     pub boot_id: String,
     /// The lowest `wall - boottime` seen this boot, in seconds.
     pub skew: i64,
-    /// A forward step not yet undone or outlived.
+    /// A forward step not yet known to be undone, nor outlived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump: Option<Jump>,
+}
+
+impl Anchor {
+    /// Whether a forward step is held against the clock.
+    pub fn held(&self) -> bool {
+        self.jump.as_ref().is_some_and(|j| j.held)
+    }
 }
 
 /// A forward step of the wall clock.
@@ -61,10 +69,18 @@ pub struct Jump {
     pub boot_id: String,
     /// Whether a reboot has happened since the step was first seen.
     pub crossed_boot: bool,
+    /// Whether the step is held against the clock now. `false` once a later
+    /// boot's clock reads earlier than `after`; the step itself stays.
+    #[serde(default = "yes")]
+    pub held: bool,
     /// The largest step seen in `boot_id`, against that boot's anchor.
     pub size: i64,
     /// Synchronised running seconds since the latest step, across boots.
     pub synced_secs: i64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// One reading of the clocks.
@@ -104,6 +120,7 @@ pub fn judge(prev: Option<&Anchor>, r: Reading<'_>) -> Anchor {
                     after: r.wall,
                     boot_id: r.boot_id.to_string(),
                     crossed_boot: false,
+                    held: true,
                     size: stepped,
                     synced_secs: 0,
                 })
@@ -123,13 +140,13 @@ pub fn judge(prev: Option<&Anchor>, r: Reading<'_>) -> Anchor {
             j.synced_secs = j.synced_secs.saturating_add(r.ran.clamp(0, MAX_TICK_SECS));
         }
     }
-    let returned = jump.as_ref().is_some_and(|j| {
-        if j.crossed_boot {
-            r.wall < j.after
-        } else {
-            stepped <= JUMP_LIMIT_SECS
-        }
-    });
+    let stepped_now = stepped > JUMP_LIMIT_SECS;
+    if let Some(j) = jump.as_mut() {
+        j.held = stepped_now || r.wall >= j.after;
+    }
+    let returned = jump
+        .as_ref()
+        .is_some_and(|j| !j.crossed_boot && !stepped_now);
     let outlived = jump
         .as_ref()
         .is_some_and(|j| j.synced_secs >= TRUST_AFTER_SECS);
@@ -182,7 +199,7 @@ impl ClockGuard {
             .and_then(|b| serde_json::from_slice(&b).ok());
         ClockGuard {
             path: path.to_string(),
-            untrusted: anchor.as_ref().is_some_and(|a| a.jump.is_some()),
+            untrusted: anchor.as_ref().is_some_and(Anchor::held),
             saved: anchor.clone(),
             anchor,
             last_boottime: None,
@@ -229,7 +246,7 @@ impl ClockGuard {
                 }
             }
         }
-        let untrusted = next.jump.is_some();
+        let untrusted = next.held();
         let line = (untrusted != self.untrusted).then(|| {
             if untrusted {
                 format!(
@@ -246,6 +263,12 @@ impl ClockGuard {
         self.anchor = Some(next);
         self.untrusted = untrusted;
         (untrusted, line)
+    }
+
+    /// Whether a forward step may still be only partly undone, so the ledgers
+    /// must keep what they set aside for earlier days.
+    pub fn step_open(&self) -> bool {
+        self.anchor.as_ref().is_some_and(|a| a.jump.is_some())
     }
 
     fn should_save(&self, next: &Anchor) -> bool {
@@ -325,10 +348,16 @@ mod tests {
         // Still ahead of the target: held.
         let b2 = judge(Some(&b2), read("b2", 1_091_000, 920));
         assert!(jumped(&b2));
-        // Earlier than the target again: the clock has come back.
+        assert!(b2.held());
+        // Earlier than the target again: trusted, but perhaps only part of
+        // the way back, so the step stays open.
         let back = judge(Some(&b2), read("b2", 1_000_500, 1000));
-        assert!(!jumped(&back));
+        assert!(!back.held());
+        assert!(jumped(&back));
         assert_eq!(back.skew, 1_000_500 - 1000);
+        // Forward again, even short of the old target: held again.
+        let again = judge(Some(&back), read("b2", 1_050_000, 1100));
+        assert!(again.held());
     }
 
     #[test]
@@ -435,6 +464,7 @@ mod tests {
                 .guard
                 .observe_with(self.boot, wall, self.boottime, true);
             self.ledger.set_clock_trusted(!stepped);
+            self.ledger.set_keep_pre_roll(self.guard.step_open());
             self.ledger.credit(wall, Activity::Active, active);
         }
 
@@ -478,6 +508,45 @@ mod tests {
         m.tick(real, 60, 60);
         assert_eq!(m.ledger.used_today(real), 7200 + 600 + 1200 + 60);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Today's two hours, a jump to `jumps`, a reboot there, a step back to
+    /// `partway` (still ahead), then the real time: nothing spent is lost.
+    fn partial_return(tag: &str, jumps: &[i64], partway: i64) {
+        let (dir, path) = temp_path(tag);
+        let mut m = machine(&path, T0);
+        m.tick(T0, 0, 0);
+        m.tick(T0 + 60, 60, 7200);
+        for j in jumps {
+            m.tick(*j, 60, 60);
+        }
+        let last = *jumps.last().unwrap();
+        m.reboot("b2", &path);
+        m.tick(last + 60, 0, 60);
+        m.tick(partway, 60, 60);
+        // Across a fake midnight, and another reboot, on the way.
+        m.tick(partway + 60, 60, 60);
+        m.reboot("b3", &path);
+        m.tick(partway + 120, 0, 60);
+        let real = T0 + 3600;
+        m.tick(real, 60, 60);
+        let spent = 7200 + 60 * (jumps.len() as u64 + 5);
+        assert_eq!(m.ledger.used_today(real), spent, "{tag}");
+        // Nothing is counted twice on the next tick, and tomorrow is new.
+        m.tick(real + 60, 60, 0);
+        assert_eq!(m.ledger.used_today(real + 60), spent, "{tag}");
+        m.tick(T0 + DAY, 60, 30);
+        assert_eq!(m.ledger.used_today(T0 + DAY), 30, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_partial_return_after_a_reboot_does_not_lose_the_days_spending() {
+        // T0 is 10:00, so 13 h 59 min 30 s later is just before a midnight.
+        let before_midnight = 14 * 3600 - 30;
+        partial_return("ten-nine", &[T0 + 10 * DAY], T0 + 9 * DAY);
+        partial_return("midnight", &[T0 + 10 * DAY], T0 + 8 * DAY + before_midnight);
+        partial_return("two", &[T0 + DAY, T0 + 10 * DAY], T0 + DAY - 3600);
     }
 
     #[test]
