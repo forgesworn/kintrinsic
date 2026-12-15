@@ -269,23 +269,6 @@ const LEDGER_GRACE_SECS: i64 = 120;
 /// and a fresh ledger starts.
 const LEDGER_MOVE_ASIDE_SECS: i64 = 600;
 
-/// What Android adds to STATUS beyond the shared payload. Each is additive and
-/// absent in the ordinary state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StatusExtras {
-    /// `usageAccessOff: true` while the platform denies this app usage access.
-    usage_access_off: bool,
-    /// `unreadableClauses: [kind, …]`: stored clause kinds that will not read.
-    unreadable: Vec<u16>,
-    /// `ledgerUnreadable: true` while a usage or extension ledger will not
-    /// read and a fresh stand-in is metering in its place.
-    ledger_unreadable: bool,
-    /// `unenforceableApps: [pkg, …]`: apps a guardian rule names that this
-    /// phone cannot suspend (a third-party Home with no system launcher to
-    /// fall back to).
-    unenforceable_apps: Vec<String>,
-}
-
 /// Every clause kind, to name a store key in STATUS.
 const ALL_KINDS: [charter_proto::ClauseKind; 18] = [
     charter_proto::ClauseKind::Schedule,
@@ -317,34 +300,6 @@ fn kind_name(key: u16) -> String {
         .and_then(|k| serde_json::to_value(k).ok())
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| key.to_string())
-}
-
-/// The STATUS JSON as published: the payload plus [`StatusExtras`]. The
-/// ordinary state serialises exactly as before.
-fn status_json(status: &StatusPayload, extras: &StatusExtras) -> serde_json::Result<String> {
-    if *extras == StatusExtras::default() {
-        return serde_json::to_string(status);
-    }
-    let mut v = serde_json::to_value(status)?;
-    if let Some(o) = v.as_object_mut() {
-        if extras.usage_access_off {
-            o.insert("usageAccessOff".into(), serde_json::Value::Bool(true));
-        }
-        if !extras.unreadable.is_empty() {
-            let names: Vec<String> = extras.unreadable.iter().map(|k| kind_name(*k)).collect();
-            o.insert("unreadableClauses".into(), serde_json::json!(names));
-        }
-        if extras.ledger_unreadable {
-            o.insert("ledgerUnreadable".into(), serde_json::Value::Bool(true));
-        }
-        if !extras.unenforceable_apps.is_empty() {
-            o.insert(
-                "unenforceableApps".into(),
-                serde_json::json!(extras.unenforceable_apps),
-            );
-        }
-    }
-    serde_json::to_string(&v)
 }
 
 /// What a stored ledger snapshot comes back as: `Some(Some(ledger))` restored,
@@ -727,8 +682,6 @@ pub struct Warden {
     usage_access_locked: bool,
     /// Clause kinds (store keys) the last tick found present but unreadable.
     unreadable_kinds: Vec<u16>,
-    /// The [`StatusExtras`] the last delivered STATUS carried.
-    last_status_extras: StatusExtras,
     /// Denied asks the ward has already been told about, so the answer is
     /// announced ONCE however many ticks read the same terminal record.
     /// Seeded from the store on first use: a request denied before this
@@ -905,7 +858,6 @@ impl Warden {
             usage_access_spent: load_usage_access_spent(Path::new(base_dir)),
             usage_access_locked: false,
             unreadable_kinds: Vec::new(),
-            last_status_extras: StatusExtras::default(),
             announced_denials: None,
             screen_lock_store,
             screen_lock,
@@ -3537,8 +3489,14 @@ impl Warden {
                     // A screen-lock reset's outcome, or the lock's own state,
                     // is what a guardian standing over "Reset screen lock"
                     // is waiting to see; each changes only on an event.
-                    || (self.last_status.is_some()
-                        && self.last_status_extras != self.status_extras())
+                    // The device's own problem reports change only when the
+                    // problem starts or ends.
+                    || self.last_status.as_ref().is_some_and(|last| {
+                        last.usage_access_off != status.usage_access_off
+                            || last.unreadable_clauses != status.unreadable_clauses
+                            || last.ledger_unreadable != status.ledger_unreadable
+                            || last.unenforceable_apps != status.unenforceable_apps
+                    })
                     || self.last_status.as_ref().is_some_and(|last| {
                         last.screen_lock_secure != status.screen_lock_secure
                             || last.screen_lock_reset_ready != status.screen_lock_reset_ready
@@ -3721,6 +3679,7 @@ impl Warden {
         if !health.is_empty() {
             status.update_health = serde_json::from_str(&health).ok();
         }
+        self.stamp_device_problems(&mut status);
         // The account of the last window the guardian opened: they took the
         // lock off, so they get to see what came through it.
         if let Some(w) = &self.install_window {
@@ -5211,14 +5170,19 @@ impl Warden {
         }
     }
 
-    /// What this device adds to STATUS right now (see [`StatusExtras`]).
-    fn status_extras(&self) -> StatusExtras {
-        StatusExtras {
-            usage_access_off: self.usage_access_off,
-            unreadable: self.unreadable_kinds.clone(),
-            ledger_unreadable: self.usage_stand_in || self.extension_stand_in,
-            unenforceable_apps: self.unenforceable_apps.clone(),
-        }
+    /// Stamp this device's own problem reports on STATUS, each absent in
+    /// the ordinary state.
+    fn stamp_device_problems(&self, status: &mut StatusPayload) {
+        status.usage_access_off = self.usage_access_off.then_some(true);
+        status.unreadable_clauses = (!self.unreadable_kinds.is_empty()).then(|| {
+            self.unreadable_kinds
+                .iter()
+                .map(|k| kind_name(*k))
+                .collect()
+        });
+        status.ledger_unreadable = (self.usage_stand_in || self.extension_stand_in).then_some(true);
+        status.unenforceable_apps =
+            (!self.unenforceable_apps.is_empty()).then(|| self.unenforceable_apps.clone());
     }
 
     /// The ward's clauses as every decision reads them: the readable ones plus
@@ -5977,7 +5941,7 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
                 // Level-triggered: a freshly absorbed (or long-stored) update
                 // clause parks its install directive within this same poll.
                 w.check_self_update(now);
-                due.map(|status| (status, w.status_extras()))
+                due
             }
         }
     };
@@ -6020,15 +5984,14 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
     }
 
     // Phase 4 (unlocked): publish the STATUS heartbeat.
-    if let Some((status, extras)) = status_due {
-        match status_json(&status, &extras) {
+    if let Some(status) = status_due {
+        match serde_json::to_string(&status) {
             Ok(json) => match relay.emit_status(&json, now) {
                 Ok(accepted) if accepted > 0 => {
                     out.status_emitted = true;
                     // Phase 5 (locked): record it for the throttle.
                     if let Some(w) = guard(lock).as_mut() {
                         w.mark_status_emitted(status);
-                        w.last_status_extras = extras;
                     }
                 }
                 Ok(_) => {
@@ -6837,6 +6800,13 @@ mod tests {
         assert_eq!(health["terminal"], json!(true));
         assert_eq!(health["attempts"], json!(1));
         assert_eq!(health["lastError"], json!("the app isn't compatible"));
+        // STATUS carries the refusal and its retry, not only the counts.
+        let h = w
+            .build_status(1_001)
+            .and_then(|s| s.update_health)
+            .expect("updateHealth on STATUS");
+        assert_eq!(h.terminal, Some(true));
+        assert!(h.retry_at_unix.is_some_and(|t| t > 1_001));
         // After the back-off it is tried again.
         let later = now_unix_ms() / 1000 + TERMINAL_RETRY_SECS + 1;
         assert_eq!(w.drain_installs(later).len(), 1);
@@ -11698,7 +11668,7 @@ mod parity_port_tests {
             .build_status(NOW as u64 + 70)
             .expect("STATUS still builds");
         let v: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &w.status_extras()).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert_eq!(v["unreadableClauses"], json!(["lifeline"]));
         // A restart: still locked, still configured.
         drop(w);
@@ -12095,7 +12065,7 @@ mod parity_port_tests {
         assert!(!d[0].locked, "inside the grace");
         let status = w2.build_status(NOW as u64 + 100).expect("status");
         let v: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &w2.status_extras()).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert_eq!(v["ledgerUnreadable"], json!(true));
         let d = w2.tick(Some(&subj), true, NOW + 100 + LEDGER_GRACE_SECS, None);
         assert!(d[0].locked, "the lock stands in for the budget");
@@ -12134,7 +12104,12 @@ mod parity_port_tests {
         assert!(!w2.usage_stand_in);
         let aside = base.join(format!("usage.json.unreadable-{at}"));
         assert_eq!(std::fs::read(&aside).unwrap(), bad, "kept, not overwritten");
-        assert!(!w2.status_extras().ledger_unreadable);
+        assert_eq!(
+            w2.build_status(at as u64)
+                .expect("status")
+                .ledger_unreadable,
+            None
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -12382,19 +12357,17 @@ mod parity_port_tests {
             json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
         );
         let _ = w.tick(Some(&subj), true, NOW, None);
+        w.usage_access_off = true;
         let status = w.build_status(NOW as u64).expect("status");
-        let on_extras = StatusExtras {
-            usage_access_off: true,
-            ..StatusExtras::default()
-        };
         let on: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &on_extras).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert_eq!(on["usageAccessOff"], json!(true));
         assert!(on.get("unreadableClauses").is_none());
-        let plain = status_json(&status, &StatusExtras::default()).unwrap();
-        let off: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        w.usage_access_off = false;
+        let status = w.build_status(NOW as u64).expect("status");
+        let off: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert!(off.get("usageAccessOff").is_none());
-        assert_eq!(plain, serde_json::to_string(&status).unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -12404,15 +12377,19 @@ mod parity_port_tests {
     fn status_names_an_app_it_cannot_suspend() {
         let (mut w, subj, base, _) = paired("unenforceable-status");
         let _ = w.tick(Some(&subj), true, NOW, None);
-        let status = w.build_status(NOW as u64).expect("status");
         w.set_unenforceable_apps(r#"["com.example.home", " ", "com.example.home"]"#);
+        let status = w.build_status(NOW as u64).expect("status");
         let v: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &w.status_extras()).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert_eq!(v["unenforceableApps"], json!(["com.example.home"]));
         w.set_unenforceable_apps("[]");
-        assert_eq!(w.status_extras(), StatusExtras::default());
+        let plain = w.build_status(NOW as u64).expect("status");
+        assert_eq!(plain.unenforceable_apps, None);
+        assert_eq!(plain.usage_access_off, None);
+        assert_eq!(plain.unreadable_clauses, None);
+        assert_eq!(plain.ledger_unreadable, None);
         w.set_unenforceable_apps("not json");
-        assert!(w.status_extras().unenforceable_apps.is_empty());
+        assert_eq!(w.build_status(NOW as u64).unwrap().unenforceable_apps, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
