@@ -873,6 +873,15 @@ export interface CharterContextValue {
   removeDevice: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
   /** Try a device's pending release again, finishing what it was for. */
   retryRelease: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
+  /**
+   * The guardian's explicit "Remove anyway", after its own confirmation, for
+   * a device whose release can never go (lost, wiped, no signer, held for a
+   * home network that will not come back): finish what the release was for
+   * without it. With no `deviceId`, the child whose removal is waiting on
+   * unreleased devices goes, with them. Refuses unless every device it
+   * forgets has a release pending: never a way round a release that could go.
+   */
+  removeAnyway: (childId: string, deviceId?: string) => void;
 
   // Stage 1 intake — mock a device-originated ask (demo + seed parity)
   simulateDeviceRequest: (
@@ -1613,6 +1622,41 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
     },
     [removeDevice, removeChild, unpairDevice],
+  );
+
+  const removeAnyway = useCallback(
+    (childId: string, deviceId?: string) => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      if (!child) return;
+      const keyed = child.devices.filter((d) => !!d.devicePubkey);
+      const targets = deviceId ? keyed.filter((d) => d.id === deviceId) : keyed;
+      if (targets.length === 0 || targets.some((d) => !d.releasePending)) {
+        throw new Error("Only a device whose release did not go can be removed without it.");
+      }
+      const note = "It stays locked to the last rules you sent and can no longer be changed from this app.";
+      if (!deviceId) {
+        dispatchNow({ type: "REMOVE_CHILD", childId });
+        return;
+      }
+      const device = targets[0];
+      const pending = device.releasePending!;
+      if (pending.action === "unpair") {
+        dispatchNow({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
+        dispatchNow({ type: "SET_DEVICE_PAIRING", childId, deviceId, pairing: "unpaired", devicePubkey: null });
+        addActivity(childId, "rule-changed", `You disconnected ${device.label} without releasing it. ${note}`);
+        return;
+      }
+      dispatchNow({ type: "REMOVE_DEVICE", childId, deviceId });
+      addActivity(childId, "rule-changed", `You removed ${device.label} without releasing it. ${note}`);
+      // The child's own removal was waiting only on devices like this one.
+      if (pending.action === "remove-child") {
+        const left = stateRef.current.children.find((c) => c.id === childId);
+        if (left && !left.devices.some((d) => d.releasePending?.action === "remove-child")) {
+          dispatchNow({ type: "REMOVE_CHILD", childId });
+        }
+      }
+    },
+    [addActivity, dispatchNow],
   );
 
   // --- Stage 1 intake (mock a device-originated ask) -------------------
@@ -3672,6 +3716,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       recordDeviceRelays,
       removeDevice,
       retryRelease,
+      removeAnyway,
       simulateDeviceRequest,
       setSchedule,
       setBudget,
@@ -3734,6 +3779,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       recordDeviceRelays,
       removeDevice,
       retryRelease,
+      removeAnyway,
       simulateDeviceRequest,
       setSchedule,
       setBudget,

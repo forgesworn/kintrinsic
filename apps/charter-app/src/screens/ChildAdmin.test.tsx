@@ -62,6 +62,7 @@ function makeStore(children: Child[], extra: Record<string, unknown> = {}) {
     unpairDevice: vi.fn(async () => ({ outcome: "released" })),
     removeDevice: vi.fn(async () => ({ outcome: "released" })),
     retryRelease: vi.fn(async () => ({ outcome: "released" })),
+    removeAnyway: vi.fn(),
     resendRules: vi.fn(async () => ({ outcome: "sent", message: "Their rules went to Sam's laptop" })),
     reconnectDevice: vi.fn(),
     sendLinuxUpdate: vi.fn(async () => true),
@@ -213,6 +214,25 @@ describe("child administration", () => {
       expect(container.textContent).toContain("Couldn't reach any relay.");
       await clickAndSettle("Try releasing Sam's laptop again");
       expect(s.retryRelease).toHaveBeenCalledWith("c1", "d1");
+    });
+
+    it("offers Remove anyway after Try again, only behind a confirmation that names the device", async () => {
+      const pending = laptop({ releasePending: { action: "remove", error: "Couldn't reach any relay.", at: 1 } });
+      const s = makeStore([sam([pending])]);
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      const order = labels();
+      expect(order.indexOf("Try releasing Sam's laptop again")).toBeLessThan(order.indexOf("Remove anyway"));
+      click("Remove anyway");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(
+        "Remove Sam's laptop without releasing it? Sam's laptop will stay locked to the last rules you sent, and can no longer be changed from this app.",
+      );
+      click("Keep it");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      click("Remove anyway");
+      const confirm = [...container.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Remove anyway");
+      act(() => confirm[confirm.length - 1].click());
+      expect(s.removeAnyway).toHaveBeenCalledWith("c1", "d1");
     });
 
     it("leaving after Disconnect or Remove replaces the page, so Back doesn't return to it", async () => {
@@ -424,6 +444,24 @@ describe("child administration", () => {
       expect(window.location.hash).not.toBe("#/home");
       expect(container.textContent).toContain("Couldn't reach any relay.");
       expect(button("Try again")).toBeTruthy();
+    });
+
+    it("after a failed removal, Remove anyway asks first, naming the unreleased devices", async () => {
+      const c = sam([laptop({ releasePending: { action: "remove-child", error: "x", at: 1 } })]);
+      const s = makeStore([c], {
+        removeChild: vi.fn(async () => ({ outcome: "failed", message: "Couldn't reach any relay." })),
+      });
+      render(<ChildManage child={c} />, s);
+      click("Remove Sam");
+      await clickAndSettle("Remove Sam");
+      click("Remove anyway");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(
+        "Remove Sam without releasing Sam's laptop? It will stay locked to the last rules you sent, and can no longer be changed from this app.",
+      );
+      const confirm = [...container.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Remove anyway");
+      act(() => confirm[confirm.length - 1].click());
+      expect(s.removeAnyway).toHaveBeenCalledWith("c1");
     });
 
     it("Rename saves the new name and colour", () => {

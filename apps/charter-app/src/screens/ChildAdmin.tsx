@@ -345,9 +345,17 @@ export function ChildDeviceSettings({ child }: { child: Child }) {
 // Manage the child
 // ---------------------------------------------------------------------------
 
+/** "A", "A and B", "A, B and C". */
+function joinLabels(labels: string[]): string {
+  return labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+}
+
 /** Rename / colour and Remove child. */
 export function ChildManage({ child }: { child: Child }) {
-  const { editChild, removeChild } = useCharter();
+  const { editChild, removeChild, removeAnyway } = useCharter();
+  const [confirmingAnyway, setConfirmingAnyway] = useState(false);
+  // Devices whose release did not go: the child's removal waits on them.
+  const unreleased = child.devices.filter((d) => d.releasePending);
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(child.name);
   // The colour spot is how a ward is recognised at a glance on every screen —
@@ -454,6 +462,41 @@ export function ChildManage({ child }: { child: Child }) {
                 {removeError}
               </p>
             )}
+            {removeError && unreleased.length > 0 && !confirmingAnyway && (
+              <Button
+                variant="secondary"
+                block
+                style={{ marginTop: 8 }}
+                disabled={removing}
+                onClick={() => setConfirmingAnyway(true)}
+              >
+                Remove anyway
+              </Button>
+            )}
+            {removeError && unreleased.length > 0 && confirmingAnyway && (
+              <div style={{ marginTop: 10 }}>
+                <Banner tone="warn">
+                  Remove {child.name} without releasing {joinLabels(unreleased.map((d) => d.label))}?{" "}
+                  {unreleased.length === 1 ? "It" : "They"} will stay locked to the last rules you
+                  sent, and can no longer be changed from this app.
+                </Banner>
+                <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
+                  <Button variant="secondary" block onClick={() => setConfirmingAnyway(false)}>
+                    Keep
+                  </Button>
+                  <Button
+                    variant="danger"
+                    block
+                    onClick={() => {
+                      removeAnyway(child.id);
+                      go("home");
+                    }}
+                  >
+                    Remove anyway
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Card>
@@ -488,8 +531,10 @@ export function DevicePage({
 }
 
 function DeviceDetail({ child, device, onDone }: { child: Child; device: Device; onDone: () => void }) {
-  const { unpairDevice, removeDevice, retryRelease, reconnectDevice, resendRules, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
+  const { unpairDevice, removeDevice, retryRelease, removeAnyway, reconnectDevice, resendRules, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
     useCharter();
+  // "Remove anyway" waits for its own confirmation.
+  const [confirmingAnyway, setConfirmingAnyway] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [releasing, setReleasing] = useState(false);
   const [resending, setResending] = useState(false);
@@ -770,6 +815,44 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
           >
             Try again
           </Button>
+          {/* For a device that can never answer: lost, wiped, or waiting for a
+              home network it will not come back to. Never done silently. */}
+          {!confirmingAnyway ? (
+            <Button
+              variant="secondary"
+              block
+              style={{ marginTop: 8 }}
+              disabled={releasing}
+              onClick={() => setConfirmingAnyway(true)}
+            >
+              {device.releasePending.action === "unpair" ? "Disconnect anyway" : "Remove anyway"}
+            </Button>
+          ) : (
+            <div style={{ marginTop: 10 }}>
+              <Banner tone="warn">
+                {device.releasePending.action === "unpair" ? "Disconnect" : "Remove"} {device.label} without
+                releasing it? {device.label} will stay locked to the last rules you sent, and can no
+                longer be changed from this app.
+              </Banner>
+              <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
+                <Button variant="secondary" block onClick={() => setConfirmingAnyway(false)}>
+                  Keep it
+                </Button>
+                <Button
+                  variant="danger"
+                  block
+                  onClick={() => {
+                    const removed = device.releasePending?.action !== "unpair";
+                    removeAnyway(child.id, device.id);
+                    setConfirmingAnyway(false);
+                    if (removed) onDone();
+                  }}
+                >
+                  {device.releasePending.action === "unpair" ? "Disconnect anyway" : "Remove anyway"}
+                </Button>
+              </div>
+            </div>
+          )}
         </Card>
       )}
 
