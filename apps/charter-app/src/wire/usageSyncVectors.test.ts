@@ -91,3 +91,64 @@ describe("usageSync frozen vectors (TS producer)", () => {
     expect(built.elsewhereMinutesToday).toBeUndefined();
   });
 });
+
+// The chargeable-minutes union (learning excluded). Until the shared file
+// carries a vector with `elsewhereChargeableMinutesToday`, the inline example
+// pins it; once it does, every such vector must come out of the builder too.
+describe("usageSync chargeable union (TS producer)", () => {
+  const bitsOf = (...minutes: number[]) => {
+    const b = emptyMinutes();
+    for (const m of minutes) setMinute(b, m);
+    return encodeMinutes(b);
+  };
+
+  it("with-chargeable-union: learning minutes are active but not chargeable", () => {
+    const built = buildUsageSyncForDevice({
+      subject: SUBJECT,
+      receiverMachine: RECEIVER,
+      dayKey: "2026-06-29",
+      ts: 1782734580,
+      devices: [
+        { machine: RECEIVER, secs: 0 },
+        // Minute 719 was learning on the other device.
+        { machine: "bb".repeat(32), secs: 180, minutesB64: bitsOf(718, 719, 720), chargeableB64: bitsOf(718, 720) },
+      ],
+    });
+    expect(JSON.parse(JSON.stringify(built))).toEqual({
+      v: 1,
+      subject: SUBJECT,
+      ts: 1782734580,
+      dayKey: "2026-06-29",
+      spentElsewhereTodaySecs: 180,
+      elsewhereMinutesToday: bitsOf(718, 719, 720),
+      elsewhereChargeableMinutesToday: bitsOf(718, 720),
+    });
+  });
+
+  const shared = doc.vectors.filter((v) => typeof v.payload.elsewhereChargeableMinutesToday === "string");
+  it.runIf(shared.length > 0)("every shared vector with a chargeable union comes out of the builder", () => {
+    for (const { name, payload } of shared) {
+      // One other device carrying what the payload says was spent elsewhere.
+      const built = buildUsageSyncForDevice({
+        subject: payload.subject as string,
+        receiverMachine: RECEIVER,
+        dayKey: payload.dayKey as string,
+        ts: payload.ts as number,
+        devices: [
+          { machine: RECEIVER, secs: 0 },
+          {
+            machine: "bb".repeat(32),
+            secs: payload.spentElsewhereTodaySecs as number,
+            minutesB64: payload.elsewhereMinutesToday as string | undefined,
+            chargeableB64: payload.elsewhereChargeableMinutesToday as string,
+          },
+        ],
+      });
+      // The builder sends no weekly fields yet (see with-week-scalars).
+      const day = Object.fromEntries(
+        Object.entries(payload).filter(([k]) => k !== "weekKey" && k !== "spentElsewhereWeekSecs"),
+      );
+      expect(JSON.parse(JSON.stringify(built)), name).toEqual(day);
+    }
+  });
+});
