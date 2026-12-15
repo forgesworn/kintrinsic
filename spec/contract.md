@@ -521,16 +521,22 @@ enforcer the two are the same thing, so the lock math, the time-left readout
 and STATUS need no new cases), and that ledger is idempotent by id. The clause
 is re-read every tick, so `id` — not the clause slot — is what keeps one gift
 to one application; a SECOND gift is a new id and therefore genuinely adds
-again. Rollback protection is unchanged: the per-(subject, kind) monotonic
-`issuedAt` floor still refuses a replayed older gift.
+again. Gifts are accepted **by id, not latest-wins**, so the per-(subject,
+kind) `issuedAt` floor does **not** apply to them: relays serve newest first,
+and the newer of two gifts would otherwise shut out the older. A gift still
+needs a valid signature from the pinned guardian, must not predate the
+pairing, and is refused once its `expiresAt` has passed. Replay protection is
+by id: a device remembers each applied gift's `id` until that gift expires,
+so a replayed gift is either remembered or already dead.
 
-Because the clause slot holds only the latest gift, a device also files each
+Because the clause slot holds only the latest gift, a device files each
 accepted gift under its `id` (a device-local record, store key `103`, cleared
-on release) before the slot's floor moves, and keeps it until the gift is
-applied to a durable extension ledger or expires. Two gifts accepted in one
-poll, or a restart between acceptance and application, therefore lose
-nothing. Wardens apply every live filed gift, not just the slot's
-(`charter_spine::gifts`).
+on release), and keeps it until the gift is applied to a durable extension
+ledger or expires. Two gifts in one poll, in either order, an older gift
+arriving after a newer one, or a restart between acceptance and application
+therefore lose nothing. Wardens apply every live filed gift, not just the
+slot's (`charter_spine::gifts`). Every other clause kind in one poll is
+filed oldest `issuedAt` first.
 
 **Which pool** is the DEVICE's call, never the guardian's: minutes charged to
 the budget pool while a closed window is what is holding the ward out would

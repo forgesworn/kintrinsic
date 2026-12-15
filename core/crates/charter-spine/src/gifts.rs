@@ -50,26 +50,28 @@ fn save(store: &impl ChildClauseStore, subject_hex: &str, mut rec: PendingGifts)
     Ok(())
 }
 
-/// File an accepted gift clause body under its id. Idempotent: a gift
-/// already filed is left as it is. Expired gifts are pruned on the way.
-/// A body that is not a gift is ignored.
+/// File an accepted gift clause body under its id. `Ok(true)` when it was
+/// newly filed; a gift already filed or retired is left as it is
+/// (`Ok(false)`), as is a body that is not a gift. Expired gifts are pruned
+/// on the way: a retired id is kept until its gift expires, so the caller
+/// must refuse an expired gift for a replay never to land.
 pub fn record_pending_gift(
     store: &impl ChildClauseStore,
     subject_hex: &str,
     body: &serde_json::Value,
     now: u64,
-) -> SysResult<()> {
+) -> SysResult<bool> {
     let Ok(gift) = serde_json::from_value::<GiftBody>(body.clone()) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut rec = load(store, subject_hex)?;
     if rec.gifts.contains_key(&gift.id) || rec.retired.contains_key(&gift.id) {
-        return Ok(());
+        return Ok(false);
     }
     rec.gifts.retain(|_, g| g.expires_at > now);
     rec.retired.retain(|_, exp| *exp > now);
     rec.gifts.insert(gift.id.clone(), gift);
-    save(store, subject_hex, rec)
+    save(store, subject_hex, rec).map(|()| true)
 }
 
 /// Every gift for this ward that should be applied now, oldest first: the

@@ -1123,6 +1123,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             None => ClauseSlot::Machine,
         };
 
+        if payload.kind == ClauseKind::Gift {
+            return self.gift_disposition(received, &slot, &pinned, now);
+        }
+
         // A sidecar floor (the record torn, or left below the sidecar by a
         // crash) takes the pinned guardian's re-send at the floor itself
         // (R2-7): `verify_bound` is one below it.
@@ -1136,22 +1140,6 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let prev = floor.and_then(|f| f.verify_bound());
         match verify_clause(&received.clause, &pinned, payload.kind, prev, now) {
             Ok(vc) => {
-                // A gift is filed under its id BEFORE the slot's floor moves:
-                // the slot keeps only the latest, and a write failure here
-                // leaves the floor where it was, so the gift comes again.
-                if payload.kind == ClauseKind::Gift {
-                    if let ClauseSlot::Child(subject_hex) = &slot {
-                        if let Err(e) = crate::gifts::record_pending_gift(
-                            self.sys.child_clauses(),
-                            subject_hex,
-                            vc.body(),
-                            now,
-                        ) {
-                            warn_write_failed(&format!("pending gifts {subject_hex}"), e);
-                            return ClauseDisposition::WriteFailed;
-                        }
-                    }
-                }
                 let body = serde_json::to_string(vc.body()).unwrap_or_default();
                 match self.slot_put(&slot, store_key, vc.issued_at(), &body) {
                     Ok(true) => ClauseDisposition::Stored,
@@ -1170,6 +1158,56 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 self.stale_clause_disposition(&slot, store_key, floor, &payload)
             }
             Err(_) => ClauseDisposition::Refused,
+        }
+    }
+
+    /// Gifts are accepted by id, not latest-wins, so the slot's `issuedAt`
+    /// floor does not apply: relays serve newest first, and the newer of two
+    /// gifts would otherwise shut out the older. Signature, pinning, the
+    /// pairing floor (checked by the caller) and the gift's own expiry still
+    /// do. A retired id is remembered until its gift expires, and an expired
+    /// gift is refused here, so a replay can never land twice. The slot still
+    /// gets the newest gift, for a warden that reads only the slot.
+    fn gift_disposition(
+        &self,
+        received: &ReceivedClause,
+        slot: &ClauseSlot,
+        pinned: &PubKey,
+        now: u64,
+    ) -> ClauseDisposition {
+        let ClauseSlot::Child(subject_hex) = slot else {
+            return ClauseDisposition::Refused;
+        };
+        let Ok(vc) = verify_clause(&received.clause, pinned, ClauseKind::Gift, None, now) else {
+            return ClauseDisposition::Refused;
+        };
+        let live = serde_json::from_value::<charter_proto::GiftBody>(vc.body().clone())
+            .ok()
+            .and_then(|g| g.minutes_now(now));
+        if live.is_none() {
+            return ClauseDisposition::Refused;
+        }
+        let filed = match crate::gifts::record_pending_gift(
+            self.sys.child_clauses(),
+            subject_hex,
+            vc.body(),
+            now,
+        ) {
+            Ok(filed) => filed,
+            Err(e) => {
+                warn_write_failed(&format!("pending gifts {subject_hex}"), e);
+                return ClauseDisposition::WriteFailed;
+            }
+        };
+        let store_key = ClauseKind::Gift.store_key();
+        let body = serde_json::to_string(vc.body()).unwrap_or_default();
+        match self.slot_put(slot, store_key, vc.issued_at(), &body) {
+            Err(e) => {
+                warn_write_failed(&slot.describe(store_key), e);
+                ClauseDisposition::WriteFailed
+            }
+            Ok(slotted) if filed || slotted => ClauseDisposition::Stored,
+            Ok(_) => ClauseDisposition::Unchanged,
         }
     }
 
@@ -1466,7 +1504,15 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 return counts;
             }
         }
-        for clause in self.transport.poll_clauses(cursor, now).await {
+        // Oldest first: a relay serves newest first, and each slot keeps
+        // only the latest, so this files every clause in the order issued.
+        let mut clauses = self.transport.poll_clauses(cursor, now).await;
+        clauses.sort_by_key(|c| {
+            ClausePayload::from_json(&c.clause.content)
+                .map(|p| p.issued_at)
+                .unwrap_or(u64::MAX)
+        });
+        for clause in clauses {
             counts.clauses_seen += 1;
             let outcome = {
                 let _turn = self.handlers.lock().await;

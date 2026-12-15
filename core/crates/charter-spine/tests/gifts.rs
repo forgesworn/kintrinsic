@@ -44,3 +44,79 @@ async fn two_gifts_in_one_poll_both_reach_the_warden() {
     retire_gift(b.sys().child_clauses(), &subject, "g2", NOW).unwrap();
     assert!(live_gifts(b.sys().child_clauses(), &subject, NOW).is_empty());
 }
+
+fn broker(guardian: &TestGuardian) -> Broker<MockSystem, MockTransport, ScriptedEntropy> {
+    Broker::new(
+        MockSystem::new(NOW),
+        MockTransport::new(guardian.pubkey(), PubKey::from_bytes([0x42; 32])),
+        ScriptedEntropy::new(1),
+        EnactorRegistry::new(),
+        Box::new(NullEventSink),
+        WARD,
+    )
+}
+
+fn live_ids(b: &Broker<MockSystem, MockTransport, ScriptedEntropy>) -> Vec<String> {
+    live_gifts(b.sys().child_clauses(), &WARD.to_hex(), NOW)
+        .into_iter()
+        .map(|g| g.id)
+        .collect()
+}
+
+/// Relays serve newest first: the newer gift must not shut out the older.
+#[tokio::test]
+async fn gifts_served_newest_first_both_land() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let older = ClauseBuilder::gift(NOW - 20, "g1", 10, NOW + 3600).build(&guardian);
+    let newer = ClauseBuilder::gift(NOW - 10, "g2", 20, NOW + 3600).build(&guardian);
+    b.transport().deliver_clause(newer, guardian.pubkey());
+    b.transport().deliver_clause(older, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 2);
+    assert_eq!(live_ids(&b), ["g1", "g2"]);
+}
+
+#[tokio::test]
+async fn an_older_gift_in_a_later_poll_still_lands() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let newer = ClauseBuilder::gift(NOW - 10, "g2", 20, NOW + 3600).build(&guardian);
+    b.transport().deliver_clause(newer, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 1);
+    let older = ClauseBuilder::gift(NOW - 20, "g1", 10, NOW + 3600).build(&guardian);
+    b.transport().deliver_clause(older, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 1);
+    assert_eq!(live_ids(&b), ["g1", "g2"]);
+}
+
+/// An expired gift is refused outright, and a retired one is never offered
+/// again however often it is replayed.
+#[tokio::test]
+async fn an_expired_or_retired_gift_does_not_land_again() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let dead = ClauseBuilder::gift(NOW - 20, "old", 10, NOW - 1).build(&guardian);
+    b.transport().deliver_clause(dead, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 0);
+
+    let g = ClauseBuilder::gift(NOW - 10, "g1", 10, NOW + 3600).build(&guardian);
+    b.transport().deliver_clause(g.clone(), guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 1);
+    retire_gift(b.sys().child_clauses(), &WARD.to_hex(), "g1", NOW).unwrap();
+    b.transport().deliver_clause(g, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 0);
+    assert!(live_ids(&b).is_empty());
+}
+
+/// Each poll files clauses oldest first, so a newer schedule served ahead
+/// of an older one is the one left standing, and both are counted.
+#[tokio::test]
+async fn a_poll_files_clauses_in_the_order_issued() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let older = ClauseBuilder::schedule(NOW - 20).build(&guardian);
+    let newer = ClauseBuilder::schedule(NOW - 10).build(&guardian);
+    b.transport().deliver_clause(newer, guardian.pubkey());
+    b.transport().deliver_clause(older, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 2);
+}
