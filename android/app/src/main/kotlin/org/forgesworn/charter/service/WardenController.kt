@@ -679,6 +679,9 @@ class WardenController(
         val applyRestrictions = d.configured && d.enforceMode != CharterCore.Mode.OBSERVE
         val ward = d.subject ?: ""
         guard.run("baseline", ward) { syncBaseline(applyRestrictions, d.held, nowUnix) }
+        // A release takes our Home pin down whatever the mode, Observe
+        // included, where the app gate below does not run.
+        if (d.subject == null) guard.run("homePin", ward) { appGate.releaseHome() }
 
         // Each effect on its own: a notification that throws must not swallow
         // the ones after it either.

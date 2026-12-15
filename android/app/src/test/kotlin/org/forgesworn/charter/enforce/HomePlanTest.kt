@@ -1,6 +1,7 @@
 package org.forgesworn.charter.enforce
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -84,5 +85,85 @@ class HomePlanTest {
         val p = homePlan(null, listOf(pixel), null, named = { true }, installed = installed)
         assertEquals(setOf(pixel), p.exempt)
         assertNull(p.pin)
+    }
+
+    // --- the pin itself: recorded before it is set, lifted only when ours ---
+
+    private class FakeOps(
+        var recordOk: Boolean = true,
+        var clearOk: Boolean = true,
+        var addOk: Boolean = true,
+    ) : HomePinOps {
+        val calls = mutableListOf<String>()
+        var record: HomePin? = null
+        override fun record(pin: HomePin?): Boolean {
+            calls += "record $pin"
+            if (recordOk) record = pin
+            return recordOk
+        }
+        override fun clear(system: String): Boolean { calls += "clear $system"; return clearOk }
+        override fun add(pin: HomePin): Boolean { calls += "add $pin"; return addOk }
+    }
+
+    @Test
+    fun `the pin is recorded before it is set`() {
+        val ops = FakeOps()
+        val want = HomePin(pixel, feed)
+        assertEquals(want to true, setHomePin(want, null, ops))
+        assertEquals(listOf("record $want", "add $want"), ops.calls)
+    }
+
+    @Test
+    fun `a pin whose record will not save is never set`() {
+        val ops = FakeOps(recordOk = false)
+        val want = HomePin(pixel, feed)
+        assertEquals(null to false, setHomePin(want, null, ops))
+        assertTrue(ops.calls.none { it.startsWith("add") })
+    }
+
+    @Test
+    fun `a pin the platform refuses is still recorded, so it is lifted`() {
+        val ops = FakeOps(addOk = false)
+        val want = HomePin(pixel, feed)
+        val (record, ok) = setHomePin(want, null, ops)
+        assertFalse(ok)
+        assertEquals(want, record)
+    }
+
+    @Test
+    fun `moving launcher takes the old pin down first, while it is recorded`() {
+        val other = "com.android.launcher3"
+        val ops = FakeOps()
+        val old = HomePin(other, feed)
+        val want = HomePin(pixel, feed)
+        assertEquals(want to true, setHomePin(want, old, ops))
+        assertEquals(listOf("clear $other", "record null", "record $want", "add $want"), ops.calls)
+        // If the old one will not come down, the new one is not set.
+        val stuck = FakeOps(clearOk = false)
+        assertEquals(old to false, setHomePin(want, old, stuck))
+        assertEquals(listOf("clear $other"), stuck.calls)
+    }
+
+    @Test
+    fun `a recorded pin is set again once after a start`() {
+        val pin = HomePin(pixel, feed)
+        assertTrue(homePinDue(pin, pin, currentHome = pixel, setThisProcess = false))
+        assertFalse(homePinDue(pin, pin, currentHome = pixel, setThisProcess = true))
+        assertTrue(homePinDue(pin, pin, currentHome = feed, setThisProcess = true))
+        assertTrue(homePinDue(pin, null, currentHome = pixel, setThisProcess = true))
+    }
+
+    @Test
+    fun `a release unsuspends the app first, then lifts the pin and its record`() {
+        val pin = HomePin(pixel, feed)
+        val ops = FakeOps()
+        var unsuspended = false
+        assertTrue(releaseHomePin(pin, { unsuspended = true; true }, ops))
+        assertTrue(unsuspended)
+        assertEquals(listOf("clear $pixel", "record null"), ops.calls)
+        // While the app stays suspended the pin stays: Home is never a suspended app.
+        val held = FakeOps()
+        assertFalse(releaseHomePin(pin, { false }, held))
+        assertTrue(held.calls.isEmpty())
     }
 }

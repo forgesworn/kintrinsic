@@ -51,6 +51,10 @@ interface AppGateOps {
      *  (a third-party Home with no system launcher to stand in), for STATUS. */
     fun unenforceableApps(): Set<String> = emptySet()
 
+    /** Take down our Home pin, if any, for a release whatever the mode: the
+     *  app it stood in for is unsuspended first. Never throws. */
+    fun releaseHome() {}
+
     /**
      * Level-triggered "remove from device" (2026-08-27). [desired] is the set
      * that must be HIDDEN right now — gone from the launcher, the drawer and
@@ -949,6 +953,10 @@ class DpmAppGateOps(
 
     @Volatile private var unenforceable: Set<String> = emptySet()
 
+    /** Whether a recorded pin has been set in this process. The platform
+     *  cannot be asked, so the first pass after a start sets it again. */
+    private var pinSetThisProcess = false
+
     override fun unenforceableApps(): Set<String> = unenforceable
 
     override fun reconcile(
@@ -997,29 +1005,28 @@ class DpmAppGateOps(
         }
         unsuspendExempt()
         // The pin goes up BEFORE the third-party Home is suspended, so the
-        // phone is never left without one. If it cannot, that Home is not
-        // suspended and STATUS says so.
+        // phone is never left without one, and is recorded before it is set,
+        // so a pin of ours is never one nothing knows to clear. If it cannot
+        // be set, that Home is not suspended and STATUS says so.
+        var recorded = pinned
         val want = plan.pin
-        if (want != null && (want != pinned || currentHome != want.system)) {
+        if (want != null && homePinDue(want, pinned, currentHome, pinSetThisProcess)) {
             val target = homes.firstOrNull { it.system && it.pkg == want.system }
-            val ok = target != null && want.system !in failed && runCatching {
-                if (pinned != null && pinned.system != want.system) {
-                    dpm.clearPackagePersistentPreferredActivities(admin, pinned.system)
-                }
-                dpm.addPersistentPreferredActivity(
-                    admin,
-                    homeFilter(),
-                    ComponentName(target.pkg, target.activity),
-                )
-            }.isSuccess && homePins.write(want)
-            if (!ok) {
+            val (record, ok) = if (target == null || want.system in failed) {
+                pinned to false
+            } else {
+                setHomePin(want, pinned, pinOps(target))
+            }
+            recorded = record
+            if (ok) {
+                if (!pinSetThisProcess || want != pinned) Log.i(TAG, "pinned ${want.system} as Home in place of ${want.forPkg}")
+                pinSetThisProcess = true
+            } else {
                 if (want.forPkg !in unenforceable) {
                     Log.w(TAG, "could not pin ${want.system} as Home; leaving ${want.forPkg} unsuspended")
                 }
                 plan = HomePlan(plan.exempt + want.forPkg, null, want.forPkg)
                 unsuspendExempt()
-            } else {
-                Log.i(TAG, "pinned ${want.system} as Home in place of ${want.forPkg}")
             }
         }
         unenforceable = setOfNotNull(plan.unenforceable)
@@ -1054,18 +1061,48 @@ class DpmAppGateOps(
         }
         // Our pin comes down only once the third-party Home is unsuspended
         // (above, or exempt and never suspended), and only our own.
-        if (plan.pin == null && pinned != null && pinned.forPkg !in failed) {
-            val cleared = runCatching {
-                dpm.clearPackagePersistentPreferredActivities(admin, pinned.system)
-            }.isSuccess
-            if (cleared && homePins.write(null)) {
-                Log.i(TAG, "Home pin on ${pinned.system} lifted")
-            } else {
-                Log.w(TAG, "could not lift the Home pin on ${pinned.system}; retrying")
-            }
-        }
+        val lift = recorded
+        if (plan.pin == null && lift != null && lift.forPkg !in failed) liftPin(lift)
         if (failed.isNotEmpty()) Log.w(TAG, "could not update: ${failed.joinToString()}")
         return failed
+    }
+
+    /** The pin calls, against the platform and [homePins]; [target] is the
+     *  launcher activity an add pins. */
+    private fun pinOps(target: HomeLauncher? = null) = object : HomePinOps {
+        override fun record(pin: HomePin?) = homePins.write(pin)
+        override fun clear(system: String) =
+            runCatching { dpm.clearPackagePersistentPreferredActivities(admin, system) }.isSuccess
+        override fun add(pin: HomePin) = target != null && runCatching {
+            dpm.addPersistentPreferredActivity(admin, homeFilter(), ComponentName(target.pkg, target.activity))
+        }.isSuccess
+    }
+
+    /** Clear [pin], ours, then its record; false (retried) if either fails. */
+    private fun liftPin(pin: HomePin): Boolean {
+        val ops = pinOps()
+        val cleared = ops.clear(pin.system) && ops.record(null)
+        if (cleared) {
+            pinSetThisProcess = false
+            Log.i(TAG, "Home pin on ${pin.system} lifted")
+        } else {
+            Log.w(TAG, "could not lift the Home pin on ${pin.system}; retrying")
+        }
+        return cleared
+    }
+
+    override fun releaseHome() {
+        val pin = homePins.read().getOrNull() ?: return
+        val done = releaseHomePin(pin, unsuspend = {
+            val stuck = runCatching { dpm.setPackagesSuspended(admin, arrayOf(pin.forPkg), false).toList() }
+                .getOrDefault(listOf(pin.forPkg))
+            // A package that is gone needs nothing lifted.
+            pin.forPkg !in stuck || installedAmong(context, listOf(pin.forPkg)).isEmpty()
+        }, ops = pinOps())
+        if (done) {
+            pinSetThisProcess = false
+            Log.i(TAG, "Home pin on ${pin.system} lifted on release")
+        }
     }
 
     private fun homeFilter() = android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply {

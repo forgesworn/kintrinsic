@@ -54,6 +54,50 @@ fun homePlan(
     return HomePlan(system, HomePin(fallback, third), null)
 }
 
+/** The platform and record calls a Home pin takes; each false on failure. */
+interface HomePinOps {
+    /** Save the record of our pin (null for none). */
+    fun record(pin: HomePin?): Boolean
+
+    /** Clear our persistent Home preference on [system]. */
+    fun clear(system: String): Boolean
+
+    /** Set [pin]'s launcher as the persistent Home. */
+    fun add(pin: HomePin): Boolean
+}
+
+/**
+ * Whether [want] must be set this pass: it is new, Home does not resolve to
+ * it, or it has not been set since the process started (the platform cannot
+ * be asked, so a recorded pin is set again once after a start).
+ */
+fun homePinDue(want: HomePin, recorded: HomePin?, currentHome: String?, setThisProcess: Boolean): Boolean =
+    want != recorded || currentHome != want.system || !setThisProcess
+
+/**
+ * Set [want], recorded first so a pin of ours is never one nothing knows to
+ * clear. Moving from another launcher takes the old pin down first, while its
+ * record still names it. Returns the record as it then stands, and whether
+ * [want] is set; when it is not, the caller lifts what is recorded.
+ */
+fun setHomePin(want: HomePin, recorded: HomePin?, ops: HomePinOps): Pair<HomePin?, Boolean> {
+    var now = recorded
+    if (recorded != null && recorded.system != want.system) {
+        if (!ops.clear(recorded.system) || !ops.record(null)) return now to false
+        now = null
+    }
+    if (!ops.record(want)) return now to false
+    return want to ops.add(want)
+}
+
+/**
+ * Take down [pin] on a release: the app it stood in for is unsuspended
+ * first ([unsuspend]), so Home is never a suspended app; then the pin, then
+ * its record. False when any step failed (retried on the next tick).
+ */
+fun releaseHomePin(pin: HomePin, unsuspend: () -> Boolean, ops: HomePinOps): Boolean =
+    unsuspend() && ops.clear(pin.system) && ops.record(null)
+
 /**
  * Where the Home pin we hold is remembered, so only our own is ever cleared.
  * Device-protected storage, opened on first use: the warden starts and ticks
