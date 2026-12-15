@@ -154,6 +154,19 @@ export interface SignOutcomeAt extends SignOutcome {
   issuedAt: number;
 }
 
+/** One device a batch RELEASE goes to. */
+export interface ReleaseTarget {
+  machine: string;
+  relays: string[];
+  label?: string;
+}
+
+/** What became of one device's RELEASE: `error` set means it was not sent. */
+export interface ReleaseResult {
+  machine: string;
+  error?: string;
+}
+
 /** The device a screen-lock reset is for. */
 export interface ScreenLockResetTarget {
   /** The device's own key (64 hex). */
@@ -300,6 +313,14 @@ export interface Signer {
     relays: string[],
     label?: string,
   ): Promise<{ ok: true }>;
+
+  /**
+   * RELEASE several devices under ONE confirmation (removing a child asks
+   * once for the batch, not once per device). Resolves per device: `error`
+   * set means that one was not sent. Throws `SignerCancelled` when the
+   * guardian cancels, and before signing anything when not connected.
+   */
+  releaseDevices(targets: ReleaseTarget[], detail?: string): Promise<ReleaseResult[]>;
 
   /**
    * Reset ONE device's screen lock to `newPin` (4 to 16 digits), or remove it

@@ -432,6 +432,12 @@ export interface Device {
    * whether it sets or removes the lock. Dropped on a re-pair.
    */
   screenLockReset?: DeviceScreenLockReset;
+  /**
+   * A disconnect or removal whose RELEASE was not sent (the relays failed or
+   * the signer was away). The device, and its key, stay until it is: `action`
+   * says what to finish once a retry gets through.
+   */
+  releasePending?: { action: "unpair" | "remove" | "remove-child"; error: string; at: number };
 }
 
 /** The last screen-lock reset sent to a device — see `Device.screenLockReset`. */

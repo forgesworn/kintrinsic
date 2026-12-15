@@ -33,7 +33,7 @@ import { CharterProvider, STORAGE_KEY, exportPersistedState, useCharter, type Ch
 import { RELEASED_GRACE_MS, type ReleasedDevice } from "./releasedDevices";
 import { buildCarrierRoster } from "../carrier/roster";
 import { pushCarrierRoster } from "../carrier/bridge";
-import { RELEASE_LINK_GRACE_MS, RELEASE_SEND_GRACE_MS, resetReleaseGraceForTests } from "./releaseGrace";
+import { RELEASE_LINK_GRACE_MS, resetReleaseGraceForTests } from "./releaseGrace";
 
 const DAY = 24 * 60 * 60 * 1000;
 const guardianSk = generateSecretKey();
@@ -212,7 +212,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("unpair, then an emergency-call wrap from the old machine: exactly one Activity line, saying so", async () => {
       mount();
       await settle();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       expect(current().children[0].devices[0].devicePubkey).toBeNull();
 
       relayHolds.wraps = [callWrap()];
@@ -236,7 +238,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("an emergency unlock from the old machine lands too, with the same wording", async () => {
       mount();
       await settle();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       relayHolds.wraps = [unlockWrap()];
       await settle(31_000);
       const got = presses();
@@ -250,7 +254,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("removing the child, then a held press: one line, keeping the child's id and name, shown without the child", async () => {
       mount();
       await settle();
-      act(() => api.removeChild("c1"));
+      await act(async () => {
+        await api.removeChild("c1");
+      });
       expect(current().children).toHaveLength(0);
       relayHolds.wraps = [callWrap()];
       await settle(31_000);
@@ -265,7 +271,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("removing just the device, then a held press: one line", async () => {
       mount();
       await settle();
-      act(() => api.removeDevice("c1", "d1"));
+      await act(async () => {
+        await api.removeDevice("c1", "d1");
+      });
       relayHolds.wraps = [callWrap()];
       await settle(31_000);
       expect(presses()).toHaveLength(1);
@@ -277,7 +285,9 @@ describe("a press made before the guardian disconnected the device", () => {
       mount();
       await settle();
       const before = Date.now();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       const rec = stored().releasedDevices as ReleasedDevice[];
       expect(rec).toHaveLength(1);
       expect(rec[0]).toMatchObject({
@@ -302,7 +312,9 @@ describe("a press made before the guardian disconnected the device", () => {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...seeded(), releasedDevices: "nonsense" }));
       mount();
       await settle();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       expect(stored().releasedDevices).toHaveLength(1);
     });
   });
@@ -517,7 +529,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("is held in the roster the carrier gets, unpaired and marked released, and drops out after 14 days", async () => {
       mount();
       await settle();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       const roster = buildCarrierRoster(current().children, current().releasedDevices);
       const releasedAtMs = (stored().releasedDevices as ReleasedDevice[])[0].releasedAt;
       expect(roster).toEqual([
@@ -546,16 +560,45 @@ describe("a press made before the guardian disconnected the device", () => {
 
       const releasedAtSecs = () => Math.floor((stored().releasedDevices as ReleasedDevice[])[0].releasedAt / 1000);
 
-      it("is always sent as released, with linkUntil 2 minutes out from the click, never as paired", async () => {
+      it("stays paired, keeping its key, while the release waits for approval; cancelling changes nothing", async () => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded({ signer: { connected: false, kind: "local", autoSign: false } })));
         mount();
         await settle();
-        act(() => api.unpairDevice("c1", "d1"));
-        // The persisted state says unpaired from the first moment, and holds no deadline.
+        let pending!: Promise<unknown>;
+        act(() => {
+          pending = api.unpairDevice("c1", "d1");
+        });
+        await settle(0);
+        expect(api.pendingSignature).not.toBeNull();
+        expect(current().children[0].devices[0]).toMatchObject({ pairing: "paired", devicePubkey: machinePk });
+        pushLikeTheApp();
+        expect(lastRoster()).toEqual([{ machine: machinePk, childName: "Robin", deviceLabel: "Laptop", paired: true }]);
+
+        await act(async () => {
+          api.resolveSignature(false);
+          await pending;
+        });
+        expect(current().children[0].devices[0]).toMatchObject({ pairing: "paired", devicePubkey: machinePk });
+        expect(current().children[0].devices[0].releasePending).toBeUndefined();
+        expect(current().activity).toEqual([]);
+      });
+
+      it("once the release is sent, it goes as released, never as paired", async () => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded({ signer: { connected: false, kind: "local", autoSign: false } })));
+        mount();
+        await settle();
+        let pending!: Promise<unknown>;
+        act(() => {
+          pending = api.unpairDevice("c1", "d1");
+        });
+        await settle(0);
+        await act(async () => {
+          api.resolveSignature(true);
+          await pending;
+        });
         expect(current().children[0].devices[0].pairing).toBe("unpaired");
         expect(stored().children[0].devices[0].pairing).toBe("unpaired");
         expect(JSON.stringify(stored())).not.toContain("linkUntil");
-
-        // Nothing has settled yet (the send is still being approved): 2 minutes from the click.
         pushLikeTheApp();
         expect(lastRoster()).toEqual([
           {
@@ -565,7 +608,7 @@ describe("a press made before the guardian disconnected the device", () => {
             paired: false,
             released: true,
             releasedAt: releasedAtSecs(),
-            linkUntil: Date.now() + RELEASE_SEND_GRACE_MS,
+            linkUntil: Date.now() + RELEASE_LINK_GRACE_MS,
           },
         ]);
       });
@@ -573,12 +616,13 @@ describe("a press made before the guardian disconnected the device", () => {
       it("when the send settles, linkUntil becomes that moment plus 10 seconds and the roster is pushed again; then it is omitted", async () => {
         mount();
         await settle();
-        act(() => api.unpairDevice("c1", "d1"));
-        roster.mockClear();
-        // The send resolves: the new deadline goes to the carrier by itself.
-        await settle(0);
-        expect(roster).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await api.unpairDevice("c1", "d1");
+        });
+        // The send has resolved and the device is released: the deadline is
+        // that moment plus 10 seconds.
         const settledAt = Date.now();
+        pushLikeTheApp();
         expect(lastRoster()).toEqual([
           {
             machine: machinePk,
@@ -634,13 +678,17 @@ describe("a press made before the guardian disconnected the device", () => {
         );
         mount();
         await settle();
-        act(() => api.removeDevice("c1", "d2"));
+        await act(async () => {
+        await api.removeDevice("c1", "d2");
+      });
         pushLikeTheApp();
         // The keyless device was never released: the household entry for the paired one is all there is.
         expect(lastRoster()).toEqual([
           { machine: machinePk, childName: "Robin", deviceLabel: "Laptop", paired: true },
         ]);
-        act(() => api.removeChild("c1"));
+        await act(async () => {
+          await api.removeChild("c1");
+        });
         pushLikeTheApp();
         expect(lastRoster()).toEqual([
           {
@@ -650,10 +698,10 @@ describe("a press made before the guardian disconnected the device", () => {
             paired: false,
             released: true,
             releasedAt: releasedAtSecs(),
-            linkUntil: Date.now() + RELEASE_SEND_GRACE_MS,
+            linkUntil: Date.now() + RELEASE_LINK_GRACE_MS,
           },
         ]);
-        await settle(RELEASE_SEND_GRACE_MS + 1);
+        await settle(RELEASE_LINK_GRACE_MS + 1);
         expect(lastRoster()).toEqual([
           {
             machine: machinePk,
@@ -670,7 +718,9 @@ describe("a press made before the guardian disconnected the device", () => {
     it("keeps reading the released device's own relays, so the flush can be heard", async () => {
       mount();
       await settle();
-      act(() => api.unpairDevice("c1", "d1"));
+      await act(async () => {
+        await api.unpairDevice("c1", "d1");
+      });
       relayHolds.asked = [];
       await settle(31_000);
       expect(relayHolds.asked.length).toBeGreaterThan(0);

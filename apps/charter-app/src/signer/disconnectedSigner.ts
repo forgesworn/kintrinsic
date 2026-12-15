@@ -63,6 +63,10 @@ export class DisconnectedSigner implements Signer {
     this.refuse();
   }
 
+  async releaseDevices(): Promise<never> {
+    this.refuse();
+  }
+
   async sendPairOffer(): Promise<never> {
     this.refuse();
   }

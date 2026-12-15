@@ -36,6 +36,8 @@ import {
 import type {
   DecisionContext,
   GiftOptions,
+  ReleaseResult,
+  ReleaseTarget,
   ScreenLockResetOutcome,
   ScreenLockResetTarget,
   SignOutcome,
@@ -907,6 +909,42 @@ export class RealSigner implements Signer {
     const wrap = await giftWrapRelease(machinePubkey, guardian, this.deps.now());
     await this.deps.publish(relays, wrap);
     return { ok: true };
+  }
+
+  /**
+   * RELEASE several devices under one confirmation, each sent on its own: a
+   * device the relays would not take is reported, never hidden behind the
+   * others, and never stops the rest.
+   */
+  async releaseDevices(targets: ReleaseTarget[], detail?: string): Promise<ReleaseResult[]> {
+    const guardian = this.guardian;
+    if (!guardian) throw new Error("Not sent: your signer isn't connected. Reconnect it and try again.");
+    const real = targets.filter((t) => /^[0-9a-f]{64}$/.test(t.machine));
+    if (real.length === 0) return targets.map((t) => ({ machine: t.machine }));
+    await this.authorize(
+      "clause",
+      detail ??
+        (real.length === 1
+          ? real[0].label
+            ? `Disconnect ${real[0].label} — it stops following your rules`
+            : `Release device ${shortNpub(real[0].machine)}`
+          : `Disconnect ${real.map((t) => t.label ?? shortNpub(t.machine)).join(", ")} — they stop following your rules`),
+    );
+    const out: ReleaseResult[] = [];
+    for (const t of targets) {
+      if (!real.includes(t)) {
+        out.push({ machine: t.machine });
+        continue;
+      }
+      try {
+        const wrap = await giftWrapRelease(t.machine, guardian, this.deps.now());
+        await this.deps.publish(t.relays, wrap);
+        out.push({ machine: t.machine });
+      } catch (err) {
+        out.push({ machine: t.machine, error: err instanceof Error ? err.message : "Couldn't send it." });
+      }
+    }
+    return out;
   }
 
   /**

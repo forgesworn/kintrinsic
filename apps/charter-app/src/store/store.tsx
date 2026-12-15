@@ -60,6 +60,7 @@ import {
   type ReleaseManifest,
 } from "../release/releaseEvent";
 import { SignerCancelled, type ConfirmGate } from "../signer/mockSigner";
+import { NOT_CONNECTED_MESSAGE } from "../signer/disconnectedSigner";
 import type { DecisionContext, GiftOptions, InstallDecision, Signer } from "../signer/Signer";
 import { catalogLookup } from "../data/appCatalog";
 import {
@@ -324,6 +325,7 @@ type Action =
     }
   | { type: "REMOVE_DEVICE"; childId: string; deviceId: string }
   | { type: "SET_DEVICE_LAST_SEEN"; machine: string; lastSeenAt: number }
+  | { type: "SET_DEVICE_RELEASE_PENDING"; childId: string; deviceId: string; pending: Device["releasePending"] }
   | { type: "SET_DEVICE_DEBUGGING"; childId: string; deviceId: string; debugging: DeviceDebugging }
   | { type: "SET_DEVICE_SCREEN_LOCK_RESET"; childId: string; deviceId: string; reset: DeviceScreenLockReset }
   | { type: "SET_POLICY"; childId: string; policy: Policy }
@@ -492,6 +494,19 @@ export function reducer(state: CharterState, action: Action): CharterState {
     }
     // Keyed by machine pubkey (the STATUS feed's identity), not deviceId — a
     // heartbeat arrives attributed only to the emitting device's key.
+    case "SET_DEVICE_RELEASE_PENDING":
+      return {
+        ...state,
+        children: state.children.map((c) =>
+          c.id === action.childId
+            ? mapDevice(c, action.deviceId, (d) => {
+                const { releasePending: _old, ...rest } = d;
+                void _old;
+                return action.pending ? { ...rest, releasePending: action.pending } : rest;
+              })
+            : c,
+        ),
+      };
     case "SET_DEVICE_LAST_SEEN":
       // Monotonic: "last seen" only ever moves forward. Relay/poll delivery is
       // not guaranteed chronological (the loop re-queries a rolling window every
@@ -582,6 +597,17 @@ export function reducer(state: CharterState, action: Action): CharterState {
 // Context surface
 // ---------------------------------------------------------------------------
 
+/** What became of a disconnect or removal. `failed` keeps every device
+ *  whose RELEASE did not go, marked release pending. */
+export type ReleaseOutcome =
+  | { outcome: "released" }
+  | { outcome: "cancelled" }
+  | { outcome: "failed"; message: string };
+
+function failedOutcome(failed: Map<string, string>): ReleaseOutcome {
+  return { outcome: "failed", message: [...new Set(failed.values())].join(" ") };
+}
+
 export interface PendingSignature {
   action: "clause" | "decision";
   /** Present iff `action === "decision"` — which way the guardian's request
@@ -616,7 +642,10 @@ export interface CharterContextValue {
   /** Move a child one place earlier (-1) or later (1) in the family's order,
    *  which is the order of the bottom bar's buttons. A no-op at either end. */
   moveChild: (childId: string, direction: -1 | 1) => void;
-  removeChild: (childId: string) => void;
+  /** Releases every device under one confirmation, then removes the child.
+   *  A device whose release did not go is kept (release pending), and so is
+   *  the child, until a retry gets through. */
+  removeChild: (childId: string) => Promise<ReleaseOutcome>;
 
   // Devices (parent-governed pairing)
   addDevice: (
@@ -722,12 +751,15 @@ export interface CharterContextValue {
   cancelPhonePairing: () => void;
   /** Demo/seed only: add a device and mock-pair it (non-deliverable target). */
   enrollDevice: (childId: string, label: string) => Device;
-  unpairDevice: (childId: string, deviceId: string) => void;
+  /** Disconnect: changes nothing until the RELEASE is signed and sent. */
+  unpairDevice: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
   /** Scan-to-pair: offer to be pinned by a freshly-scanned ward. */
   sendPairOffer: (machine: string, token: string) => Promise<void>;
   createRelayCode: (childId: string, deviceId: string, relays: string[], battery?: import("../domain/battery").BatterySettings) => Promise<string>;
   recordDeviceRelays: (childId: string, deviceId: string, relays: string[], issuedAt: number) => void;
-  removeDevice: (childId: string, deviceId: string) => void;
+  removeDevice: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
+  /** Try a device's pending release again, finishing what it was for. */
+  retryRelease: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
 
   // Stage 1 intake — mock a device-originated ask (demo + seed parity)
   simulateDeviceRequest: (
@@ -878,7 +910,10 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   });
   const [pendingSignature, setPendingSignature] =
     useState<PendingSignature | null>(null);
-  const resolverRef = useRef<((ok: boolean) => void) | null>(null);
+  // Every confirm request waits its turn with its own resolver: one slot
+  // let a second request (another device's release, a resend) replace the
+  // first, whose caller then hung and whose sheet changed under the tap.
+  const gateQueue = useRef<{ prompt: PendingSignature; resolve: (ok: boolean) => void }[]>([]);
 
   // Keep a ref to the latest state so async (post-await) actions read fresh data.
   const stateRef = useRef(state);
@@ -926,14 +961,15 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // (the mock signer). Stable so the signer can be rebuilt on (un)pair.
   const confirmGate = useRef<ConfirmGate>((ctx) =>
     new Promise<boolean>((resolve) => {
-      resolverRef.current = resolve;
-      setPendingSignature({
+      const prompt: PendingSignature = {
         action: ctx.action,
         decision: ctx.decision,
         signerLabel: ctx.signerLabel,
         signerKind: ctx.signerKind,
         detail: ctx.detail,
-      });
+      };
+      gateQueue.current.push({ prompt, resolve });
+      if (gateQueue.current.length === 1) setPendingSignature(prompt);
     }),
   ).current;
 
@@ -1041,10 +1077,9 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resolveSignature = useCallback((ok: boolean) => {
-    const resolve = resolverRef.current;
-    resolverRef.current = null;
-    setPendingSignature(null);
-    resolve?.(ok);
+    const head = gateQueue.current.shift();
+    setPendingSignature(gateQueue.current[0]?.prompt ?? null);
+    head?.resolve(ok);
   }, []);
 
   // status() never carries the store-only bunkerUri or reconnect prompt; keep
@@ -1285,46 +1320,100 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [addDevice],
   );
 
-  // Publish a signed RELEASE to a device (best-effort) so the phone actually
+  // Sign and publish a RELEASE to each device so the phone actually
   // un-governs itself — drops its pairing, forgets its clauses, lifts every
-  // restriction. Parent-gated by construction (only the guardian key signs it).
-  const releaseDeviceOverWire = useCallback((childId: string, deviceId: string) => {
-    const child = stateRef.current.children.find((c) => c.id === childId);
-    const device = child?.devices.find((d) => d.id === deviceId);
-    const pk = device?.devicePubkey;
-    if (pk && /^[0-9a-f]{64}$/.test(pk)) {
-      // Fire-and-forget: the UI updates immediately; the relay carries the
-      // release, and the phone honors it on its next poll.
-      // Pass the device's own name so the confirm sheet can say what is being
-      // disconnected rather than showing a key prefix (S9). Target THIS
-      // device's own relays (plus the defaults) — not just the current
-      // defaults, so a device paired under an older default still hears it.
-      const relays = [...new Set([...deviceRelays(device!, DEFAULT_RELAYS), ...DEFAULT_RELAYS])];
-      const sent = signer.current?.releaseDevice(pk, relays, device?.label);
-      if (sent) {
-        // Keep the ward's home-network link while the release goes out and for
-        // a few seconds after, so its acknowledgement and held audits can come
-        // back (see ./releaseGrace). Started before the caller's dispatch, so
-        // the push that follows it already carries the deadline.
-        const token = startReleaseGrace(pk);
-        // Whether the send resolves or fails, the answer gets its 10 seconds.
-        const settled = () => settleReleaseGrace(pk, token);
-        void sent.then(settled, settled);
+  // restriction. ONE confirmation covers the batch. Nothing is forgotten here:
+  // the caller drops a device only once its release went.
+  const releaseOverWire = useCallback(
+    async (
+      childId: string,
+      deviceIds: string[],
+      detail?: string,
+    ): Promise<{ cancelled: true } | { cancelled?: false; failed: Map<string, string> }> => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      const targets: { deviceId: string; machine: string; relays: string[]; label: string }[] = [];
+      for (const id of deviceIds) {
+        const device = child?.devices.find((d) => d.id === id);
+        const pk = device?.devicePubkey;
+        if (!device || !pk || !/^[0-9a-f]{64}$/.test(pk)) continue; // nothing to release
+        // Target THIS device's own relays (plus the defaults), so a device
+        // paired under an older default still hears it.
+        const relays = [...new Set([...deviceRelays(device, DEFAULT_RELAYS), ...DEFAULT_RELAYS])];
+        targets.push({ deviceId: id, machine: pk, relays, label: device.label });
       }
-    }
-  }, []);
+      const failed = new Map<string, string>();
+      if (targets.length === 0) return { failed };
+      const s = signer.current;
+      if (!s || !s.status().connected) {
+        for (const t of targets) failed.set(t.deviceId, NOT_CONNECTED_MESSAGE);
+        return { failed };
+      }
+      // Keep each ward's home-network link while its release goes out and for
+      // a few seconds after, so its acknowledgement and held audits can come
+      // back (see ./releaseGrace).
+      const tokens = targets.map((t) => startReleaseGrace(t.machine));
+      try {
+        const results = await s.releaseDevices(
+          targets.map((t) => ({ machine: t.machine, relays: t.relays, label: t.label })),
+          detail,
+        );
+        for (const t of targets) {
+          const r = results.find((x) => x.machine === t.machine);
+          if (!r) failed.set(t.deviceId, "Couldn't send it.");
+          else if (r.error) failed.set(t.deviceId, r.error);
+        }
+        return { failed };
+      } catch (err) {
+        if (err instanceof SignerCancelled) return { cancelled: true };
+        const message = err instanceof Error ? err.message : "Couldn't send it.";
+        for (const t of targets) failed.set(t.deviceId, message);
+        return { failed };
+      } finally {
+        targets.forEach((t, i) => settleReleaseGrace(t.machine, tokens[i]));
+      }
+    },
+    [],
+  );
 
-  const removeChild = useCallback((childId: string) => {
-    // RELEASE every paired device FIRST. Removing the child deletes the only
-    // record of each `devicePubkey` — and with it any ability to ever sign a
-    // release, a grant or a new clause to that device. A Device-Owner phone
-    // left behind keeps enforcing its last charter forever.
-    const child = stateRef.current.children.find((c) => c.id === childId);
-    for (const deviceId of devicesToRelease(child)) {
-      releaseDeviceOverWire(childId, deviceId);
-    }
-    dispatch({ type: "REMOVE_CHILD", childId });
-  }, [releaseDeviceOverWire]);
+  const markReleasePending = useCallback(
+    (childId: string, failed: Map<string, string>, action: "unpair" | "remove" | "remove-child") => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      for (const [deviceId, error] of failed) {
+        dispatch({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: { action, error, at: Date.now() } });
+        const label = child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
+        addActivity(childId, "rule-changed", `${label} was not released: ${error} It stays connected until you try again.`);
+      }
+    },
+    [addActivity],
+  );
+
+  const removeChild = useCallback(
+    async (childId: string): Promise<ReleaseOutcome> => {
+      // RELEASE every device with a key FIRST. Removing the child deletes the
+      // only record of each `devicePubkey` — and with it any ability to ever
+      // sign a release, a grant or a new clause to that device. A Device-Owner
+      // phone left behind keeps enforcing its last charter forever.
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      if (!child) return { outcome: "released" };
+      const ids = devicesToRelease(child);
+      const r = await releaseOverWire(
+        childId,
+        ids,
+        ids.length > 1 ? `Remove ${child.name} — ${ids.length} devices stop following your rules` : undefined,
+      );
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size === 0) {
+        dispatch({ type: "REMOVE_CHILD", childId });
+        return { outcome: "released" };
+      }
+      // Those that went are released and forgotten; the rest, and the child,
+      // stay until a retry reaches them.
+      for (const id of ids) if (!r.failed.has(id)) dispatch({ type: "REMOVE_DEVICE", childId, deviceId: id });
+      markReleasePending(childId, r.failed, "remove-child");
+      return failedOutcome(r.failed);
+    },
+    [releaseOverWire, markReleasePending],
+  );
 
   // Scan-to-pair: after the camera reads a ward's QR, tell that ward who we
   // are. It has no other way to learn our key — scanning teaches this phone
@@ -1345,8 +1434,16 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const unpairDevice = useCallback(
-    (childId: string, deviceId: string) => {
-      releaseDeviceOverWire(childId, deviceId);
+    async (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const r = await releaseOverWire(childId, [deviceId]);
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size > 0) {
+        markReleasePending(childId, r.failed, "unpair");
+        return failedOutcome(r.failed);
+      }
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      const label = child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
+      dispatch({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
       dispatch({
         type: "SET_DEVICE_PAIRING",
         childId,
@@ -1354,20 +1451,39 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         pairing: "unpaired",
         devicePubkey: null,
       });
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const label =
-        child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
       addActivity(childId, "rule-changed", `You disconnected ${label}`);
+      return { outcome: "released" };
     },
-    [addActivity, releaseDeviceOverWire],
+    [addActivity, releaseOverWire, markReleasePending],
   );
 
   const removeDevice = useCallback(
-    (childId: string, deviceId: string) => {
-      releaseDeviceOverWire(childId, deviceId);
+    async (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const r = await releaseOverWire(childId, [deviceId]);
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size > 0) {
+        markReleasePending(childId, r.failed, "remove");
+        return failedOutcome(r.failed);
+      }
       dispatch({ type: "REMOVE_DEVICE", childId, deviceId });
+      return { outcome: "released" };
     },
-    [releaseDeviceOverWire],
+    [releaseOverWire, markReleasePending],
+  );
+
+  const retryRelease = useCallback(
+    (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const device = stateRef.current.children.find((c) => c.id === childId)?.devices.find((d) => d.id === deviceId);
+      switch (device?.releasePending?.action) {
+        case "remove":
+          return removeDevice(childId, deviceId);
+        case "remove-child":
+          return removeChild(childId);
+        default:
+          return unpairDevice(childId, deviceId);
+      }
+    },
+    [removeDevice, removeChild, unpairDevice],
   );
 
   // --- Stage 1 intake (mock a device-originated ask) -------------------
@@ -3305,6 +3421,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       createRelayCode,
       recordDeviceRelays,
       removeDevice,
+      retryRelease,
       simulateDeviceRequest,
       setSchedule,
       setBudget,
@@ -3365,6 +3482,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       createRelayCode,
       recordDeviceRelays,
       removeDevice,
+      retryRelease,
       simulateDeviceRequest,
       setSchedule,
       setBudget,

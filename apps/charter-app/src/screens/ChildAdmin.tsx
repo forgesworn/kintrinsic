@@ -6,7 +6,7 @@ import { appLockNote, deviceHealthNotes } from "../domain/deviceHealth";
 import { deviceProblemLine } from "./deviceProblem";
 import type { Child, Device } from "../domain/types";
 import { wardPath, wardSettingsPath } from "../domain/wardRoute";
-import { useCharter } from "../store/store";
+import { useCharter, type ReleaseOutcome } from "../store/store";
 import type { SendResult } from "../store/clauseDelivery";
 import { linuxUpdateOffer, updateAvailable } from "../store/updateCheck";
 import {
@@ -355,6 +355,24 @@ export function ChildManage({ child }: { child: Child }) {
   // with it forever.
   const [draftColor, setDraftColor] = useState(child.color);
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+
+  async function remove() {
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      const r = await removeChild(child.id);
+      if (r.outcome === "released") go("home");
+      else if (r.outcome === "failed") {
+        setRemoveError(
+          `${r.message} ${child.name} is kept, with the devices that weren't released, until you try again.`,
+        );
+      }
+    } finally {
+      setRemoving(false);
+    }
+  }
 
   function save() {
     const next = draftName.trim();
@@ -423,20 +441,18 @@ export function ChildManage({ child }: { child: Child }) {
               connects.
             </Banner>
             <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
-              <Button variant="secondary" block onClick={() => setConfirmingRemove(false)}>
+              <Button variant="secondary" block disabled={removing} onClick={() => setConfirmingRemove(false)}>
                 Keep
               </Button>
-              <Button
-                variant="danger"
-                block
-                onClick={() => {
-                  removeChild(child.id);
-                  go("home");
-                }}
-              >
-                Remove {child.name}
+              <Button variant="danger" block disabled={removing} onClick={() => void remove()}>
+                {removeError ? "Try again" : `Remove ${child.name}`}
               </Button>
             </div>
+            {removeError && (
+              <p role="alert" className="card-sub" style={{ marginTop: 8, color: "var(--danger, #B23B30)" }}>
+                {removeError}
+              </p>
+            )}
           </div>
         )}
       </Card>
@@ -471,9 +487,22 @@ export function DevicePage({
 }
 
 function DeviceDetail({ child, device, onDone }: { child: Child; device: Device; onDone: () => void }) {
-  const { unpairDevice, removeDevice, reconnectDevice, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
+  const { unpairDevice, removeDevice, retryRelease, reconnectDevice, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
     useCharter();
   const [unlockOpen, setUnlockOpen] = useState(false);
+  const [releasing, setReleasing] = useState(false);
+
+  // A release changes nothing until it is signed and sent: cancel leaves the
+  // device as it was, failure marks it release pending (shown below).
+  async function release(fn: () => Promise<ReleaseOutcome>) {
+    setReleasing(true);
+    try {
+      const r = await fn();
+      if (r.outcome === "released") onDone();
+    } finally {
+      setReleasing(false);
+    }
+  }
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   // `true` once the update reached the computer; a "queued" object when it is
   // only held for the home network — which must not read as sent.
@@ -703,6 +732,24 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
           action there is — and with "Approve without the extra tap" on, no
           sign sheet stands in front of it. One mis-tap must not un-govern a
           device, so it gets the same two-step confirm as removing a child. */}
+      {device.releasePending && (
+        <Card className="device-section">
+          <Banner tone="warn">
+            Release pending: {device.label} was not released. {device.releasePending.error} It keeps
+            following your rules until it is.
+          </Banner>
+          <Button
+            block
+            style={{ marginTop: 10 }}
+            disabled={releasing}
+            aria-label={`Try releasing ${device.label} again`}
+            onClick={() => void release(() => retryRelease(child.id, device.id))}
+          >
+            Try again
+          </Button>
+        </Card>
+      )}
+
       <Card className="device-section">
         {paired ? (
           <>
@@ -723,16 +770,16 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
                   limit lifts — and it would need pairing again to come back.
                 </Banner>
                 <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
-                  <Button variant="secondary" block onClick={() => setConfirmingDisconnect(false)}>
+                  <Button variant="secondary" block disabled={releasing} onClick={() => setConfirmingDisconnect(false)}>
                     Keep
                   </Button>
                   <Button
                     variant="danger"
                     block
+                    disabled={releasing}
                     onClick={() => {
                       setConfirmingDisconnect(false);
-                      unpairDevice(child.id, device.id);
-                      onDone();
+                      void release(() => unpairDevice(child.id, device.id));
                     }}
                   >
                     Disconnect {device.label}
@@ -756,10 +803,8 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
               variant="danger"
               block
               aria-label={`Remove ${device.label}`}
-              onClick={() => {
-                removeDevice(child.id, device.id);
-                onDone();
-              }}
+              disabled={releasing}
+              onClick={() => void release(() => removeDevice(child.id, device.id))}
             >
               Remove
             </Button>

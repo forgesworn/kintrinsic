@@ -170,6 +170,14 @@ export class MockSigner implements Signer {
     return { ok: true };
   }
 
+  async releaseDevices(
+    targets: { machine: string; label?: string }[],
+    detail?: string,
+  ): Promise<{ machine: string }[]> {
+    await this.authorize("clause", detail ?? `Disconnect ${targets.map((t) => t.label ?? "a device").join(", ")}`);
+    return targets.map((t) => ({ machine: t.machine }));
+  }
+
   async signDecision(
     requestId: string,
     decision: "approved" | "denied",
