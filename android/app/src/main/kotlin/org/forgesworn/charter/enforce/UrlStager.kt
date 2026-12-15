@@ -98,37 +98,71 @@ class UrlStager(
             return StageResult.NETWORK
         }
         // A download cut short (a network drop, the deadline, a killed
-        // process) leaves its bytes in `.part`, and the next run asks only for
-        // the rest. The archive is content-addressed, so any source's rest
-        // will do; the whole is still hashed before it is used.
-        val tmp = File(parent, dest.name + ".part")
+        // process) leaves its bytes in a `.part` named by the pinned digest,
+        // and the next run asks only for the rest. The archive is
+        // content-addressed, so any source's rest will do; the whole is still
+        // hashed before it is used. A `.part` left by another digest (an older
+        // build's, perhaps larger) can never complete this one: it goes.
+        val tmp = partFile(dest, expectedSha256)
+        dropOtherParts(dest, tmp)
+        val digest = MessageDigest.getInstance("SHA-256")
         var have = if (tmp.isFile) tmp.length() else 0L
         if (have > maxBytes) {
             tmp.delete()
             have = 0L
         }
+        if (have > 0) {
+            try {
+                hashInto(tmp, digest)
+            } catch (t: Exception) {
+                Log.w(TAG, "stage $url: cannot read the partial download: ${t.message}")
+                tmp.delete()
+                digest.reset()
+                have = 0L
+            }
+        }
+        if (have > 0) {
+            // A whole archive already here (the last run was cut off between
+            // the last byte and the rename) is used as it is.
+            val sofar = (digest.clone() as MessageDigest).digest().toHex()
+            if (sofar == expectedSha256.lowercase()) {
+                dest.delete()
+                if (tmp.renameTo(dest)) return StageResult.OK
+                Log.w(TAG, "stage $url: rename failed")
+                tmp.delete()
+                return StageResult.NETWORK
+            }
+            if (have >= maxBytes) {
+                // At the cap and still not the archive: nothing can be added.
+                tmp.delete()
+                digest.reset()
+                have = 0L
+            }
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = openFollowing(url, have) ?: return StageResult.NETWORK
             val resumed = have > 0 && conn.responseCode == 206 &&
-                conn.getHeaderField("Content-Range")?.startsWith("bytes $have-") == true
-            if (!resumed) have = 0L
+                rangeContinues(conn.getHeaderField("Content-Range"), have)
+            if (have > 0 && !resumed && conn.responseCode != 200) {
+                // 416, or a range that is not the rest of ours: what we hold
+                // does not fit what is served, so start again from byte 0.
+                Log.w(TAG, "stage $url: HTTP ${conn.responseCode} for a resume at $have; starting afresh")
+                conn.disconnect()
+                conn = null
+                tmp.delete()
+                have = 0L
+                conn = openFollowing(url, 0L) ?: return StageResult.NETWORK
+            }
+            if (!resumed) {
+                have = 0L
+                digest.reset()
+            }
             val declared = conn.contentLengthLong
             if (declared >= 0 && have + declared > maxBytes) {
                 Log.e(TAG, "stage $url: declares ${have + declared} bytes, over the $maxBytes cap")
                 tmp.delete()
                 return StageResult.HASH_MISMATCH
-            }
-            val digest = MessageDigest.getInstance("SHA-256")
-            if (resumed) {
-                tmp.inputStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        digest.update(buf, 0, n)
-                    }
-                }
             }
             var total = have
             var overCap = false
@@ -167,7 +201,7 @@ class UrlStager(
                 Log.w(TAG, "stage $url: cut off at $total of ${have + declared} bytes; resuming next run")
                 return StageResult.NETWORK
             }
-            val got = digest.digest().joinToString("") { "%02x".format(it) }
+            val got = digest.digest().toHex()
             if (got != expectedSha256.lowercase()) {
                 Log.e(TAG, "stage $url: sha256 $got != pinned $expectedSha256")
                 tmp.delete()
@@ -215,7 +249,9 @@ class UrlStager(
                 conn.disconnect()
                 throw t
             }
-            if (code == 200 || (code == 206 && from > 0)) return conn
+            // A resume also hands back a 416 (or any 206): the caller decides
+            // whether what it holds still fits.
+            if (code == 200 || (from > 0 && (code == 206 || code == 416))) return conn
             val location = conn.getHeaderField("Location")
             conn.disconnect()
             if (code !in REDIRECT_CODES) {
@@ -240,8 +276,50 @@ class UrlStager(
         return null
     }
 
+    private fun hashInto(file: File, digest: MessageDigest) {
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+    }
+
+    /** Delete every `.part` for [dest] but [keep]: one per package at most. */
+    private fun dropOtherParts(dest: File, keep: File) {
+        val ours = Regex(Regex.escape(dest.name) + """(\.[0-9a-f]{64})?\.part""")
+        dest.parentFile?.listFiles()?.forEach { f ->
+            if (ours.matches(f.name) && f.name != keep.name) {
+                Log.i(TAG, "dropping a stale partial download ${f.name}")
+                f.delete()
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "UrlStager"
+
+        /** Where the download of the archive pinned to [sha256] collects. */
+        internal fun partFile(dest: File, sha256: String): File =
+            File(dest.parentFile, "${dest.name}.${sha256.lowercase()}.part")
+
+        /**
+         * Whether a 206's `Content-Range` is the rest of the [have] bytes we
+         * hold: it starts at our offset, and the whole is longer than that.
+         */
+        internal fun rangeContinues(contentRange: String?, have: Long): Boolean {
+            val m = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""").matchEntire(contentRange?.trim() ?: return false)
+                ?: return false
+            val start = m.groupValues[1].toLongOrNull() ?: return false
+            val end = m.groupValues[2].toLongOrNull() ?: return false
+            if (start != have || end < start) return false
+            val total = m.groupValues[3]
+            return total == "*" || (total.toLongOrNull() ?: return false) > have
+        }
+
+        private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 60_000
 

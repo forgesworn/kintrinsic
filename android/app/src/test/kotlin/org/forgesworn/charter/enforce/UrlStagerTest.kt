@@ -84,6 +84,22 @@ class UrlStagerTest {
                                 out.flush()
                                 Thread.sleep(1500)
                                 runCatching { out.write(payload, 1000, payload.size - 1000) }
+                            } else if (path == "/ranged" && rangeFrom != null && rangeFrom!! >= payload.size) {
+                                out.write(
+                                    ("HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                                        "Content-Range: bytes */${payload.size}\r\n" +
+                                        "Content-Length: 0\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                            } else if (path == "/offrange" && rangeFrom != null) {
+                                // A broken server: answers any range with the whole, as a 206.
+                                out.write(
+                                    ("HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Range: bytes 0-${payload.size - 1}/${payload.size}\r\n" +
+                                        "Content-Length: ${payload.size}\r\n" +
+                                        "Connection: close\r\n\r\n").toByteArray(),
+                                )
+                                out.write(payload)
                             } else if (path == "/ranged" && rangeFrom != null) {
                                 val from = rangeFrom!!
                                 out.write(
@@ -93,7 +109,7 @@ class UrlStagerTest {
                                         "Connection: close\r\n\r\n").toByteArray(),
                                 )
                                 out.write(payload, from, payload.size - from)
-                            } else if (path == "/ranged") {
+                            } else if (path == "/ranged" || path == "/offrange") {
                                 out.write(
                                     ("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\n" +
                                         "Connection: close\r\n\r\n").toByteArray(),
@@ -337,7 +353,7 @@ class UrlStagerTest {
         val r = UrlStager().stage(url("/apk"), payloadSha, dest, maxBytes = 1_000)
         assertEquals(UrlStager.StageResult.HASH_MISMATCH, r)
         assertFalse(dest.exists())
-        assertFalse(File(tmpDir, "org.forgesworn.charter.apk.part").exists())
+        assertFalse(UrlStager.partFile(dest, payloadSha).exists())
     }
 
     @Test
@@ -346,7 +362,7 @@ class UrlStagerTest {
         val r = UrlStager().stage(url("/nolength"), payloadSha, dest, maxBytes = 1_000)
         assertEquals(UrlStager.StageResult.HASH_MISMATCH, r)
         assertFalse(dest.exists())
-        assertFalse(File(tmpDir, "org.forgesworn.charter.apk.part").exists())
+        assertFalse(UrlStager.partFile(dest, payloadSha).exists())
         // At or under the cap the same body stages fine.
         val ok = UrlStager().stage(url("/nolength"), payloadSha, dest, maxBytes = payload.size.toLong())
         assertEquals(UrlStager.StageResult.OK, ok)
@@ -369,7 +385,7 @@ class UrlStagerTest {
         val dest = File(tmpDir, "org.forgesworn.charter.apk")
         val cut = UrlStager().stage(url("/cut"), payloadSha, dest)
         assertEquals(UrlStager.StageResult.NETWORK, cut)
-        val part = File(tmpDir, "org.forgesworn.charter.apk.part")
+        val part = UrlStager.partFile(dest, payloadSha)
         assertEquals(payload.size / 2L, part.length())
         val r = UrlStager().stage(url("/ranged"), payloadSha, dest)
         assertEquals(UrlStager.StageResult.OK, r)
@@ -385,9 +401,72 @@ class UrlStagerTest {
             .stageAny(listOf(url("/slow")), payloadSha, dest)
         assertEquals(UrlStager.StageResult.NETWORK, r)
         assertFalse(dest.exists())
-        assertTrue(File(tmpDir, "org.forgesworn.charter.apk.part").length() >= 1000)
+        assertTrue(UrlStager.partFile(dest, payloadSha).length() >= 1000)
         // The next run picks up the rest.
         assertEquals(UrlStager.StageResult.OK, UrlStager().stage(url("/ranged"), payloadSha, dest))
         assertArrayEquals(payload, dest.readBytes())
+    }
+
+    // --- a leftover partial download never strands an update ---
+
+    @Test
+    fun aLeftoverPartFromAnotherArchiveIsDroppedAndTheDownloadStartsAfresh() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        // An older build's partial (larger than this one) and a pre-digest one.
+        val older = UrlStager.partFile(dest, "a".repeat(64)).apply { writeBytes(ByteArray(400_000) { 1 }) }
+        val legacy = File(tmpDir, "org.forgesworn.charter.apk.part").apply { writeBytes(ByteArray(10) { 2 }) }
+        val other = File(tmpDir, "org.other.apk.part").apply { writeBytes(ByteArray(10) { 3 }) }
+        val r = UrlStager().stage(url("/ranged"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.OK, r)
+        assertTrue(ranges.isEmpty())
+        assertArrayEquals(payload, dest.readBytes())
+        assertFalse(older.exists())
+        assertFalse(legacy.exists())
+        assertTrue(other.exists())
+    }
+
+    @Test
+    fun aPartThatTheServerCannotContinueIsRefetchedInTheSameAttempt() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        // Our own digest's part, but longer than the archive: the server says 416.
+        val part = UrlStager.partFile(dest, payloadSha)
+        part.writeBytes(payload + ByteArray(5_000) { 9 })
+        val r = UrlStager().stage(url("/ranged"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.OK, r)
+        assertEquals(listOf(payload.size + 5_000), ranges.toList())
+        assertArrayEquals(payload, dest.readBytes())
+        assertFalse(part.exists())
+    }
+
+    @Test
+    fun aRangeThatDoesNotStartAtOurOffsetIsRefetchedFromTheStart() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        val part = UrlStager.partFile(dest, payloadSha)
+        part.writeBytes(payload.copyOfRange(0, 1_000))
+        val r = UrlStager().stage(url("/offrange"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.OK, r)
+        assertEquals(listOf(1_000), ranges.toList())
+        assertArrayEquals(payload, dest.readBytes())
+    }
+
+    @Test
+    fun aCompletePartIsVerifiedAndUsedWithoutFetching() {
+        val dest = File(tmpDir, "org.forgesworn.charter.apk")
+        UrlStager.partFile(dest, payloadSha).writeBytes(payload)
+        val r = UrlStager().stage(url("/missing"), payloadSha, dest)
+        assertEquals(UrlStager.StageResult.OK, r)
+        assertTrue(ranges.isEmpty())
+        assertArrayEquals(payload, dest.readBytes())
+    }
+
+    @Test
+    fun aContentRangeContinuesOnlyFromOurOffsetIntoALongerWhole() {
+        assertTrue(UrlStager.rangeContinues("bytes 100-299/300", 100))
+        assertTrue(UrlStager.rangeContinues("bytes 100-299/*", 100))
+        assertFalse(UrlStager.rangeContinues("bytes 0-299/300", 100))
+        assertFalse(UrlStager.rangeContinues("bytes 100-99/100", 100))
+        assertFalse(UrlStager.rangeContinues("bytes 100-150/100", 100))
+        assertFalse(UrlStager.rangeContinues("bytes */300", 100))
+        assertFalse(UrlStager.rangeContinues(null, 100))
     }
 }
