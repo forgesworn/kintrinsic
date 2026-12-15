@@ -14,13 +14,15 @@ sealed class DnsDecision {
 
 /**
  * Decides each DNS query from the effective plan. Precedence, top-down:
- *   1. rewrite (forced SafeSearch / YouTube) — even in locked/allowlist modes a
- *      rewrite target is a controlled host, so honoring it first is safe and
- *      keeps search working under a tight policy;
- *   2. the guardian's own lists: the longest suffix match among parent-deny
+ *   1. the guardian's own lists: the longest suffix match among parent-deny
  *      and parent-allow decides, and a deny wins a tie (the shared
  *      `parent_verdict` rule), so a denied subdomain of an allowed site is
- *      blocked and an allowed subdomain of a denied one passes;
+ *      blocked and an allowed subdomain of a denied one passes. A deny comes
+ *      before everything: a site the guardian blocked is not served in its
+ *      restricted form either;
+ *   2. rewrite (forced SafeSearch / YouTube), which a guardian's allow does not
+ *      lift — even in locked/allowlist modes a rewrite target is a controlled
+ *      host, so it keeps search working under a tight policy;
  *   3. mode: locked ⇒ block; allowlist ⇒ pass only allow-listed (+subdomains);
  *      blocklist ⇒ block listed (+subdomains); unrestricted ⇒ pass.
  * Any unrecognized mode fails CLOSED (block) — future-proofing against version
@@ -43,12 +45,10 @@ class DnsResolver(private val plan: DnsPlan) {
 
     fun decide(q: DnsQuestion): DnsDecision {
         val name = q.name.lowercase()
+        val verdict = parentVerdict(name)
+        if (verdict == false) return DnsDecision.Block
         rewrites[name]?.let { return DnsDecision.Rewrite(it) }
-        when (parentVerdict(name)) {
-            true -> return DnsDecision.PassThrough
-            false -> return DnsDecision.Block
-            null -> {}
-        }
+        if (verdict == true) return DnsDecision.PassThrough
         if (guardsBypass && matches(name, DOH_ENDPOINTS)) return DnsDecision.Block
         return when (plan.mode) {
             "locked" -> DnsDecision.Block

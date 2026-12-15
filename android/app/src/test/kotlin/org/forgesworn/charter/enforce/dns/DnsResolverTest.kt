@@ -33,6 +33,18 @@ class DnsResolverTest {
         assertTrue(r.decide(q("news.example")) is DnsDecision.PassThrough)
     }
 
+    @Test fun a_site_the_guardian_denied_is_not_served_in_its_restricted_form() {
+        val host = blocklistPlan().rewrites.first().host
+        val site = host.removePrefix("www.")
+        for (mode in listOf("blocklist", "allowlist")) {
+            val plan = blocklistPlan().copy(mode = mode, parentDeny = listOf(site), allowExceptions = emptyList())
+            assertEquals(DnsDecision.Block, DnsResolver(plan).decide(q(host)))
+            // Allowing it does not lift the restriction.
+            val allowed = plan.copy(parentDeny = emptyList(), allowExceptions = listOf(site))
+            assertTrue(DnsResolver(allowed).decide(q(host)) is DnsDecision.Rewrite)
+        }
+    }
+
     @Test fun rewrite_wins_over_passthrough() {
         val d = DnsResolver(blocklistPlan()).decide(q("www.google.com"))
         assertTrue(d is DnsDecision.Rewrite && d.target == "forcesafesearch.google.com")
