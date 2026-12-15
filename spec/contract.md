@@ -523,6 +523,14 @@ to one application; a SECOND gift is a new id and therefore genuinely adds
 again. Rollback protection is unchanged: the per-(subject, kind) monotonic
 `issuedAt` floor still refuses a replayed older gift.
 
+Because the clause slot holds only the latest gift, a device also files each
+accepted gift under its `id` (a device-local record, store key `103`, cleared
+on release) before the slot's floor moves, and keeps it until the gift is
+applied to a durable extension ledger or expires. Two gifts accepted in one
+poll, or a restart between acceptance and application, therefore lose
+nothing. Wardens apply every live filed gift, not just the slot's
+(`charter_spine::gifts`).
+
 **Which pool** is the DEVICE's call, never the guardian's: minutes charged to
 the budget pool while a closed window is what is holding the ward out would
 never unlock anything (the same M7 routing the ward's own ask uses). Locked on

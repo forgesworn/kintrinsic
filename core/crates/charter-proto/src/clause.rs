@@ -130,6 +130,16 @@ pub const STANDDOWN_GRACE_STORE_KEY: u16 = 101;
 /// account for installs from before it was let through.
 pub const MAINTENANCE_SPAN_STORE_KEY: u16 = 102;
 
+/// Device-local slot holding the gifts the broker has accepted for a ward and
+/// the warden has not yet applied, keyed by gift id. Not a clause — nothing
+/// signs the record, it never crosses the wire, and its `issued_at` in the
+/// store is a write counter, not a guardian time.
+///
+/// It exists because a gift is additive while its clause slot holds one
+/// record: two gifts accepted in one poll would otherwise leave only the
+/// second for the warden to see. In the clause store, so a release clears it.
+pub const PENDING_GIFTS_STORE_KEY: u16 = 103;
+
 impl ClauseKind {
     /// A stable per-clause-type key for the rollback-protected clause store.
     /// (Distinct from the Nostr event kind, which is 31113 for both.)

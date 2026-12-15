@@ -1132,6 +1132,22 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let prev = floor.and_then(|f| f.verify_bound());
         match verify_clause(&received.clause, &pinned, payload.kind, prev, now) {
             Ok(vc) => {
+                // A gift is filed under its id BEFORE the slot's floor moves:
+                // the slot keeps only the latest, and a write failure here
+                // leaves the floor where it was, so the gift comes again.
+                if payload.kind == ClauseKind::Gift {
+                    if let ClauseSlot::Child(subject_hex) = &slot {
+                        if let Err(e) = crate::gifts::record_pending_gift(
+                            self.sys.child_clauses(),
+                            subject_hex,
+                            vc.body(),
+                            now,
+                        ) {
+                            warn_write_failed(&format!("pending gifts {subject_hex}"), e);
+                            return ClauseDisposition::WriteFailed;
+                        }
+                    }
+                }
                 let body = serde_json::to_string(vc.body()).unwrap_or_default();
                 match self.slot_put(&slot, store_key, vc.issued_at(), &body) {
                     Ok(true) => ClauseDisposition::Stored,
