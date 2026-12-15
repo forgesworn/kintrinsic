@@ -848,11 +848,13 @@ mod real {
             url,
         )
         .await?;
-        // Still owed, less what the newest read covered. Newest first.
+        // Still owed, less what the newest read covered. Newest first, but
+        // stretches before single seconds: a flooded second mostly stays
+        // flooded, and must not take every page from the stretches below.
         let (since, until) = bounds(filter);
         let owed = owed.for_window(since, until);
         let mut owed = normalise(take_read(owed, since, until, progress.newest));
-        owed.reverse();
+        owed.sort_by_key(|g| (g.floor == g.until, std::cmp::Reverse(g.until)));
         for g in owed {
             let left = MAX_PAGES_PER_QUERY.saturating_sub(spent.pages);
             if left == 0 || spent.exhausted() {
@@ -2233,6 +2235,47 @@ mod real {
                 floor: 5_000,
                 until: 5_000
             }));
+        }
+
+        #[tokio::test]
+        async fn flooded_seconds_do_not_starve_an_older_gap() {
+            // Fourteen flooded seconds, each owed, above an older stretch
+            // holding the guardian's wrap.
+            let mut store = Vec::new();
+            let mut gaps = Vec::new();
+            for s in 0..14u32 {
+                let t = 50_000 + u64::from(s) * 10;
+                store.extend((0..150).map(|i| wrap_at(s * 1_000 + i, t, SUB_ID).0));
+                gaps.push(Gap { floor: t, until: t });
+            }
+            let (clause, _) = wrap_at(99_999, 20_000, SUB_ID);
+            store.push(clause.clone());
+            gaps.push(Gap {
+                floor: 10_000,
+                until: 30_000,
+            });
+            let owed = Owed {
+                known: Some(Gap {
+                    floor: SINCE,
+                    until: UNTIL,
+                }),
+                gaps: normalise(gaps),
+            };
+            let mut relay = FakeRelay::new(store, 500, true);
+            let mut out = Vec::new();
+            let mut progress = WindowProgress::new(&window());
+            read_window(
+                &mut relay,
+                &window(),
+                &owed,
+                &mut out,
+                &mut progress,
+                None,
+                "wss://r",
+            )
+            .await
+            .unwrap();
+            assert!(out.contains(&clause));
         }
 
         #[tokio::test]
