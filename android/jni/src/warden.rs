@@ -6104,6 +6104,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A window that cannot be saved still holds: the unlock takes effect in
+    /// memory, survives every tick, and is saved once the disk allows it.
+    #[test]
+    fn break_glass_holds_when_its_window_cannot_be_saved() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let ward = TestGuardian::from_seed(0x45);
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        let sched = ClauseBuilder {
+            kind: charter_proto::ClauseKind::Schedule,
+            issued_at: 1,
+            body: json!({}),
+            created_at: 1,
+            subject: None,
+        }
+        .subject(ward.pubkey())
+        .body(json!({"v":1,"tz":"Europe/London","issuedAt":1,
+                     "weekly":{"mon":[{"start":"16:00","end":"20:00"}]}}))
+        .build(&guardian);
+        assert!(
+            w.ingest_clause(&serde_json::to_string(&sched).unwrap(), 1_000)
+                .accepted
+        );
+        assert!(w.tick(None, true, AFTER_WINDOW, None)[0].locked);
+
+        // The window file cannot be written (or read).
+        let window_file = base.join("breakglass").join("window.json");
+        std::fs::create_dir_all(&window_file).unwrap();
+        let res: serde_json::Value =
+            serde_json::from_str(&w.break_glass(AFTER_WINDOW as u64)).unwrap();
+        assert_eq!(res["allowed"], json!(true));
+        for i in 1..=5 {
+            let d = w.tick(None, true, AFTER_WINDOW + i * 60, None);
+            assert!(!d[0].locked, "tick {i}: the unlock must hold");
+            assert_eq!(d[0].reason, "breakglass");
+        }
+        // The disk heals: the next tick saves it, so a restart keeps it.
+        std::fs::remove_dir(&window_file).unwrap();
+        assert!(!w.tick(None, true, AFTER_WINDOW + 360, None)[0].locked);
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        assert!(!w2.tick(None, true, AFTER_WINDOW + 420, None)[0].locked);
+        assert!(w2.tick(None, true, AFTER_WINDOW + 601, None)[0].locked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A v2 lifeline clause (5 numbers + emergency entry + break-glass)
     /// surfaces every field to the shade.
     #[test]

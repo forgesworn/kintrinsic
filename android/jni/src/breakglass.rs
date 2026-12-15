@@ -181,10 +181,22 @@ struct LoadFailures {
     first: Option<Instant>,
 }
 
+/// The window as this process knows it. Only this process writes the window
+/// file, so once it is known here it is authoritative: a window opened now
+/// takes effect at once, whether or not it reached the disk, and a read that
+/// fails later never closes it.
+#[derive(Default)]
+struct WindowState {
+    known: Option<Window>,
+    /// `known` has not reached the disk yet; every read retries the write.
+    unsaved: bool,
+}
+
 /// Durable store for the window + the audit spool.
 pub struct BreakGlass {
     dir: PathBuf,
     failures: Mutex<LoadFailures>,
+    win: Mutex<WindowState>,
 }
 
 impl BreakGlass {
@@ -194,6 +206,7 @@ impl BreakGlass {
         BreakGlass {
             dir,
             failures: Mutex::new(LoadFailures::default()),
+            win: Mutex::new(WindowState::default()),
         }
     }
 
@@ -204,21 +217,52 @@ impl BreakGlass {
         self.dir.join("pending-audits.json")
     }
 
-    /// Record a fresh override window (replaces any previous one).
-    pub fn open(&self, w: &Window) {
-        if let Ok(json) = serde_json::to_string(w) {
-            let tmp = self.dir.join("window.json.tmp");
-            if !write_durably(&tmp, &self.window_path(), json.as_bytes()) {
-                let _ = std::fs::remove_file(&tmp);
-            }
+    /// Record a fresh override window (replaces any previous one). It takes
+    /// effect at once, in memory; the write to disk is retried on every read
+    /// until it lands, so a full or failing disk never undoes the unlock.
+    /// Whether it reached the disk this time.
+    pub fn open(&self, w: &Window) -> bool {
+        let mut st = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        st.known = Some(w.clone());
+        st.unsaved = !self.persist_window(w);
+        if st.unsaved {
+            eprintln!(
+                "charter: break-glass window not saved yet; it holds in memory and is retried"
+            );
         }
+        !st.unsaved
     }
 
-    /// The stored window, if any (expired ones are still returned — callers
-    /// ask `active()`; keeping it lets the shade say "that's finished now").
+    fn persist_window(&self, w: &Window) -> bool {
+        let Ok(json) = serde_json::to_string(w) else {
+            return false;
+        };
+        let tmp = self.dir.join("window.json.tmp");
+        let ok = write_durably(&tmp, &self.window_path(), json.as_bytes());
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        ok
+    }
+
+    /// The window, if any (expired ones are still returned — callers ask
+    /// `active()`; keeping it lets the shade say "that's finished now"). A
+    /// window this process already knows wins over the disk, so a failed
+    /// read never closes a live one; a fresh process reads it from the disk.
     pub fn window(&self) -> Option<Window> {
+        let mut st = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        if st.unsaved {
+            if let Some(w) = st.known.clone() {
+                st.unsaved = !self.persist_window(&w);
+            }
+        }
+        if st.known.is_some() {
+            return st.known.clone();
+        }
         let raw = std::fs::read_to_string(self.window_path()).ok()?;
-        serde_json::from_str(&raw).ok()
+        let w: Window = serde_json::from_str(&raw).ok()?;
+        st.known = Some(w.clone());
+        Some(w)
     }
 
     /// Queue an audit for the guardian. Durable: the ward's unlock happens
@@ -690,6 +734,45 @@ mod tests {
         assert_eq!(w.secs_left(1_500), 100);
         assert!(!w.active(1_600), "expired at the boundary");
         assert_eq!(w.secs_left(1_600), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_written_holds_in_memory_and_is_retried() {
+        let base = tmp("win-unwritable");
+        let bg = BreakGlass::new(&base);
+        // A directory where the window file goes: the write and the read fail.
+        std::fs::create_dir_all(bg.window_path()).unwrap();
+        let w = Window {
+            at: 1_000,
+            scope: SCOPE_FULL.into(),
+            duration_secs: 600,
+        };
+        assert!(!bg.open(&w), "the write failed");
+        for _ in 0..3 {
+            assert_eq!(bg.window().as_ref(), Some(&w), "live in memory anyway");
+        }
+        assert!(BreakGlass::new(&base).window().is_none(), "not on disk yet");
+        // The disk heals: the next read saves it.
+        std::fs::remove_dir(bg.window_path()).unwrap();
+        assert_eq!(bg.window().as_ref(), Some(&w));
+        assert_eq!(BreakGlass::new(&base).window(), Some(w));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_a_live_window() {
+        let base = tmp("win-unreadable");
+        let bg = BreakGlass::new(&base);
+        let w = Window {
+            at: 1_000,
+            scope: SCOPE_FULL.into(),
+            duration_secs: 600,
+        };
+        assert!(bg.open(&w));
+        std::fs::remove_file(bg.window_path()).unwrap();
+        std::fs::create_dir_all(bg.window_path()).unwrap();
+        assert_eq!(bg.window(), Some(w), "a read that fails closes nothing");
         let _ = std::fs::remove_dir_all(&base);
     }
 
