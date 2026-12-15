@@ -199,6 +199,28 @@ describe("child administration", () => {
       expect(container.textContent).toContain("Their rules went to Sam's laptop");
     });
 
+    it("shows the phone's problem reports and a refused update, each with what to do", () => {
+      const s = makeStore([sam([phone()])], {
+        deviceStatus: {
+          [KEY2]: {
+            ts: Math.floor(Date.now() / 1000),
+            source: "guardian",
+            usageAccessOff: true,
+            ledgerUnreadable: true,
+            unreadableClauses: ["lifeline"],
+            updateHealth: { packageName: "org.forgesworn.charter", attempts: 1, sinceUnix: 1, terminal: true, retryAtUnix: 2_000_000_000, lastError: "the app isn't compatible" },
+          },
+        },
+      });
+      render(<DevicePage childId="c1" deviceId="d2" />, s);
+      const t = container.textContent ?? "";
+      expect(t).toContain("Usage access is off for Kintrinsic");
+      expect(t).toContain("can't read its copy of your lock-screen call rules");
+      expect(t).toContain("can't read its record of screen time");
+      expect(t).toContain("This phone refused the update for good (the app isn't compatible) and won't try it again before");
+      expect(t).not.toContain("Update isn’t completing");
+    });
+
     it("has no such note for a device that holds the rules", () => {
       const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
       const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "guardian" } } });

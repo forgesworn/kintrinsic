@@ -727,3 +727,40 @@ describe("screen lock fields", () => {
     ]);
   });
 });
+
+describe("parseStatus: Android problem reports", () => {
+  const base = () => sample("ab".repeat(32), "cd".repeat(32));
+  it("reads usage access, unreadable clauses and the ledger, absent meaning no problem", () => {
+    const none = parseStatus(JSON.stringify(base()));
+    expect(none?.usageAccessOff).toBeUndefined();
+    expect(none?.unreadableClauses).toBeUndefined();
+    expect(none?.ledgerUnreadable).toBeUndefined();
+    const all = parseStatus(
+      JSON.stringify({ ...base(), usageAccessOff: true, ledgerUnreadable: true, unreadableClauses: ["lifeline", "apps"] }),
+    );
+    expect(all?.usageAccessOff).toBe(true);
+    expect(all?.ledgerUnreadable).toBe(true);
+    expect(all?.unreadableClauses).toEqual(["lifeline", "apps"]);
+  });
+
+  it("never keeps a kind name it does not know: a newer kind, a number or junk is 'other'", () => {
+    const s = parseStatus(
+      JSON.stringify({ ...base(), unreadableClauses: ["lifeline", "<b>Click me</b>", 21, "lifeline"] }),
+    );
+    expect(s?.unreadableClauses).toEqual(["lifeline", "other"]);
+  });
+
+  it("reads a terminal update and when it is retried", () => {
+    const s = parseStatus(
+      JSON.stringify({
+        ...base(),
+        updateHealth: { packageName: "org.forgesworn.charter", attempts: 1, sinceUnix: 10, terminal: true, retryAtUnix: 21_600 },
+      }),
+    );
+    expect(s?.updateHealth).toMatchObject({ terminal: true, retryAtUnix: 21_600 });
+    const plain = parseStatus(
+      JSON.stringify({ ...base(), updateHealth: { packageName: "x", attempts: 3, sinceUnix: 10 } }),
+    );
+    expect(plain?.updateHealth?.terminal).toBeUndefined();
+  });
+});

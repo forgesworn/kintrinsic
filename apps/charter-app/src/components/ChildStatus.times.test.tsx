@@ -75,6 +75,22 @@ describe("Now card, in a time", () => {
     expect(container.textContent).not.toContain("left today");
   });
 
+  it("names a device's reported problem in the summary, with a way to what to do", () => {
+    spies.deviceStatus = { [LAPTOP]: status({ usageAccessOff: true, unreadableClauses: ["other"] }) };
+    mount(sam(undefined));
+    expect(container.textContent).toContain("Sam's laptop: usage access is off, so screen time isn't counted.");
+    expect(container.textContent).toContain("Sam's laptop: can't read some of your rules.");
+    const link = [...container.querySelectorAll("button")].find((b) => b.textContent === "What to do")!;
+    act(() => link.click());
+    expect(window.location.hash).toBe("#/ward/c1/device/d1");
+  });
+
+  it("shows no report line for a device that reports none", () => {
+    spies.deviceStatus = { [LAPTOP]: status({}) };
+    mount(sam(undefined));
+    expect(container.textContent).not.toContain("What to do");
+  });
+
   it("is the plain card in Free time (no activeTime), exactly as before", () => {
     spies.deviceStatus = { [LAPTOP]: status({}) };
     mount(sam([LEARNING]));

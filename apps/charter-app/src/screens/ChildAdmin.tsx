@@ -671,7 +671,20 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
               <a href={`#/${wardSettingsPath(child.id)}`}>{child.name}’s settings</a>, under “All of {child.name}’s devices”.
             </div>
           )}
-          {health && health.attempts > 2 && (
+          {health?.terminal && (
+            <div className="card-sub" style={WARN}>
+              This phone refused the update for good
+              {health.lastError ? ` (${health.lastError})` : ""}
+              {health.retryAtUnix
+                ? ` and won't try it again before ${new Date(health.retryAtUnix * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.`
+                : "."}{" "}
+              Check the update is meant for this phone.
+              {installsOpen
+                ? " You can repair it by cable while installs are open."
+                : ` Allow installs from ${child.name}’s page to repair it by cable.`}
+            </div>
+          )}
+          {health && !health.terminal && health.attempts > 2 && (
             <div className="card-sub" style={WARN}>
               Update isn’t completing — {health.lastError ?? "the install keeps failing"} (
               {health.attempts} tries since {new Date(health.sinceUnix * 1000).toLocaleDateString()}).

@@ -20,6 +20,7 @@
 // evidence is too old to trust at all.
 
 import { STATUS_FRESHNESS_SECS } from "../store/liveStatus";
+import type { ClauseKind } from "../wire/types";
 
 export type DeviceHealthInput = {
   pausedByAdmin?: boolean;
@@ -32,6 +33,13 @@ export type DeviceHealthInput = {
    *  for five minutes or more — the ward holds the child's screen time
    *  paused as a fail-safe while this is true. */
   usageUnsaved?: boolean;
+  /** Android: usage access is off, so screen time is not counted. */
+  usageAccessOff?: boolean;
+  /** Android: clause kinds the phone could not read ("other" for any kind
+   *  this app does not name). */
+  unreadableClauses?: (ClauseKind | "other")[];
+  /** Android: the phone cannot read its record of screen time. */
+  ledgerUnreadable?: boolean;
   /** Guardian-local: set by `mergeDeviceStatus` when this reading was
    *  accepted despite a `ts` lower than the last one stored. Not a wire field. */
   clockWentBackwards?: boolean;
@@ -47,6 +55,9 @@ export type DeviceHealthNoteKey =
   | "relayTrouble"
   | "transportUnavailable"
   | "usageUnsaved"
+  | "usageAccessOff"
+  | "unreadableClauses"
+  | "ledgerUnreadable"
   | "clockBackwards";
 
 export type DeviceHealthNote = {
@@ -155,6 +166,34 @@ export function deviceHealthNotes(
       text: `Can't save screen-time records — screen time is paused until the device can save again (disk full?)${age}.`,
     });
   }
+  if (status.usageAccessOff) {
+    notes.push({
+      key: "usageAccessOff",
+      tone: "warn",
+      text:
+        `Usage access is off for Kintrinsic, so this phone can't count their screen time${age}. ` +
+        "On the phone, open Settings › Apps › Special app access › Usage access, and turn it on for Kintrinsic.",
+    });
+  }
+  if (status.unreadableClauses?.length) {
+    notes.push({
+      key: "unreadableClauses",
+      tone: "warn",
+      text:
+        `This phone can't read its copy of your ${unreadableRulesPhrase(status.unreadableClauses)}, so those may not apply${age}. ` +
+        "Use “Send rules again to this device” to send them again.",
+    });
+  }
+  if (status.ledgerUnreadable) {
+    notes.push({
+      key: "ledgerUnreadable",
+      tone: "warn",
+      text:
+        `This phone can't read its record of screen time${age}. With a time limit or app groups it locks after 2 minutes, ` +
+        "and after 10 minutes it starts a fresh record, so some of today's used time may be forgotten. " +
+        "Give them time if they need it; if it keeps happening, check the phone has free storage.",
+    });
+  }
   if (status.clockWentBackwards) {
     notes.push({
       key: "clockBackwards",
@@ -163,6 +202,56 @@ export function deviceHealthNotes(
     });
   }
   return { notes, stale };
+}
+
+/** How a clause kind reads to a guardian, as "… rules". */
+const RULE_NAMES: Record<ClauseKind, string> = {
+  schedule: "hours",
+  budget: "daily time limit",
+  content: "website",
+  apps: "app",
+  learning: "learning app",
+  apprules: "single-app",
+  tethering: "hotspot",
+  debugging: "debugging",
+  update: "update",
+  lifeline: "lock-screen call",
+  buckets: "app group",
+  maintenance: "maintenance",
+  gift: "extra time",
+  standdown: "finish-up",
+  listening: "listening",
+  alwaysavailable: "always-available app",
+  times: "times",
+  connections: "Wi-Fi and Bluetooth",
+};
+
+/** "hours and website rules", "hours rules and some others": only names
+ *  this app gives the kinds, never a string the phone sent. */
+export function unreadableRulesPhrase(kinds: (ClauseKind | "other")[]): string {
+  const named = kinds.filter((k): k is ClauseKind => k !== "other").map((k) => RULE_NAMES[k]);
+  const other = kinds.includes("other");
+  if (named.length === 0) return "rules";
+  const list = named.length === 1 ? named[0] : `${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}`;
+  return `${list} rules${other ? " and some others" : ""}`;
+}
+
+/**
+ * The same reports, a few words each, for the child's summary: what is wrong
+ * on which device, the device page saying what to do.
+ */
+export function deviceReportLines(
+  status:
+    | (DeviceHealthInput & { updateHealth?: { terminal?: boolean } })
+    | undefined,
+): string[] {
+  if (!status) return [];
+  const out: string[] = [];
+  if (status.usageAccessOff) out.push("usage access is off, so screen time isn't counted");
+  if (status.unreadableClauses?.length) out.push("can't read some of your rules");
+  if (status.ledgerUnreadable) out.push("can't read its screen-time record");
+  if (status.updateHealth?.terminal) out.push("refused an update");
+  return out;
 }
 
 /** A ward's Linux app-lock line, shown next to health/version on its card. */
