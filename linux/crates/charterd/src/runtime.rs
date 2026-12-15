@@ -1546,15 +1546,28 @@ async fn kill_escapees(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
         return;
     }
     let locked = locked.to_vec();
-    let killed = tokio::task::spawn_blocking(move || {
+    let (killed, bounded) = tokio::task::spawn_blocking(move || {
         let root = std::path::Path::new("/proc");
         let warden = crate::escape_sweep::Warden::current();
-        crate::escape_sweep::sweep(root, &locked, &warden, |f| {
-            crate::proc_facts::kill_if_unchanged(root, f)
-        })
+        crate::escape_sweep::sweep_until_quiet(
+            root,
+            &locked,
+            &warden,
+            crate::escape_sweep::MAX_PASSES,
+            crate::escape_sweep::PASS_BUDGET,
+            |f| crate::proc_facts::kill_if_unchanged(root, f),
+        )
     })
     .await
     .unwrap_or_default();
+    if bounded {
+        eprintln!(
+            "charterd: a locked child's processes outside their session were still appearing \
+             after {} sweeps ({} killed this tick); the next tick continues",
+            crate::escape_sweep::MAX_PASSES,
+            killed.len()
+        );
+    }
     for (uid, name, pid) in killed {
         if log.first(uid, &name) {
             eprintln!(

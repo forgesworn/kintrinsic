@@ -2,7 +2,13 @@
 //! slice. The freeze covers `user.slice/user-<uid>.slice`, but a job the ward
 //! scheduled with cron or `at` runs as the ward in `system.slice`, where it is
 //! never frozen and can close or out-grab the lock. Every locked tick, and
-//! before the lock is spawned, such processes are killed.
+//! before the lock is spawned, such processes are killed, in passes repeated
+//! until one finds nothing (bounded in count and time), so a job that forks
+//! and exits does not outrun a single listing.
+//!
+//! Residual: a fork chain faster than the bound survives that tick and is
+//! taken up on the next; the journal says when the bound was reached. The
+//! source is closed by `cron.deny` and `at.deny` naming the wards (packaging).
 //!
 //! Only what the ward started is killed, judged by the audit login uid, which
 //! `pam_loginuid` sets for cron and `at` jobs and an unprivileged process
@@ -126,6 +132,36 @@ pub fn sweep(
         }
     }
     out
+}
+
+/// The most passes, and the longest time, one tick's sweep may take.
+pub const MAX_PASSES: usize = 16;
+pub const PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`sweep`] repeated until a pass kills nothing, at most `max_passes` times
+/// and while `budget` lasts. Returns everything killed, and whether the bound
+/// stopped it with escapees still being found.
+pub fn sweep_until_quiet(
+    root: &Path,
+    locked: &[u32],
+    warden: &Warden,
+    max_passes: usize,
+    budget: std::time::Duration,
+    mut kill: impl FnMut(&ProcFacts) -> bool,
+) -> (Vec<Killed>, bool) {
+    let start = std::time::Instant::now();
+    let mut all = Vec::new();
+    for _ in 0..max_passes {
+        let killed = sweep(root, locked, warden, &mut kill);
+        if killed.is_empty() {
+            return (all, false);
+        }
+        all.extend(killed);
+        if start.elapsed() >= budget {
+            break;
+        }
+    }
+    (all, true)
 }
 
 /// Remembers which `(uid, name)` pairs have been logged, so a cron job that
@@ -301,6 +337,37 @@ mod tests {
         };
         assert!(is_escapee(&f, WARD, &w, false));
         assert!(!is_escapee(&f, WARD, &w, true));
+    }
+
+    /// A job that forks a child and exits as it is killed: each pass finds
+    /// the next generation, until one finds nothing.
+    #[test]
+    fn passes_repeat_until_a_fork_chain_is_gone_within_a_bound() {
+        fn spawn(p: &FakeProc, pid: u32) {
+            p.add(pid, 1, WARD, "/system.slice/cron.service", "sh");
+        }
+        fn chain(p: &FakeProc, last: u32) -> impl FnMut(&ProcFacts) -> bool + '_ {
+            move |f: &ProcFacts| {
+                std::fs::remove_dir_all(p.root().join(f.pid.to_string())).unwrap();
+                if f.pid < last {
+                    spawn(p, f.pid + 1);
+                }
+                true
+            }
+        }
+        let p = FakeProc::new("forks");
+        let w = warden();
+        spawn(&p, 100);
+        let (killed, bounded) =
+            sweep_until_quiet(p.root(), &[WARD], &w, 16, PASS_BUDGET, chain(&p, 105));
+        assert_eq!(killed.len(), 6);
+        assert!(!bounded);
+        // A chain longer than the bound is reported as such.
+        spawn(&p, 200);
+        let (killed, bounded) =
+            sweep_until_quiet(p.root(), &[WARD], &w, 4, PASS_BUDGET, chain(&p, 299));
+        assert_eq!(killed.len(), 4);
+        assert!(bounded);
     }
 
     #[test]
