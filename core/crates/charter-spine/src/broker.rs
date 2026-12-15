@@ -968,9 +968,15 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 source_path: rec.source_path.clone(),
                 now_unix: Some(now as i64),
                 // M11: time.extend's today-only cap derives from the CLAUSE
-                // enforcement tz, not the daemon's ambient runtime tz.
-                eod_unix: (vg.op() == OpType::TimeExtend)
-                    .then(|| crate::enforcer_runtime::time_extend_eod(&self.sys, now as i64)),
+                // enforcement tz of the ward's own effective policy, not the
+                // daemon's ambient runtime tz.
+                eod_unix: (vg.op() == OpType::TimeExtend).then(|| {
+                    crate::enforcer_runtime::time_extend_eod_for(
+                        &self.sys,
+                        &self.subject.to_hex(),
+                        now as i64,
+                    )
+                }),
             };
             // M8: a transient enact failure may retry the SAME in-memory verified
             // grant (never re-verify, never re-consume). A terminal failure or an
