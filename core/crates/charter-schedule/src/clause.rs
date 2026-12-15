@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 // --- SDK-parity shapes (non-runtime; parity shim only) --------------------
 
 /// One window in the SDK's `ChartedClause`. `endMinute <= startMinute` means
-/// the window crosses midnight (a same-day quirk — see `evaluate_schedule`).
+/// the window crosses midnight: its morning half applies to the day after each
+/// listed day (see `evaluate_schedule`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleWindow {

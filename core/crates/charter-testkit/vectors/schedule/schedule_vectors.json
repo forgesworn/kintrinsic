@@ -188,8 +188,7 @@
       },
       "now_unix": 1782532800,
       "expect": {
-        "allow": false,
-        "reason": "schedule_locked"
+        "allow": true
       }
     },
     {
@@ -215,6 +214,55 @@
       "expect": {
         "allow": false,
         "reason": "schedule_locked"
+      }
+    },
+    {
+      "name": "friday_0200_before_window",
+      "clause": {
+        "schemaVersion": 1,
+        "kind": "schedule",
+        "mechanism": "static-data",
+        "windows": [
+          {
+            "daysOfWeek": [
+              5
+            ],
+            "startMinute": 1320,
+            "endMinute": 360
+          }
+        ],
+        "timezone": "Europe/London",
+        "endDate": null,
+        "revoked": false
+      },
+      "now_unix": 1782435600,
+      "expect": {
+        "allow": false,
+        "reason": "schedule_locked"
+      }
+    },
+    {
+      "name": "saturday_0200_in_window",
+      "clause": {
+        "schemaVersion": 1,
+        "kind": "schedule",
+        "mechanism": "static-data",
+        "windows": [
+          {
+            "daysOfWeek": [
+              5
+            ],
+            "startMinute": 1320,
+            "endMinute": 360
+          }
+        ],
+        "timezone": "Europe/London",
+        "endDate": null,
+        "revoked": false
+      },
+      "now_unix": 1782522000,
+      "expect": {
+        "allow": true
       }
     },
     {

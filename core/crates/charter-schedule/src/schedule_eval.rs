@@ -1,7 +1,7 @@
 //! Schedule evaluation. `evaluate_schedule` is an **exact** port of the SDK's
-//! `evaluateSchedule` (same order, start-inclusive/end-exclusive, the
-//! midnight-crossing same-day quirk, and fail-OPEN on a malformed tz) used ONLY
-//! for parity. `evaluate_grant_schedule` is the runtime-canonical evaluator the
+//! `evaluateSchedule` (same order, start-inclusive/end-exclusive, a window
+//! crossing midnight whose morning half belongs to the day after its listed
+//! day, and fail-OPEN on a malformed tz) used ONLY for parity. `evaluate_grant_schedule` is the runtime-canonical evaluator the
 //! enforcer uses (and is wrapped fail-SAFE at the enforcement layer).
 
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
@@ -70,15 +70,15 @@ pub fn evaluate_schedule(clause: &ChartedClause, now_unix: i64) -> EvaluateResul
         }
     };
     let (day, minute) = day_minute_in_tz(now_unix, tz);
+    let prev_day = (day + 6) % 7;
     for w in &clause.windows {
-        if !w.days_of_week.contains(&(day as u8)) {
-            continue;
-        }
+        let on = |d: u32| w.days_of_week.contains(&(d as u8));
         let allow = if w.end_minute > w.start_minute {
-            minute >= w.start_minute && minute < w.end_minute
+            on(day) && minute >= w.start_minute && minute < w.end_minute
         } else {
-            // Crosses midnight (same-day quirk): early-morning OR late-night.
-            minute >= w.start_minute || minute < w.end_minute
+            // Crosses midnight: the evening half belongs to the listed day,
+            // the morning half to the day after it.
+            (on(day) && minute >= w.start_minute) || (on(prev_day) && minute < w.end_minute)
         };
         if allow {
             return EvaluateResult {
