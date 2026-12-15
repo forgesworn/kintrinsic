@@ -138,12 +138,17 @@ pub struct UsageLedger {
     pre_roll_weeks: Vec<WeekCounters>,
 }
 
-/// The most pre-roll entries a chain keeps. Past it, the two NEWEST are
-/// merged under the newer key (R3-1). The chain's first (oldest) key is never
-/// touched, so [`chain_restores`] still sees the chain reach back to the real
-/// day; and the merged entry carries the later key, so a restore takes it
-/// whenever either half would have been taken — it can only ever over-charge
-/// (an earlier fake day counted into today), never hand time back.
+/// The most pre-roll entries a chain keeps. Past it, a roll on an untrusted
+/// clock merges the two NEWEST under the newer key (R3-1): the chain's first
+/// (oldest) key is never touched, so [`chain_restores`] still sees the chain
+/// reach back to the real day, and the merged entry carries the later key,
+/// so a restore takes it whenever either half would have been taken — it can
+/// only ever over-charge (an earlier fake day counted into today), never hand
+/// time back. A roll on a trusted clock (a real midnight while a step is
+/// still open) merges the two OLDEST under the older key instead: those are
+/// real days, and charging one to a later day would lock a child early. A
+/// return to the first day still takes everything, and a return to a recent
+/// day takes only that day and later.
 const PRE_ROLL_CAP: usize = 16;
 
 /// The day-keyed counters set aside by one day roll (R2-1).
@@ -252,18 +257,28 @@ impl PreRoll for WeekCounters {
     }
 }
 
-/// Append a pre-roll entry, keeping the chain within [`PRE_ROLL_CAP`] by
-/// merging the two newest under the later key. Merging the oldest instead
-/// would move the chain's first key forward past the real day and disable
-/// the restore on return (R3-1).
-fn push_pre_roll<T: PreRoll>(chain: &mut Vec<T>, entry: T) {
+/// Append a pre-roll entry, keeping the chain within [`PRE_ROLL_CAP`]. Set
+/// aside by an untrusted clock (`trusted` false), the two newest are merged
+/// under the later key; merging the oldest under a later key would move the
+/// chain's first key forward past the real day and disable the restore on
+/// return (R3-1). Set aside at a trusted midnight, the two oldest are merged
+/// under the older key, so no real day is charged to a later one.
+fn push_pre_roll<T: PreRoll>(chain: &mut Vec<T>, entry: T, trusted: bool) {
     chain.push(entry);
     while chain.len() > PRE_ROLL_CAP {
-        let newest = chain.pop().expect("chain is over the cap");
-        let prev = chain.last_mut().expect("the cap is at least two");
-        let later = std::cmp::max(prev.key(), newest.key()).to_string();
-        prev.merge(&newest);
-        prev.set_key(later);
+        if trusted {
+            let second = chain.remove(1);
+            let first = &mut chain[0];
+            let older = std::cmp::min(first.key(), second.key()).to_string();
+            first.merge(&second);
+            first.set_key(older);
+        } else {
+            let newest = chain.pop().expect("chain is over the cap");
+            let prev = chain.last_mut().expect("the cap is at least two");
+            let later = std::cmp::max(prev.key(), newest.key()).to_string();
+            prev.merge(&newest);
+            prev.set_key(later);
+        }
     }
 }
 
@@ -476,7 +491,7 @@ impl UsageLedger {
                 bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
             };
             if !self.clock_trusted || self.keep_pre_roll {
-                push_pre_roll(&mut self.pre_roll_days, old);
+                push_pre_roll(&mut self.pre_roll_days, old, self.clock_trusted);
             }
         } else if chain_restores(self.clock_trusted, &self.pre_roll_days, &self.day_key, &dk) {
             // Back from a forward excursion on a trusted clock: what the
@@ -522,7 +537,7 @@ impl UsageLedger {
                 bucket_week_secs: std::mem::take(&mut self.bucket_week_secs),
             };
             if !self.clock_trusted || self.keep_pre_roll {
-                push_pre_roll(&mut self.pre_roll_weeks, old);
+                push_pre_roll(&mut self.pre_roll_weeks, old, self.clock_trusted);
             }
         } else if chain_restores(
             self.clock_trusted,
@@ -1350,6 +1365,57 @@ mod tests {
         let expected = 3600 + 60 * rolls as u64;
         assert_eq!(u.used_today(NOON + 60), expected);
         assert!(u.pre_roll_days.is_empty(), "the chain is closed");
+    }
+
+    /// Real midnights while a step is open fill the chain past its cap. A
+    /// return to a recent day takes only that day and later; one to the
+    /// first day takes everything; a partial return loses nothing.
+    #[test]
+    fn a_capped_chain_of_trusted_midnights_charges_each_day_to_its_own() {
+        let rolls: i64 = PRE_ROLL_CAP as i64 + 4;
+        let day = |d: i64| NOON + d * 24 * 3600;
+        let spent = |d: i64| 60 * d as u64;
+        let ledger = || {
+            let mut u = UsageLedger::new(TZ, WeekStart::Mon, NOON);
+            u.set_clock_trusted(true);
+            u.set_keep_pre_roll(true);
+            u.credit(NOON, Activity::Active, 3600);
+            for d in 1..=rolls {
+                u.credit(day(d), Activity::Active, spent(d));
+            }
+            assert!(u.pre_roll_days.len() <= PRE_ROLL_CAP);
+            u
+        };
+        let everything = 3600 + (1..=rolls).map(spent).sum::<u64>();
+        // Back to yesterday: today's counters stay where they are, and only
+        // yesterday's come back.
+        let mut u = ledger();
+        u.credit(day(rolls - 1) + 60, Activity::Active, 0);
+        assert_eq!(
+            u.used_today(day(rolls - 1) + 60),
+            spent(rolls) + spent(rolls - 1)
+        );
+        // Then on to the first day: nothing was lost on the way.
+        u.credit(NOON + 60, Activity::Active, 0);
+        assert_eq!(u.used_today(NOON + 60), everything);
+        // Straight to the first day: everything.
+        let mut u = ledger();
+        u.credit(NOON + 60, Activity::Active, 0);
+        assert_eq!(u.used_today(NOON + 60), everything);
+        // An untrusted chain keeps merging its newest under the later key.
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, NOON);
+        u.credit(NOON, Activity::Active, 3600);
+        for d in 1..=rolls {
+            u.credit(day(d), Activity::Active, spent(d));
+        }
+        let n = u.pre_roll_days.len();
+        let last = &u.pre_roll_days[n - 1];
+        assert!(last.key > u.pre_roll_days[n - 2].key);
+        assert!(
+            last.used_today_secs > spent(rolls - 1),
+            "the newest days merged"
+        );
+        assert_eq!(u.pre_roll_days[0].used_today_secs, 3600);
     }
 
     /// Restoring a snapshot never restores trust: a fresh ledger is untrusted
