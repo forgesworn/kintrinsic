@@ -369,6 +369,35 @@ fn restore_ledger<T>(
     }
 }
 
+/// Where today's usage-access off-time is kept: `<day> <secs>`.
+fn usage_access_spent_path(base: &Path) -> PathBuf {
+    base.join("usage-access-off")
+}
+
+/// Today's usage-access off-time as last saved. Missing or unreadable is
+/// none spent: the meter it guards has its own records.
+fn load_usage_access_spent(base: &Path) -> (String, i64) {
+    std::fs::read_to_string(usage_access_spent_path(base))
+        .ok()
+        .and_then(|s| {
+            let (day, secs) = s.trim().split_once(' ')?;
+            Some((day.to_string(), secs.parse().ok()?))
+        })
+        .unwrap_or_default()
+}
+
+fn save_usage_access_spent(base: &Path, spent: &(String, i64)) {
+    let path = usage_access_spent_path(base);
+    let tmp = path.with_extension("tmp");
+    let body = format!("{} {}", spent.0, spent.1);
+    if std::fs::write(&tmp, body)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .is_err()
+    {
+        eprintln!("charter: could not save the usage-access off-time");
+    }
+}
+
 /// The marker that persists `ever_configured` across restarts.
 fn ever_configured_path(base: &std::path::Path) -> PathBuf {
     base.join("ever_configured")
@@ -624,8 +653,12 @@ pub struct Warden {
     /// Kotlin's report, each tick, that the platform denies this app usage
     /// access: the foreground cannot be read, so nothing would be metered.
     usage_access_off: bool,
-    /// When this spell of `usage_access_off` was first seen by a tick.
-    usage_access_lost_at: Option<i64>,
+    /// The last tick that saw usage access off, while it stays off.
+    usage_access_seen_at: Option<i64>,
+    /// Usage-access off-time already spent today: `(ledger day, secs)`,
+    /// capped at the grace and kept on disk, so switching access on for a
+    /// tick neither restarts the grace nor does a restart.
+    usage_access_spent: (String, i64),
     /// The last decision was the usage-access stand-in lock (no meter runs).
     usage_access_locked: bool,
     /// Clause kinds (store keys) the last tick found present but unreadable.
@@ -794,7 +827,8 @@ impl Warden {
             ever_configured: load_ever_configured(Path::new(base_dir)),
             ever_configured_saved: true,
             usage_access_off: false,
-            usage_access_lost_at: None,
+            usage_access_seen_at: None,
+            usage_access_spent: load_usage_access_spent(Path::new(base_dir)),
             usage_access_locked: false,
             unreadable_kinds: Vec::new(),
             last_status_extras: StatusExtras::default(),
@@ -3652,11 +3686,6 @@ impl Warden {
             Some(s) => s,
         };
         let subject_hex = subject.to_hex();
-        if self.usage_access_off {
-            self.usage_access_lost_at.get_or_insert(now);
-        } else {
-            self.usage_access_lost_at = None;
-        }
 
         // One unreadable kind no longer holds the whole ward: an unreadable
         // time clause fail-safes (locks) through the resolver, and every other
@@ -4020,11 +4049,8 @@ impl Warden {
         // the meter is blind, so the lock stands in for it until it is back.
         // Beneath the break-glass override below, which outranks it.
         let metered = budget.is_some() || buckets.is_some();
-        let blind = self.usage_access_off
-            && metered
-            && self
-                .usage_access_lost_at
-                .is_some_and(|t| now - t >= USAGE_ACCESS_GRACE_SECS);
+        let spent = self.spend_usage_access_grace(now);
+        let blind = self.usage_access_off && metered && spent >= USAGE_ACCESS_GRACE_SECS;
         self.usage_access_locked = false;
         if blind && !decision.locked {
             decision.locked = true;
@@ -4585,6 +4611,36 @@ impl Warden {
         }
         self.ledger_tz = tz.to_string();
         self.ledger_week_start = week_start;
+    }
+
+    /// Add the time usage access has been off since the last tick to today's
+    /// total, by the ledger's day, and return the total. The grace is one
+    /// per day however often access comes back, and survives a restart.
+    fn spend_usage_access_grace(&mut self, now: i64) -> i64 {
+        let tz: chrono_tz::Tz = self.ledger_tz.parse().unwrap_or(chrono_tz::UTC);
+        let day = charter_schedule::day_key(tz, now);
+        let before = self.usage_access_spent.clone();
+        let rolled = self.usage_access_spent.0 != day;
+        if rolled {
+            self.usage_access_spent = (day, 0);
+        }
+        if self.usage_access_off {
+            // A new day starts its grace at this tick, not before midnight.
+            if let Some(t) = self.usage_access_seen_at.filter(|_| !rolled) {
+                let dt = (now - t).clamp(0, MAX_TICK_ELAPSED_SECS);
+                let spent = &mut self.usage_access_spent.1;
+                *spent = (*spent + dt).min(USAGE_ACCESS_GRACE_SECS);
+            }
+            self.usage_access_seen_at = Some(now);
+        } else {
+            self.usage_access_seen_at = None;
+        }
+        // Written only when it moves (a day roll, or off-time inside the
+        // grace), so at most a few times a day.
+        if self.usage_access_spent != before && self.usage_access_spent.1 != 0 {
+            save_usage_access_spent(&self.base, &self.usage_access_spent);
+        }
+        self.usage_access_spent.1
     }
 
     /// Load the ledgers for a tick; `true` while one is a stand-in. A stand-in
@@ -11279,6 +11335,52 @@ mod parity_port_tests {
         w.set_usage_access(true);
         let d = w.tick(Some(&subj), true, NOW + 2_000, Some("app.example.game"));
         assert!(!d[0].locked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The grace is one per day: switching access on for a tick does not
+    /// restart it, nor does a restart.
+    #[test]
+    fn the_usage_access_grace_is_spent_once_a_day() {
+        let (mut w, subj, base, guardian) = paired("usage-access-cumulative");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 600, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        // Off for 100 s, on for a tick, off again.
+        w.set_usage_access(false);
+        let _ = w.tick(None, true, NOW + 10, None);
+        let _ = w.tick(None, true, NOW + 110, None);
+        w.set_usage_access(true);
+        let _ = w.tick(Some(&subj), true, NOW + 112, None);
+        w.set_usage_access(false);
+        let _ = w.tick(None, true, NOW + 114, None);
+        let d = w.tick(None, true, NOW + 125, None);
+        assert!(!d[0].locked, "111 s spent");
+        let d = w.tick(None, true, NOW + 135, None);
+        assert_eq!(
+            d[0].reason, USAGE_ACCESS_REASON,
+            "the rest of the grace, not a new one"
+        );
+        // A restart keeps what was spent.
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        w2.set_usage_access(false);
+        let _ = w2.tick(None, true, NOW + 140, None);
+        let d = w2.tick(None, true, NOW + 142, None);
+        assert_eq!(
+            d[0].reason, USAGE_ACCESS_REASON,
+            "still spent after a restart"
+        );
+        // A new day brings a new grace.
+        let next_day = NOW + 24 * 3600;
+        let _ = w2.tick(None, true, next_day, None);
+        let d = w2.tick(None, true, next_day + 60, None);
+        assert!(!d[0].locked, "a fresh day's grace");
         let _ = std::fs::remove_dir_all(&base);
     }
 
