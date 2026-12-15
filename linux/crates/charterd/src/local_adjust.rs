@@ -171,6 +171,97 @@ pub fn dimension_for(r: &Remaining) -> Dimension {
     }
 }
 
+/// Read-modify-write the record at `path` under an exclusive per-file lock.
+///
+/// Two helpers running at once used to both read the same record, each append
+/// to a private copy, and the second write silently discarded the first
+/// adjustment. The lock (a sibling `<path>.lock`, which is never renamed, so it
+/// stays the same lock across replacements) serialises the whole
+/// read-modify-write, and the replacement goes through a temp file unique to
+/// this writer, flushed before the rename, so the daemon mid-tick reads either
+/// the old file or the new one in full.
+///
+/// `edit` receives the current (pruned) record and may change it; an `Err`
+/// from it leaves the file untouched.
+pub fn update_record_at<F>(path: &std::path::Path, now: i64, edit: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut AdjustRecord) -> std::io::Result<()>,
+{
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock_path = {
+        let mut p = path.as_os_str().to_owned();
+        p.push(".lock");
+        std::path::PathBuf::from(p)
+    };
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock()?; // released when `lock` is dropped, including on early return
+
+    let mut record = match std::fs::read_to_string(path) {
+        Ok(text) => AdjustRecord::parse(&text),
+        Err(_) => AdjustRecord::default(),
+    }
+    .pruned(now);
+    record.v = ADJUST_VERSION;
+    edit(&mut record)?;
+
+    let body = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+    let tmp = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let mut p = path.as_os_str().to_owned();
+        p.push(format!(".tmp.{}.{nanos}", std::process::id()));
+        std::path::PathBuf::from(p)
+    };
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        set_world_readable(&tmp);
+        std::fs::rename(&tmp, path)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The record is 0644: the ward's own console reads it.
+#[cfg(unix)]
+fn set_world_readable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+}
+
+#[cfg(not(unix))]
+fn set_world_readable(_path: &std::path::Path) {}
+
+/// Append one adjustment for `uid` under the lock (see [`update_record_at`]).
+pub fn append_entry(uid: u32, now: i64, minutes: i32, by: Option<String>) -> std::io::Result<()> {
+    update_record_at(std::path::Path::new(&adjust_path(uid)), now, |record| {
+        record.entries.push(AdjustEntry {
+            // Unique per entry: the timestamp alone collides when a guardian
+            // taps twice inside one second, and a collision would silently
+            // swallow the second tap (the ledger is idempotent by this id).
+            id: format!("{now}-{}-{}", std::process::id(), record.entries.len()),
+            minutes,
+            at: now,
+            by,
+        });
+        Ok(())
+    })
+}
+
 /// Apply every entry in `record` to `uid`'s live ledger, returning the net
 /// minutes NEWLY applied this pass (0 once the file has already been drained).
 ///
@@ -238,6 +329,77 @@ pub fn nothing_to_adjust(r: &Remaining) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_writers_all_keep_their_adjustment() {
+        let dir = std::env::temp_dir().join(format!("charter-adjust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("1001.json");
+        let now = 1_700_000_000;
+        let writers = 16;
+        let handles: Vec<_> = (0..writers)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    update_record_at(&path, now, |r| {
+                        // Widen the read-modify-write window so an unlocked
+                        // implementation loses entries reliably.
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        r.entries.push(AdjustEntry {
+                            id: format!("w{i}"),
+                            minutes: 1,
+                            at: now,
+                            by: Some("test".into()),
+                        });
+                        Ok(())
+                    })
+                    .expect("update");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let rec = AdjustRecord::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            rec.entries.len(),
+            writers,
+            "an acknowledged adjustment was lost"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_edit_leaves_the_file_untouched() {
+        let dir = std::env::temp_dir().join(format!("charter-adjust-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("7.json");
+        update_record_at(&path, 10, |r| {
+            r.entries.push(AdjustEntry {
+                id: "a".into(),
+                minutes: 5,
+                at: 10,
+                by: Some("t".into()),
+            });
+            Ok(())
+        })
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let r = update_record_at(&path, 10, |_| Err(std::io::Error::other("no")));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn rem(schedule: i64, budget: i64, locked: bool, reason: Option<LockReason>) -> Remaining {
         Remaining {

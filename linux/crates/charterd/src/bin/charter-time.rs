@@ -17,7 +17,7 @@
 //!
 //! Exit codes: 0 ok, 2 usage, 4 no such managed child, 6 refused.
 
-use charterd::local_adjust::{adjust_path, AdjustEntry, AdjustRecord, ADJUST_VERSION};
+use charterd::local_adjust::append_entry;
 use charterd::state_file::{state_dir, PublishedState};
 
 const LIMITS_DIR: &str = "/etc/charter/limits.d";
@@ -95,20 +95,11 @@ fn main() {
         }
     }
 
-    let now = unix_now();
-    let mut record = AdjustRecord::load(uid).pruned(now);
-    record.v = ADJUST_VERSION;
-    record.entries.push(AdjustEntry {
-        // Unique per entry: the timestamp alone collides when a guardian taps
-        // twice inside one second, and a collision would silently swallow the
-        // second tap (the ledger is idempotent by exactly this id).
-        id: format!("{now}-{}-{}", std::process::id(), record.entries.len()),
-        minutes,
-        at: now,
-        by: admin_username(),
-    });
-
-    write_record(uid, &record);
+    // Read-modify-write under a per-uid lock, so two overlapping adjustments
+    // both land.
+    if let Err(e) = append_entry(uid, unix_now(), minutes, admin_username()) {
+        die(1, &format!("couldn't save the change: {e}"));
+    }
 
     if minutes > 0 {
         println!("Gave {user} {} more minutes today.", minutes);
@@ -116,40 +107,6 @@ fn main() {
         println!("Took {} minutes off {user}'s day.", -minutes);
     }
 }
-
-/// Persist the record 0644 under root ownership: the ward's own console reads
-/// it to show what was given or taken, and only root may write it.
-fn write_record(uid: u32, record: &AdjustRecord) {
-    let path = adjust_path(uid);
-    if let Some(dir) = std::path::Path::new(&path).parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            die(1, "couldn't create Kintrinsic's state directory");
-        }
-    }
-    let Ok(body) = serde_json::to_string(record) else {
-        die(1, "couldn't encode the change");
-    };
-    // Temp-then-rename so the daemon mid-tick reads either the old file or the
-    // new one, never a half-written one it would parse as empty and discard.
-    let tmp = format!("{path}.tmp");
-    if std::fs::write(&tmp, &body).is_err() {
-        die(1, "couldn't save the change");
-    }
-    set_mode(&tmp, 0o644);
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        die(1, "couldn't save the change");
-    }
-}
-
-#[cfg(unix)]
-fn set_mode(path: &str, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &str, _mode: u32) {}
 
 /// The child's freshest published state, if the daemon has written one.
 fn published_state(user: &str) -> Option<PublishedState> {
