@@ -198,7 +198,8 @@ bunker. Charter for Linux (`charterd`: Firefox policy + DNS) and Android (a
 DO-pinned DNS-filter `VpnService`) each cache the signed clause and enforce it
 locally against the device's DNS / browser traffic. Unlike `schedule` and
 `budget`, `content` is **machine-wide** — it is not routed per-child on
-multi-child devices (see Device-broker transport, below).
+multi-child devices, even when it carries a `subject` (see Device-broker
+transport, below).
 
 ```ts
 interface GrantContent {

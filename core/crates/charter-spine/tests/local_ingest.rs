@@ -659,6 +659,29 @@ fn paired(b: &B) -> bool {
     b.sys().pairing().load().unwrap().is_some()
 }
 
+/// Web rules are machine-wide even when the clause names a ward: the web
+/// enforcers read only the machine-wide store.
+#[tokio::test]
+async fn a_content_clause_naming_a_subject_is_stored_machine_wide() {
+    let w = Ward::new();
+    let b = w.broker();
+    pair(&b, &w.guardian);
+    let content = ClauseBuilder::content(NOW - 50)
+        .subject(SUBJECT)
+        .build(&w.guardian);
+    assert_eq!(
+        b.ingest_local(&w.wrap(&content, 1), LOCAL).await.result,
+        AckResult::Applied
+    );
+    assert!(b
+        .sys()
+        .clauses()
+        .get_clause(ClauseKind::Content.store_key())
+        .unwrap()
+        .is_some());
+    assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Content).is_none());
+}
+
 /// A release leaves nothing the guardian set: not the machine-wide web rules,
 /// not another subject's clauses.
 #[tokio::test]

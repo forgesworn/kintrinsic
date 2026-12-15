@@ -1087,6 +1087,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // absent subject on a screen-time clause routes to the pairing's sole
         // subject; `content` has no per-child routing (machine-wide).
         let per_child_subject = match payload.subject {
+            // Content is machine-wide whatever it names: the web enforcers
+            // read only the machine-wide store, so filing it per child would
+            // ACK it applied and enforce nothing.
+            Some(_) if payload.kind == ClauseKind::Content => None,
             Some(subject) => Some(subject),
             None => match payload.kind {
                 // Per-child dimensions route to the sole ward when subject absent.
