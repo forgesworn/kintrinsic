@@ -902,7 +902,10 @@ class WardenController(
         // Reached whatever failed above (05-B1). An app gate that has failed
         // for a minute on end is stood in for by the lock ("degraded"), and
         // released on the first reconcile that succeeds.
-        val degraded = degradedAppGate.record(ward, appGateOk, nowUnix)
+        val gateFailing = degradedAppGate.record(ward, appGateOk, nowUnix)
+        // An open full-scope emergency unlock outranks the stand-in lock, as
+        // it outranks the core's own: the ward's way out must stay out.
+        val degraded = standInLockWanted(gateFailing, d.locked, d.reason)
         if (degraded && degradedWards.add(ward)) {
             Log.e(TAG, "app gate failing for ${DegradedAppGate.DEGRADED_AFTER_SECS}s: locking until it recovers")
         } else if (!degraded && degradedWards.remove(ward)) {
@@ -1381,6 +1384,19 @@ internal fun lockedRestrictionsWanted(
     locked: Boolean,
     degraded: Boolean,
 ): Boolean = mode == CharterCore.Mode.ENFORCE && (locked || degraded)
+
+/** The core's reason for an unlocked decision while a full-scope emergency
+ *  unlock is open. */
+internal const val BREAK_GLASS_REASON = "breakglass"
+
+/**
+ * Whether the stand-in lock for a failing app gate goes up this tick: while the
+ * gate has been failing long enough ([gateFailing]), unless the core has lifted
+ * the lock for an open full-scope emergency unlock. The emergency unlock
+ * outranks every lock, the stand-in included, and its restrictions with it.
+ */
+internal fun standInLockWanted(gateFailing: Boolean, locked: Boolean, reason: String): Boolean =
+    gateFailing && !(!locked && reason == BREAK_GLASS_REASON)
 
 /**
  * Whether [ActivityLockController.show] must (re)launch the shade: it was never
