@@ -103,7 +103,7 @@ describe("removing an app rule", () => {
     expect(api.state.children[0].policies).toHaveLength(1); // nothing changes before the answer
     let out: unknown;
     await act(async () => {
-      api.resolveSignature(ok);
+      api.resolveSignature(api.pendingSignature!.id, ok);
       out = await done;
     });
     return out;
@@ -139,7 +139,7 @@ describe("removing an app rule", () => {
     });
     await flush();
     await act(async () => {
-      api.resolveSignature(true);
+      api.resolveSignature(api.pendingSignature!.id, true);
       await done;
     });
     await flush(1000);
@@ -159,7 +159,7 @@ describe("removing an app rule", () => {
     });
     await flush();
     await act(async () => {
-      api.resolveSignature(true);
+      api.resolveSignature(api.pendingSignature!.id, true);
       await resent;
     });
     const rules = relay.sent

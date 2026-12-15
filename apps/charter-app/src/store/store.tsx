@@ -715,6 +715,8 @@ export type ResendOutcome =
   | { outcome: "sent" | "queued" | "not-sent" | "cancelled"; message: string };
 
 export interface PendingSignature {
+  /** This prompt's own id: an answer is only ever for the prompt it names. */
+  id: string;
   action: "clause" | "decision";
   /** Present iff `action === "decision"` — which way the guardian's request
    *  decision went, so the sheet's CTA never says "Approve" for a no. */
@@ -954,7 +956,8 @@ export interface CharterContextValue {
 
   // Manual-signing confirm flow (surfaced as an "Approve in Signet" sheet)
   pendingSignature: PendingSignature | null;
-  resolveSignature: (ok: boolean) => void;
+  /** Answer the prompt `id`; an answer for any other prompt is ignored. */
+  resolveSignature: (id: string, ok: boolean) => void;
 }
 
 const CharterContext = createContext<CharterContextValue | null>(null);
@@ -1078,6 +1081,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   const confirmGate = useRef<ConfirmGate>((ctx) =>
     new Promise<boolean>((resolve) => {
       const prompt: PendingSignature = {
+        id: uid("sig"),
         action: ctx.action,
         decision: ctx.decision,
         signerLabel: ctx.signerLabel,
@@ -1192,7 +1196,10 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const resolveSignature = useCallback((ok: boolean) => {
+  // Only the prompt on screen can be answered, and only by its own id: a
+  // late or repeated tap meant for one prompt never answers the next.
+  const resolveSignature = useCallback((id: string, ok: boolean) => {
+    if (gateQueue.current[0]?.prompt.id !== id) return;
     const head = gateQueue.current.shift();
     setPendingSignature(gateQueue.current[0]?.prompt ?? null);
     head?.resolve(ok);

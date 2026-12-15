@@ -101,12 +101,30 @@ describe("rules for a newly paired device", () => {
     });
     await flush();
     expect(api.pendingSignature?.detail).toBe("Send Sam's rules to Phone only");
-    await act(async () => api.resolveSignature(true));
+    await act(async () => api.resolveSignature(api.pendingSignature!.id, true));
     await flush();
     expect(api.pendingSignature).toBeNull();
     expect(relay.sent.length).toBeGreaterThanOrEqual(2);
     expect(relay.sent.every((p) => p === PHONE)).toBe(true);
     expect(api.state.activity.map((a) => a.summary)).toContain("Their rules went to Phone");
+  });
+
+  it("ignores an answer meant for another prompt", async () => {
+    act(() => {
+      const d = api.addDevice("c1", "Phone", "android");
+      api.confirmPairing("c1", d, PHONE);
+    });
+    await flush();
+    const shown = api.pendingSignature!.id;
+    await act(async () => api.resolveSignature("sig_stale", true));
+    await flush();
+    expect(api.pendingSignature?.id).toBe(shown);
+    expect(relay.sent).toEqual([]);
+    await act(async () => api.resolveSignature(shown, false));
+    await flush();
+    // A repeat of an answered prompt's id answers nothing either.
+    await act(async () => api.resolveSignature(shown, true));
+    expect(relay.sent).toEqual([]);
   });
 
   it("logs that the rules were not sent when the guardian cancels", async () => {
@@ -115,7 +133,7 @@ describe("rules for a newly paired device", () => {
       api.confirmPairing("c1", d, PHONE);
     });
     await flush();
-    await act(async () => api.resolveSignature(false));
+    await act(async () => api.resolveSignature(api.pendingSignature!.id, false));
     await flush();
     expect(relay.sent).toEqual([]);
     expect(api.state.activity[0].summary).toMatch(/not sent to Phone/);
@@ -127,7 +145,7 @@ describe("rules for a newly paired device", () => {
       api.confirmPairing("c1", d, PHONE);
     });
     await flush();
-    await act(async () => api.resolveSignature(true));
+    await act(async () => api.resolveSignature(api.pendingSignature!.id, true));
     await flush();
     relay.sent = [];
     let done!: Promise<unknown>;
@@ -136,7 +154,7 @@ describe("rules for a newly paired device", () => {
     });
     await flush();
     await act(async () => {
-      api.resolveSignature(true);
+      api.resolveSignature(api.pendingSignature!.id, true);
       await done;
     });
     expect(await done).toEqual({ outcome: "sent", message: "Their rules went to Phone" });
@@ -152,7 +170,7 @@ describe("rules for a newly paired device", () => {
       api.confirmPairing("c1", d, PHONE);
     });
     await flush();
-    await act(async () => api.resolveSignature(true));
+    await act(async () => api.resolveSignature(api.pendingSignature!.id, true));
     await flush();
     relay.sent = [];
     act(() => {
@@ -160,7 +178,7 @@ describe("rules for a newly paired device", () => {
       api.confirmPairing("c1", d, TABLET);
     });
     await flush();
-    await act(async () => api.resolveSignature(true));
+    await act(async () => api.resolveSignature(api.pendingSignature!.id, true));
     await flush();
     expect(relay.sent.length).toBeGreaterThanOrEqual(2);
     expect(relay.sent.every((p) => p === TABLET)).toBe(true);
@@ -172,7 +190,7 @@ describe("rules for a newly paired device", () => {
     });
     await flush();
     await act(async () => {
-      api.resolveSignature(true);
+      api.resolveSignature(api.pendingSignature!.id, true);
       await done;
     });
     expect(relay.sent.length).toBeGreaterThanOrEqual(2);

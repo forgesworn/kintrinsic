@@ -1,4 +1,5 @@
-import { useCharter } from "../store/store";
+import { useEffect, useState } from "react";
+import { useCharter, type PendingSignature } from "../store/store";
 import { signPrompt } from "../domain/signPrompt";
 import { Button } from "./ui";
 
@@ -19,8 +20,24 @@ import { Button } from "./ui";
  * meaningful promise if the parent can see what the something is.
  */
 export function SignSheet() {
-  const { pendingSignature, resolveSignature } = useCharter();
+  const { pendingSignature } = useCharter();
   if (!pendingSignature) return null;
+  // Keyed by the prompt, so each prompt gets a fresh sheet with its own pause.
+  return <PromptSheet key={pendingSignature.id} pendingSignature={pendingSignature} />;
+}
+
+/** How long a new prompt's confirm stays inert: the second tap of a double
+ *  tap on the last prompt must not confirm this one. */
+export const CONFIRM_ARM_MS = 600;
+
+function PromptSheet({ pendingSignature }: { pendingSignature: PendingSignature }) {
+  const { resolveSignature } = useCharter();
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setArmed(true), CONFIRM_ARM_MS);
+    return () => clearTimeout(t);
+  }, []);
+  const answer = (ok: boolean) => resolveSignature(pendingSignature.id, ok);
 
   // What the sheet says depends on WHERE the approval happens (an external
   // signer is somewhere to go, the local key is already here) and, for a
@@ -38,7 +55,7 @@ export function SignSheet() {
       role="dialog"
       aria-modal="true"
       aria-label="Confirm"
-      onClick={() => resolveSignature(false)}
+      onClick={() => answer(false)}
     >
       <div className="sheet" onClick={(e) => e.stopPropagation()}>
         <h2 className="card-title">{prompt.title}</h2>
@@ -60,10 +77,10 @@ export function SignSheet() {
           Nothing changes until you confirm.
         </p>
         <div className="stack">
-          <Button block onClick={() => resolveSignature(true)}>
+          <Button block disabled={!armed} onClick={() => armed && answer(true)}>
             {prompt.cta}
           </Button>
-          <Button variant="secondary" block onClick={() => resolveSignature(false)}>
+          <Button variant="secondary" block onClick={() => answer(false)}>
             Cancel
           </Button>
         </div>

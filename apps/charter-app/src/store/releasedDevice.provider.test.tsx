@@ -575,7 +575,7 @@ describe("a press made before the guardian disconnected the device", () => {
         expect(lastRoster()).toEqual([{ machine: machinePk, childName: "Robin", deviceLabel: "Laptop", paired: true }]);
 
         await act(async () => {
-          api.resolveSignature(false);
+          api.resolveSignature(api.pendingSignature!.id, false);
           await pending;
         });
         expect(current().children[0].devices[0]).toMatchObject({ pairing: "paired", devicePubkey: machinePk });
@@ -593,7 +593,7 @@ describe("a press made before the guardian disconnected the device", () => {
         });
         await settle(0);
         await act(async () => {
-          api.resolveSignature(true);
+          api.resolveSignature(api.pendingSignature!.id, true);
           await pending;
         });
         expect(current().children[0].devices[0].pairing).toBe("unpaired");

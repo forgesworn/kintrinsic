@@ -114,7 +114,7 @@ describe("releasing devices", () => {
   async function answer<T>(ok: boolean, p?: Promise<T>): Promise<T | undefined> {
     let out: T | undefined;
     await act(async () => {
-      api.resolveSignature(ok);
+      api.resolveSignature(api.pendingSignature!.id, ok);
       if (p) out = await p;
     });
     await flush();
