@@ -1647,10 +1647,17 @@ mod real {
         if rc == 0 {
             Ok(())
         } else {
-            Err(io_err(
-                "set the ward store's ACL",
-                std::io::Error::last_os_error(),
-            ))
+            let e = std::io::Error::last_os_error();
+            // Retrying cannot help on a filesystem without ACLs, so say what
+            // would, rather than fail the same way for ever.
+            Err(match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP) => SysError::Unsupported(format!(
+                    "{} is on a filesystem without ACL support, so an approved program \
+                     cannot be kept to one child",
+                    dir.display()
+                )),
+                _ => io_err("set the ward store's ACL", e),
+            })
         }
     }
 
@@ -1909,7 +1916,11 @@ mod real {
                 let path = entry.path();
                 if let Ok(uid) = name.parse::<u32>() {
                     if self.harden {
-                        self.prepare_ward_dir(uid)?;
+                        // One store that will not take its modes must not
+                        // leave the others unrepaired.
+                        if let Err(e) = self.prepare_ward_dir(uid) {
+                            eprintln!("charterd: approved programs of uid {uid}: {e}");
+                        }
                     }
                     for e in fs::read_dir(&path).into_iter().flatten().flatten() {
                         if self.harden {
