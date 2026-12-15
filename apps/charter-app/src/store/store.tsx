@@ -329,6 +329,9 @@ type Action =
   | { type: "SET_DEVICE_DEBUGGING"; childId: string; deviceId: string; debugging: DeviceDebugging }
   | { type: "SET_DEVICE_SCREEN_LOCK_RESET"; childId: string; deviceId: string; reset: DeviceScreenLockReset }
   | { type: "SET_POLICY"; childId: string; policy: Policy }
+  /** Lay `patch` over the policy as it is NOW (created with `scope` if it is
+   *  gone), so a save never writes back a stale copy of what it didn't touch. */
+  | { type: "PATCH_POLICY"; childId: string; policyId: string; scope: Policy["scope"]; patch: Partial<Policy> }
   | { type: "ADD_POLICY"; childId: string; policy: Policy }
   | { type: "REMOVE_POLICY"; childId: string; policyId: string }
   | { type: "ADD_REQUEST"; request: ChildRequest }
@@ -541,6 +544,15 @@ export function reducer(state: CharterState, action: Action): CharterState {
           c.id === action.childId ? upsertPolicy(c, action.policy) : c,
         ),
       };
+    case "PATCH_POLICY":
+      return {
+        ...state,
+        children: state.children.map((c) => {
+          if (c.id !== action.childId) return c;
+          const cur = c.policies.find((p) => p.id === action.policyId);
+          return upsertPolicy(c, { ...(cur ?? { id: action.policyId, scope: action.scope }), ...action.patch });
+        }),
+      };
     case "REMOVE_POLICY":
       return {
         ...state,
@@ -607,6 +619,33 @@ export type ReleaseOutcome =
 function failedOutcome(failed: Map<string, string>): ReleaseOutcome {
   return { outcome: "failed", message: [...new Set(failed.values())].join(" ") };
 }
+
+/** The dimensions one `savePolicy` call sets; undefined = not touched. */
+export type PolicyDims = {
+  schedule?: Schedule;
+  budget?: Budget;
+  web?: WebPolicy;
+  apps?: AppsPolicy;
+  learning?: LearningPolicy;
+  tethering?: Tethering;
+  connections?: Connections;
+  lifeline?: Lifeline;
+  buckets?: BucketsPolicy;
+  listening?: ListeningPolicy;
+  /** Apps open at any hour, standing or expiring (2026-08-03). */
+  alwaysAvailable?: AlwaysAvailablePolicy;
+  /** Per-device divergence (Half A). Absent = one charter for every device. */
+  deviceOverrides?: Record<string, PolicyOverride>;
+  /** Named-times Free-group membership — guardian-side only, never wire
+   *  (see `domain/namedTimes.ts` and `Policy.freeGroups`). */
+  freeGroups?: FreeGroupRecord[];
+  /** The child's times (Learning time and friends): the REPLACE-THE-SET
+   *  `times` clause. Undefined = leave the clause alone (nothing signed);
+   *  `[]` signs a real empty clause. Whenever tagged windows change, the
+   *  schedule (and any per-device schedules) must be passed in the same
+   *  call so the definition and its windows land together. */
+  times?: NamedTime[];
+};
 
 /** What became of "send their rules again". */
 export type ResendOutcome =
@@ -792,31 +831,9 @@ export interface CharterContextValue {
   savePolicy: (
     childId: string,
     scopeId: string,
-    next: {
-      schedule?: Schedule;
-      budget?: Budget;
-      web?: WebPolicy;
-      apps?: AppsPolicy;
-      learning?: LearningPolicy;
-      tethering?: Tethering;
-      connections?: Connections;
-      lifeline?: Lifeline;
-      buckets?: BucketsPolicy;
-      listening?: ListeningPolicy;
-      /** Apps open at any hour, standing or expiring (2026-08-03). */
-      alwaysAvailable?: AlwaysAvailablePolicy;
-      /** Per-device divergence (Half A). Absent = one charter for every device. */
-      deviceOverrides?: Record<string, PolicyOverride>;
-      /** Named-times Free-group membership — guardian-side only, never wire
-       *  (see `domain/namedTimes.ts` and `Policy.freeGroups`). */
-      freeGroups?: FreeGroupRecord[];
-      /** The child's times (Learning time and friends): the REPLACE-THE-SET
-       *  `times` clause. Undefined = leave the clause alone (nothing signed);
-       *  `[]` signs a real empty clause. Whenever tagged windows change, the
-       *  schedule (and any per-device schedules) must be passed in the same
-       *  call so the definition and its windows land together. */
-      times?: NamedTime[];
-    },
+    /** The dimensions to save, or a function composing them from the policy
+     *  as it is when this save's turn comes (saves for a child queue). */
+    next: PolicyDims | ((existing: Policy | undefined) => PolicyDims),
   ) => Promise<ClauseDelivery>;
   setBlocked: (childId: string, policyId: string, blocked: boolean) => Promise<ClauseDelivery | void>;
   /** App-scope: save an app's block + allowed-hours as ONE signed change. The
@@ -930,6 +947,30 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+  // A rule save's result is in the ref at once, not a render later, so the
+  // next queued save for that child (below) composes from it.
+  const dispatchNow = useCallback((action: Action) => {
+    stateRef.current = reducer(stateRef.current, action);
+    dispatch(action);
+  }, []);
+
+  // One clause queue per child: a save starts only once the one before it for
+  // the same child has finished, so it composes from that save's result
+  // rather than from a snapshot taken while it was still in flight.
+  const clauseQueues = useRef(new Map<string, Promise<void>>());
+  const inChildQueue = useCallback(<T,>(childId: string, task: () => Promise<T>): Promise<T> => {
+    const prev = clauseQueues.current.get(childId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    clauseQueues.current.set(childId, tail);
+    void tail.then(() => {
+      if (clauseQueues.current.get(childId) === tail) clauseQueues.current.delete(childId);
+    });
+    return run;
+  }, []);
 
   // When a release's short link grace ends, push the roster again so the
   // carrier lets the machine go. Nothing else need re-render at that moment,
@@ -2619,49 +2660,50 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // confirmation. A newly paired device was never a target of any earlier
   // save, so it has no clause until this runs. Logged either way.
   const resendRules = useCallback(
-    async (childId: string, to: string): Promise<ResendOutcome> => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const policies = child?.policies ?? [];
-      if (!child || policies.length === 0) return { outcome: "nothing" };
-      const blocked = clauseDeliveryPrecheck(
-        signer.current!.status().connected,
-        resolveChild(childId)?.devices.length ?? 0,
-      );
-      const retry = `use “Send rules again” on ${to} to retry`;
-      if (blocked) {
-        const message = `Their rules have not reached ${to}${undeliveredNote(blocked)}`;
-        addActivity(childId, "rule-changed", message);
-        return { outcome: "not-sent", message };
-      }
-      let results: Array<{ ok: true; wraps?: string[] } | { error: unknown }>;
-      try {
-        results = await signer.current!.signClauses(childId, policies, `Send ${child.name}'s rules to ${to}`);
-      } catch (err) {
-        if (err instanceof SignerCancelled) {
-          const message = `Their rules were not sent to ${to} — ${retry}`;
+    (childId: string, to: string): Promise<ResendOutcome> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const policies = child?.policies ?? [];
+        if (!child || policies.length === 0) return { outcome: "nothing" };
+        const blocked = clauseDeliveryPrecheck(
+          signer.current!.status().connected,
+          resolveChild(childId)?.devices.length ?? 0,
+        );
+        const retry = `use “Send rules again” on ${to} to retry`;
+        if (blocked) {
+          const message = `Their rules have not reached ${to}${undeliveredNote(blocked)}`;
           addActivity(childId, "rule-changed", message);
-          return { outcome: "cancelled", message };
+          return { outcome: "not-sent", message };
         }
-        results = policies.map(() => ({ error: err }));
-      }
-      const failed = results.filter((r): r is { error: unknown } => "error" in r);
-      if (failed.length === 0) {
-        const message = `Their rules went to ${to}`;
+        let results: Array<{ ok: true; wraps?: string[] } | { error: unknown }>;
+        try {
+          results = await signer.current!.signClauses(childId, policies, `Send ${child.name}'s rules to ${to}`);
+        } catch (err) {
+          if (err instanceof SignerCancelled) {
+            const message = `Their rules were not sent to ${to} — ${retry}`;
+            addActivity(childId, "rule-changed", message);
+            return { outcome: "cancelled", message };
+          }
+          results = policies.map(() => ({ error: err }));
+        }
+        const failed = results.filter((r): r is { error: unknown } => "error" in r);
+        if (failed.length === 0) {
+          const message = `Their rules went to ${to}`;
+          addActivity(childId, "rule-changed", message);
+          return { outcome: "sent", message };
+        }
+        const queued = failed.every((f) => f.error instanceof QueuedForHomeNetworkError);
+        const first = failed[0].error;
+        const why = queued
+          ? queuedDelivery(first as QueuedForHomeNetworkError).message
+          : first instanceof Error
+            ? first.message
+            : "Couldn't send them.";
+        const message = `Their rules have not all reached ${to}: ${why} If this lasts, ${retry}.`;
         addActivity(childId, "rule-changed", message);
-        return { outcome: "sent", message };
-      }
-      const queued = failed.every((f) => f.error instanceof QueuedForHomeNetworkError);
-      const first = failed[0].error;
-      const why = queued
-        ? queuedDelivery(first as QueuedForHomeNetworkError).message
-        : first instanceof Error
-          ? first.message
-          : "Couldn't send them.";
-      const message = `Their rules have not all reached ${to}: ${why} If this lasts, ${retry}.`;
-      addActivity(childId, "rule-changed", message);
-      return { outcome: queued ? "queued" : "not-sent", message };
-    },
-    [resolveChild, addActivity, queuedDelivery],
+        return { outcome: queued ? "queued" : "not-sent", message };
+      }),
+    [resolveChild, addActivity, queuedDelivery, inChildQueue],
   );
 
   // Close the pairing loop: a just-paired device has never been a target of
@@ -2676,51 +2718,53 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   }, [state.children, resendRules]);
 
   const setSchedule = useCallback(
-    async (childId: string, scopeId: string, schedule: Schedule) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const policy: Policy = {
-        id: scopeId,
-        scope: existing?.scope ?? { kind: "device" },
-        schedule,
-        budget: existing?.budget,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        "You updated the daily schedule" + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, scopeId: string, schedule: Schedule) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const policy: Policy = {
+          id: scopeId,
+          scope: existing?.scope ?? { kind: "device" },
+          schedule,
+          budget: existing?.budget,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope: policy.scope, patch: { schedule } });
+        addActivity(
+          childId,
+          "rule-changed",
+          "You updated the daily schedule" + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   const setBudget = useCallback(
-    async (childId: string, scopeId: string, budget: Budget) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const policy: Policy = {
-        id: scopeId,
-        scope: existing?.scope ?? { kind: "device" },
-        schedule: existing?.schedule,
-        budget,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        "You updated the daily time limit" + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, scopeId: string, budget: Budget) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const policy: Policy = {
+          id: scopeId,
+          scope: existing?.scope ?? { kind: "device" },
+          schedule: existing?.schedule,
+          budget,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope: policy.scope, patch: { budget } });
+        addActivity(
+          childId,
+          "rule-changed",
+          "You updated the daily time limit" + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // Save schedule and/or budget for one scope as a SINGLE signed change. Only the
@@ -2729,161 +2773,132 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // a fresh issuedAt would then make supersede the just-saved one on the device:
   // the dual-dimension save-revert bug). Local state keeps both dimensions.
   const savePolicy = useCallback(
-    async (
+    (
       childId: string,
       scopeId: string,
-      next: {
-        schedule?: Schedule;
-        budget?: Budget;
-        web?: WebPolicy;
-        apps?: AppsPolicy;
-        learning?: LearningPolicy;
-        tethering?: Tethering;
-        connections?: Connections;
-        lifeline?: Lifeline;
-        buckets?: BucketsPolicy;
-        listening?: ListeningPolicy;
-        alwaysAvailable?: AlwaysAvailablePolicy;
-        deviceOverrides?: Record<string, PolicyOverride>;
-        freeGroups?: FreeGroupRecord[];
-        times?: NamedTime[];
-      },
-    ): Promise<ClauseDelivery> => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const scope = existing?.scope ?? { kind: "device" as const };
-      // Sign ONLY the changed dimension(s) — undefined ones emit no clause.
-      const toSign: Policy = {
-        id: scopeId,
-        scope,
-        schedule: next.schedule,
-        budget: next.budget,
-        web: next.web,
-        apps: next.apps,
-        learning: next.learning,
-        tethering: next.tethering,
-        connections: next.connections,
-        lifeline: next.lifeline,
-        buckets: next.buckets,
-        listening: next.listening,
-        alwaysAvailable: next.alwaysAvailable,
-        // ONLY the overrides for dimensions actually being signed. The full map
-        // would graft an unchanged control back on and emit a stale clause for
-        // it (see pickOverrides). "learning" stays IN this list even though no
-        // editor creates a new per-device learning split any more (named times
-        // owns the whole dimension and is never split): a REVIEW ROUND ONE fix
-        // tried excluding it to avoid a needless re-sign of a legacy override,
-        // but `signClause` sends each device `effectivePolicyForDevice(toSign,
-        // device.id)` — with "learning" missing from `toSign.deviceOverrides`,
-        // a device that legitimately splits learning stopped receiving its OWN
-        // rule and silently received the BASE clause instead (a real learning
-        // rule replaced by whatever the shared value happened to be, the
-        // moment `next.learning` was set — which is nearly every named-times
-        // save). A cosmetic fresh-issuedAt re-sign of an untouched override is
-        // an acceptable cost; silently overwriting a split device's actual
-        // rule is not. See `effectivePolicy.test.ts` for the composition proof.
-        deviceOverrides: pickOverrides(
-          next.deviceOverrides,
-          SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
-        ),
-        // Guardian-side only (see `Policy.freeGroups`) — carried along for
-        // the same reason `deviceOverrides` is: `policyToClauses` never reads
-        // it, so it rides the sign call inertly and never reaches the wire.
-        freeGroups: next.freeGroups,
-        // The `times` clause rides first on the wire (policyToClauses); left
-        // undefined it signs nothing, so a save that never touched times
-        // stays byte-identical to before.
-        times: next.times,
-      };
-      const delivery = await signClauseIfConnected(childId, toSign);
-      if (delivery.outcome === "cancelled") return delivery;
-      // Local state carries ALL dimensions (unchanged ones from the existing policy).
-      const merged: Policy = {
-        id: scopeId,
-        scope,
-        schedule: next.schedule ?? existing?.schedule,
-        budget: next.budget ?? existing?.budget,
-        web: next.web ?? existing?.web,
-        apps: next.apps ?? existing?.apps,
-        learning: next.learning ?? existing?.learning,
-        tethering: next.tethering ?? existing?.tethering,
-        connections: next.connections ?? existing?.connections,
-        lifeline: next.lifeline ?? existing?.lifeline,
-        buckets: next.buckets ?? existing?.buckets,
-        listening: next.listening ?? existing?.listening,
-        alwaysAvailable: next.alwaysAvailable ?? existing?.alwaysAvailable,
-        // Local state keeps the WHOLE map — it is the parent's editing truth,
-        // not a wire artifact, and unsigned controls stay split.
-        deviceOverrides: next.deviceOverrides ?? existing?.deviceOverrides,
-        freeGroups: next.freeGroups ?? existing?.freeGroups,
-        // `[]` is a real value (every time deleted), so `??` — not `||` — is
-        // what keeps "no times" distinct from "times never used".
-        times: next.times ?? existing?.times,
-      };
-      dispatch({ type: "SET_POLICY", childId, policy: merged });
-      const onlyApps =
-        next.apps && !next.schedule && !next.budget && !next.web && !next.learning;
-      const onlyWeb =
-        next.web && !next.schedule && !next.budget && !next.apps && !next.learning;
-      const onlyLearning =
-        next.learning && !next.schedule && !next.budget && !next.web && !next.apps;
-      // A save of the times alone (a definition changed or renamed, hours
-      // untouched) is about times, not "screen-time limits".
-      const onlyTimes =
-        next.times &&
-        !next.schedule &&
-        !next.budget &&
-        !next.web &&
-        !next.apps &&
-        !next.learning &&
-        !next.buckets &&
-        !next.deviceOverrides;
-      addActivity(
-        childId,
-        "rule-changed",
-        (onlyApps
-          ? "You updated the app rules"
-          : onlyWeb
-            ? "You updated the website rules"
-            : onlyLearning
-              ? "You updated the learning apps"
-              : onlyTimes
-                ? "You updated their times"
-                : next.times && next.schedule
-                  ? "You updated their times and hours"
-                  : "You updated the screen-time limits") + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+      nextOrCompose: PolicyDims | ((existing: Policy | undefined) => PolicyDims),
+    ): Promise<ClauseDelivery> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const next = typeof nextOrCompose === "function" ? nextOrCompose(existing) : nextOrCompose;
+        const scope = existing?.scope ?? { kind: "device" as const };
+        // Sign ONLY the changed dimension(s) — undefined ones emit no clause.
+        const toSign: Policy = {
+          id: scopeId,
+          scope,
+          schedule: next.schedule,
+          budget: next.budget,
+          web: next.web,
+          apps: next.apps,
+          learning: next.learning,
+          tethering: next.tethering,
+          connections: next.connections,
+          lifeline: next.lifeline,
+          buckets: next.buckets,
+          listening: next.listening,
+          alwaysAvailable: next.alwaysAvailable,
+          // ONLY the overrides for dimensions actually being signed. The full map
+          // would graft an unchanged control back on and emit a stale clause for
+          // it (see pickOverrides). "learning" stays IN this list even though no
+          // editor creates a new per-device learning split any more (named times
+          // owns the whole dimension and is never split): a REVIEW ROUND ONE fix
+          // tried excluding it to avoid a needless re-sign of a legacy override,
+          // but `signClause` sends each device `effectivePolicyForDevice(toSign,
+          // device.id)` — with "learning" missing from `toSign.deviceOverrides`,
+          // a device that legitimately splits learning stopped receiving its OWN
+          // rule and silently received the BASE clause instead (a real learning
+          // rule replaced by whatever the shared value happened to be, the
+          // moment `next.learning` was set — which is nearly every named-times
+          // save). A cosmetic fresh-issuedAt re-sign of an untouched override is
+          // an acceptable cost; silently overwriting a split device's actual
+          // rule is not. See `effectivePolicy.test.ts` for the composition proof.
+          deviceOverrides: pickOverrides(
+            next.deviceOverrides,
+            SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
+          ),
+          // Guardian-side only (see `Policy.freeGroups`) — carried along for
+          // the same reason `deviceOverrides` is: `policyToClauses` never reads
+          // it, so it rides the sign call inertly and never reaches the wire.
+          freeGroups: next.freeGroups,
+          // The `times` clause rides first on the wire (policyToClauses); left
+          // undefined it signs nothing, so a save that never touched times
+          // stays byte-identical to before.
+          times: next.times,
+        };
+        const delivery = await signClauseIfConnected(childId, toSign);
+        if (delivery.outcome === "cancelled") return delivery;
+        // Local state gets ONLY what this save set, laid over the policy as it
+        // is now, never over the snapshot taken before signing. `[]` is a real
+        // value (every time deleted); only undefined means "not touched".
+        const patch = Object.fromEntries(
+          Object.entries(next).filter(([, v]) => v !== undefined),
+        ) as Partial<Policy>;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope, patch });
+        const onlyApps =
+          next.apps && !next.schedule && !next.budget && !next.web && !next.learning;
+        const onlyWeb =
+          next.web && !next.schedule && !next.budget && !next.apps && !next.learning;
+        const onlyLearning =
+          next.learning && !next.schedule && !next.budget && !next.web && !next.apps;
+        // A save of the times alone (a definition changed or renamed, hours
+        // untouched) is about times, not "screen-time limits".
+        const onlyTimes =
+          next.times &&
+          !next.schedule &&
+          !next.budget &&
+          !next.web &&
+          !next.apps &&
+          !next.learning &&
+          !next.buckets &&
+          !next.deviceOverrides;
+        addActivity(
+          childId,
+          "rule-changed",
+          (onlyApps
+            ? "You updated the app rules"
+            : onlyWeb
+              ? "You updated the website rules"
+              : onlyLearning
+                ? "You updated the learning apps"
+                : onlyTimes
+                  ? "You updated their times"
+                  : next.times && next.schedule
+                    ? "You updated their times and hours"
+                    : "You updated the screen-time limits") + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // Block / un-block an app or game (revoke its launch on the device). A
   // parental rule change, so it is signed when a signer is connected.
   const setBlocked = useCallback(
-    async (childId: string, policyId: string, blocked: boolean) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === policyId);
-      if (!existing) return;
-      const policy: Policy = { ...existing, blocked };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      const label =
-        existing.scope.kind === "app" ? existing.scope.label : "the device";
-      addActivity(
-        childId,
-        "rule-changed",
-        (blocked ? `You blocked ${label}` : `You unblocked ${label}`) +
-          undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, policyId: string, blocked: boolean) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === policyId);
+        if (!existing) return;
+        const policy: Policy = { ...existing, blocked };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId, scope: existing.scope, patch: { blocked } });
+        const label =
+          existing.scope.kind === "app" ? existing.scope.label : "the device";
+        addActivity(
+          childId,
+          "rule-changed",
+          (blocked ? `You blocked ${label}` : `You unblocked ${label}`) +
+            undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // App-scope save: block + allowed-hours together. Unlike a device policy
@@ -2893,32 +2908,39 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // `schedule` undefined lifts any per-app time limit. Signed when connected;
   // otherwise an offline draft (no throw), mirroring the device path.
   const saveAppRule = useCallback(
-    async (
+    (
       childId: string,
       policyId: string,
       next: { blocked: boolean; schedule?: Schedule },
-    ) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === policyId);
-      if (!existing || existing.scope.kind !== "app") return;
-      const policy: Policy = {
-        ...existing,
-        blocked: next.blocked,
-        schedule: next.schedule,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        `You updated the rules for ${existing.scope.label}` + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+    ) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === policyId);
+        if (!existing || existing.scope.kind !== "app") return;
+        const policy: Policy = {
+          ...existing,
+          blocked: next.blocked,
+          schedule: next.schedule,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({
+          type: "PATCH_POLICY",
+          childId,
+          policyId,
+          scope: existing.scope,
+          patch: { blocked: next.blocked, schedule: next.schedule },
+        });
+        addActivity(
+          childId,
+          "rule-changed",
+          `You updated the rules for ${existing.scope.label}` + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   const addAppLimit = useCallback(
@@ -2938,29 +2960,30 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // this was the last) is signed and sent first, and only then is the row
   // dropped. Cancelled changes nothing; a failure throws, as a save does.
   const removePolicy = useCallback(
-    async (childId: string, policyId: string): Promise<ClauseDelivery | void> => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const policy = child?.policies.find((p) => p.id === policyId);
-      if (!policy) return;
-      if (policy.scope.kind !== "app") {
-        dispatch({ type: "REMOVE_POLICY", childId, policyId });
-        addActivity(childId, "rule-changed", "You removed a rule");
-        return;
-      }
-      const label = policy.scope.label;
-      const delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
-      if (delivery.outcome === "cancelled") return delivery;
-      dispatch({ type: "REMOVE_POLICY", childId, policyId });
-      addActivity(
-        childId,
-        "rule-changed",
-        `You removed controls for ${label}` + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [addActivity, deliverIfConnected],
+    (childId: string, policyId: string): Promise<ClauseDelivery | void> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const policy = child?.policies.find((p) => p.id === policyId);
+        if (!policy) return;
+        if (policy.scope.kind !== "app") {
+          dispatch({ type: "REMOVE_POLICY", childId, policyId });
+          addActivity(childId, "rule-changed", "You removed a rule");
+          return;
+        }
+        const label = policy.scope.label;
+        const delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
+        if (delivery.outcome === "cancelled") return delivery;
+        dispatchNow({ type: "REMOVE_POLICY", childId, policyId });
+        addActivity(
+          childId,
+          "rule-changed",
+          `You removed controls for ${label}` + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [addActivity, deliverIfConnected, inChildQueue, dispatchNow],
   );
 
   // --- Signed parent decisions -----------------------------------------
@@ -3296,14 +3319,18 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       const nowUnix = Math.floor(Date.now() / 1000);
       const minutesGranted = Math.max(0, Math.round((untilUnix - nowUnix) / 60));
 
-      const composed = composeDeviceHold(
-        { apps: currentApps, deviceOverrides: devicePolicy.deviceOverrides },
-        req.deviceId,
-        req.appId,
-        "allowed",
-        untilUnix,
-        nowUnix,
-      );
+      // Composed when the save's turn comes, from the policy as it is then,
+      // so a rule save still in flight is not undone by this hold.
+      const appId = req.appId;
+      const compose = (latest: Policy | undefined) =>
+        composeDeviceHold(
+          { apps: latest?.apps ?? currentApps, deviceOverrides: latest ? latest.deviceOverrides : devicePolicy.deviceOverrides },
+          req.deviceId,
+          appId,
+          "allowed",
+          untilUnix,
+          nowUnix,
+        );
       // The ordering itself is the load-bearing part (N2) — run it through
       // the separately-tested orchestrator rather than reimplementing the
       // sequencing inline here.
@@ -3311,7 +3338,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       let decisionWaiting: string[] = [];
       const result = await runApproveAppOpenFlow({
         saveHold: async () => {
-          const delivery = await savePolicy(req.childId, devicePolicy.id, composed);
+          const delivery = await savePolicy(req.childId, devicePolicy.id, compose);
           if (delivery.outcome === "sent" || delivery.outcome === "queued") holdWraps = delivery.wraps ?? [];
           return delivery;
         },
