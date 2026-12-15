@@ -683,8 +683,9 @@ if [ -n "$CRON_MODE" ]; then
                 echo "charter-setup: '$MANAGED_USER' was released with --unmanage; leaving cron/at alone (run charter-setup --cron-guard $MANAGED_USER to guard again)."
                 exit 0
             fi
-            rm -f "$(_optout_file "$MANAGED_USER")"
             cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
+            # Guarded again: the release is over (only once that succeeded).
+            rm -f "$(_optout_file "$MANAGED_USER")"
             [ -z "$CRON_REPORT" ] || printf 'charter-setup: cron/at for %s:%s\n' "$MANAGED_USER" "$CRON_REPORT"
             ;;
         undo)
@@ -831,7 +832,6 @@ if [ -n "$root_equiv_warn" ]; then
 fi
 
 echo "==> cron/at guard for '$MANAGED_USER'"
-rm -f "$(_optout_file "$MANAGED_USER")"
 cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
 [ -z "$CRON_REPORT" ] || printf 'charter-setup:%s\n' "$CRON_REPORT"
 
@@ -934,8 +934,10 @@ fi
 echo "==> enabling units"
 systemctl daemon-reload
 systemctl enable --now charterd.service
-# Everything that can fail has now passed: keep the lockdown.
+# Everything that can fail has now passed: keep the lockdown, and end an
+# earlier release with --unmanage (a failed run keeps it).
 ROLLBACK_ARMED=0
+rm -f "$(_optout_file "$MANAGED_USER")"
 # noexec tmpfs mounts (the fstab mounts for $HOME/media are applied per-host —
 # see /usr/share/charter/mounts/noexec.fstab.example).
 if [ "${CHARTER_SKIP_NOEXEC:-0}" = 1 ]; then

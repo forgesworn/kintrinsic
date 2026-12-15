@@ -334,6 +334,14 @@ run_setup --unmanage "$ME"
 check "--unmanage gives cron back" bash -c "[ ! -e '$WORK/etc/cron.deny' ] && grep -q x '$WORK/var/spool/cron/crontabs/$ME'"
 run_setup --cron-guard-auto "$ME"
 check "an upgrade does not guard a released ward again" bash -c "[ ! -e '$WORK/etc/cron.deny' ]"
+if [ "$(id -u)" != 0 ]; then
+    # A --cron-guard that fails (its record cannot be written) keeps the release.
+    st="$WORK/var/lib/charter/cron-guard/$ME.state"
+    : > "$st"; chmod 0444 "$st"
+    run_setup --cron-guard "$ME"; rc=$?
+    check "a failed --cron-guard keeps the release" bash -c "[ $rc -ne 0 ] && [ -e '$WORK/var/lib/charter/cron-guard/$ME.optout' ]"
+    chmod 0644 "$st"; rm -f "$st"
+fi
 run_setup --cron-guard "$ME"
 check "an explicit --cron-guard clears the opt-out and guards" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
 run_setup --undo-cron-all
