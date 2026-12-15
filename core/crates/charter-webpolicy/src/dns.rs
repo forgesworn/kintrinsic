@@ -39,6 +39,11 @@ pub struct DnsFilterPlan {
     pub block_categories: Vec<String>,
     /// Parent allows that override category blocks (categories expand here).
     pub allow_exceptions: Vec<String>,
+    /// The guardian's denies. Match both lists by suffix before the mode:
+    /// the longest match wins and a deny wins a tie (see
+    /// `charter_content::parent_verdict`). An applier that ignores this field
+    /// would pass a denied subdomain of an allowed site.
+    pub parent_deny: Vec<String>,
     pub safe_search: bool,
     pub youtube_restrict: YoutubeRestrict,
     pub rewrites: Vec<DnsRewrite>,
@@ -111,6 +116,7 @@ pub fn render_dns_filter(policy: &EffectiveWebPolicy) -> DnsFilterPlan {
         block_domains,
         block_categories: policy.block_categories.iter().cloned().collect(),
         allow_exceptions: policy.allow_exceptions.iter().cloned().collect(),
+        parent_deny: policy.parent_deny.iter().cloned().collect(),
         safe_search: policy.safe_search,
         youtube_restrict: policy.youtube_restrict,
         rewrites,

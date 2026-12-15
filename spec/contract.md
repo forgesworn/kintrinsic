@@ -239,6 +239,23 @@ interface GrantContent {
 }
 ```
 
+**`parentAllow` and `parentDeny` precedence.** Both lists match a host and
+all its subdomains. Between them the **longest matching entry wins, and a
+deny wins a tie**: with `example.com` allowed and `chat.example.com` denied,
+`chat.example.com` and its subdomains never load while the rest of
+`example.com` does; with `example.com` denied and `school.example.com`
+allowed, only the school's site loads. Whatever the guardian's two lists
+decide outranks curators, categories and posture: a curator cannot admit a
+subdomain of a denied site, and a guardian's allow lifts a narrower curator
+or category block. Only when neither list matches does the posture decide.
+`EffectiveWebPolicy` carries `parentDeny` as its own field alongside
+`allowExceptions` (the allows not also denied), and so does the DNS plan,
+so every enforcer can apply this rule; the shared vectors in
+`content/content_vectors.json` pin it per host. A browser policy that
+cannot express a deny inside an allowed site (Firefox's `WebsiteFilter`,
+whose exceptions beat its blocks) narrows that allow to the bare host
+rather than let the denied subdomain load.
+
 `content` has **store_key 3** in the per-clause-kind rollback-protected clause
 store. The full `ClauseKind` set (wire tag → store key) is `schedule` (1),
 `budget` (2), `content` (3), `apps` (4), `learning` (5), `apprules` (6),

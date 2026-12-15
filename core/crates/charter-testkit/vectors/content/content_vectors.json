@@ -32,6 +32,48 @@
       "clause": { "v": 1, "posture": "blocklist", "ageTier": "older", "curators": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "blockCategories": ["gambling"], "issuedAt": 1 },
       "lists": [ { "curator": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "entries": [ { "domain": "bad.example", "rating": "block" } ] } ],
       "expect": { "locked": false, "posture": "blocklist", "block": ["bad.example"], "categories": ["gambling"] }
+    },
+    {
+      "name": "allowlist_deny_beats_a_broader_allow_by_suffix",
+      "clause": { "v": 1, "posture": "allowlist", "ageTier": "young", "parentAllow": ["example.com"], "parentDeny": ["chat.example.com"], "issuedAt": 1 },
+      "lists": [],
+      "expect": { "locked": false, "posture": "allowlist", "allow": ["example.com"],
+        "hosts": { "example.com": true, "mail.example.com": true, "chat.example.com": false, "eu.chat.example.com": false, "other.example": false } }
+    },
+    {
+      "name": "blocklist_deny_beats_a_broader_allow_by_suffix",
+      "clause": { "v": 1, "posture": "blocklist", "ageTier": "older", "parentAllow": ["example.com"], "parentDeny": ["chat.example.com"], "issuedAt": 1 },
+      "lists": [],
+      "expect": { "locked": false, "posture": "blocklist", "block": ["chat.example.com"],
+        "hosts": { "example.com": true, "chat.example.com": false, "eu.chat.example.com": false, "notchat.example.com": true } }
+    },
+    {
+      "name": "narrower_allow_beats_a_broader_deny",
+      "clause": { "v": 1, "posture": "blocklist", "ageTier": "older", "parentAllow": ["school.example.com"], "parentDeny": ["example.com", "games.school.example.com"], "issuedAt": 1 },
+      "lists": [],
+      "expect": { "locked": false, "posture": "blocklist",
+        "hosts": { "example.com": false, "mail.example.com": false, "school.example.com": true, "maths.school.example.com": true, "games.school.example.com": false } }
+    },
+    {
+      "name": "deny_wins_a_tie_with_allow",
+      "clause": { "v": 1, "posture": "allowlist", "ageTier": "young", "parentAllow": ["example.com"], "parentDeny": ["example.com"], "issuedAt": 1 },
+      "lists": [],
+      "expect": { "locked": false, "posture": "allowlist",
+        "hosts": { "example.com": false, "sub.example.com": false } }
+    },
+    {
+      "name": "parent_deny_beats_a_curators_narrower_allow",
+      "clause": { "v": 1, "posture": "allowlist", "ageTier": "young", "curators": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "quorumN": 1, "parentDeny": ["example.com"], "issuedAt": 1 },
+      "lists": [ { "curator": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "entries": [ { "domain": "kids.example.com", "rating": "kid-safe" } ] } ],
+      "expect": { "locked": false, "posture": "allowlist",
+        "hosts": { "kids.example.com": false } }
+    },
+    {
+      "name": "parent_allow_beats_a_curators_narrower_block",
+      "clause": { "v": 1, "posture": "blocklist", "ageTier": "older", "curators": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "parentAllow": ["example.com"], "issuedAt": 1 },
+      "lists": [ { "curator": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "entries": [ { "domain": "bad.example.com", "rating": "block" } ] } ],
+      "expect": { "locked": false, "posture": "blocklist",
+        "hosts": { "bad.example.com": true } }
     }
   ]
 }

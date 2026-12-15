@@ -11,11 +11,29 @@
 
 use serde_json::{json, Value};
 
-use charter_content::{EffectiveWebPolicy, Posture};
+use charter_content::{host_matches, EffectiveWebPolicy, Posture};
 
 /// Match patterns covering a bare host *and* its subdomains.
 fn host_patterns(domain: &str) -> Vec<String> {
     vec![format!("*://{domain}/*"), format!("*://*.{domain}/*")]
+}
+
+/// Whether a `parentDeny` entry lies at or beneath `domain`.
+fn denied_beneath(policy: &EffectiveWebPolicy, domain: &str) -> bool {
+    policy.parent_deny.iter().any(|d| host_matches(d, domain))
+}
+
+/// Exception patterns for an allowed domain. Firefox's `Exceptions` beat its
+/// `Block` outright, so it cannot express a deny inside an allowed site: an
+/// allowed domain with a deny beneath it is excepted as its bare host only,
+/// which keeps the denied subdomain (and its siblings) blocked rather than
+/// letting it load.
+fn exception_patterns(policy: &EffectiveWebPolicy, domain: &str) -> Vec<String> {
+    if denied_beneath(policy, domain) {
+        vec![format!("*://{domain}/*")]
+    } else {
+        host_patterns(domain)
+    }
 }
 
 /// Render the full Firefox policy document for an effective web policy.
@@ -51,7 +69,7 @@ pub fn render_firefox_policies(policy: &EffectiveWebPolicy) -> Value {
                 let exceptions: Vec<String> = policy
                     .allow_domains
                     .iter()
-                    .flat_map(|d| host_patterns(d))
+                    .flat_map(|d| exception_patterns(policy, d))
                     .collect();
                 json!({ "Block": ["<all_urls>"], "Exceptions": exceptions })
             }
@@ -61,7 +79,23 @@ pub fn render_firefox_policies(policy: &EffectiveWebPolicy) -> Value {
                     .iter()
                     .flat_map(|d| host_patterns(d))
                     .collect();
-                json!({ "Block": block })
+                // A guardian's allow beats a broader block (a curator's or
+                // their own deny), unless a deny lies beneath it, which an
+                // exception would override.
+                let exceptions: Vec<String> = policy
+                    .allow_exceptions
+                    .iter()
+                    .filter(|a| {
+                        policy.block_domains.iter().any(|b| host_matches(a, b))
+                            && !denied_beneath(policy, a)
+                    })
+                    .flat_map(|a| host_patterns(a))
+                    .collect();
+                if exceptions.is_empty() {
+                    json!({ "Block": block })
+                } else {
+                    json!({ "Block": block, "Exceptions": exceptions })
+                }
             }
             // Revoked / no constraint: no WebsiteFilter (hardening still applies).
             None => Value::Null,
@@ -145,6 +179,47 @@ mod tests {
         let block = strings(&wf["Block"]);
         assert!(block.contains(&"*://bad.example/*".to_string()));
         assert!(wf.get("Exceptions").is_none());
+    }
+
+    #[test]
+    fn allowlist_keeps_a_denied_subdomain_of_an_allowed_site_blocked() {
+        let mut c = clause(Posture::Allowlist);
+        c.parent_allow = vec!["example.com".into(), "kids.example".into()];
+        c.parent_deny = vec!["chat.example.com".into()];
+        let p = evaluate_content(&c, &[]);
+        let wf = &render_firefox_policies(&p)["policies"]["WebsiteFilter"];
+        let exc = strings(&wf["Exceptions"]);
+        assert!(exc.contains(&"*://example.com/*".to_string()));
+        assert!(!exc.contains(&"*://*.example.com/*".to_string()));
+        assert!(exc.contains(&"*://*.kids.example/*".to_string()));
+    }
+
+    #[test]
+    fn blocklist_narrower_allow_is_excepted_from_a_broader_deny() {
+        let mut c = clause(Posture::Blocklist);
+        c.parent_deny = vec!["example.com".into(), "bad.school.example.com".into()];
+        c.parent_allow = vec!["school.example.com".into(), "other.example".into()];
+        let p = evaluate_content(&c, &[]);
+        let wf = &render_firefox_policies(&p)["policies"]["WebsiteFilter"];
+        let block = strings(&wf["Block"]);
+        assert!(block.contains(&"*://*.example.com/*".to_string()));
+        assert!(block.contains(&"*://bad.school.example.com/*".to_string()));
+        // A deny sits beneath school.example.com, so no exception for it:
+        // Firefox would let the exception win over that deny.
+        assert!(wf.get("Exceptions").is_none());
+
+        c.parent_deny = vec!["example.com".into()];
+        let p = evaluate_content(&c, &[]);
+        let wf = &render_firefox_policies(&p)["policies"]["WebsiteFilter"];
+        let exc = strings(&wf["Exceptions"]);
+        assert_eq!(
+            exc,
+            vec![
+                "*://school.example.com/*".to_string(),
+                "*://*.school.example.com/*".to_string()
+            ],
+            "only allows that something blocks are excepted"
+        );
     }
 
     #[test]
