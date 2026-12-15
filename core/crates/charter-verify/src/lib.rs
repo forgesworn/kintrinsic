@@ -18,7 +18,9 @@ pub mod test_support;
 /// Re-export of the single crypto backend (no second backend anywhere).
 pub use charter_crypto as crypto;
 
-pub use clause::{verify_clause, ClauseError, VerifiedClause};
+pub use clause::{
+    clause_predates_pairing, verify_clause, ClauseError, VerifiedClause, CLAUSE_PAIRING_GRACE_SECS,
+};
 pub use event::{event_id, id_is_consistent, signature_is_valid};
 pub use release::{verify_release, ReleaseError, RELEASE_FRESHNESS_SECS};
 pub use screen_lock::{

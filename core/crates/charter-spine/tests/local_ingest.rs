@@ -683,7 +683,7 @@ async fn a_release_is_handed_back_untouched_otherwise() {
     let w = Ward::new();
     let b = w.broker();
     pair(&b, &w.guardian);
-    let c = ClauseBuilder::schedule(100)
+    let c = ClauseBuilder::schedule(NOW - 50)
         .subject(SUBJECT)
         .build(&w.guardian);
     b.ingest_local(&w.wrap(&c, 2), LOCAL).await;
@@ -802,7 +802,7 @@ async fn nothing_is_stored_locally_after_a_release_applies() {
     let w = Ward::new();
     let b = w.broker();
     pair(&b, &w.guardian);
-    let before = ClauseBuilder::schedule(100)
+    let before = ClauseBuilder::schedule(NOW - 50)
         .subject(SUBJECT)
         .build(&w.guardian);
     assert_eq!(
@@ -815,7 +815,7 @@ async fn nothing_is_stored_locally_after_a_release_applies() {
     assert!(rel.released);
     assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Schedule).is_none());
 
-    let after = ClauseBuilder::schedule(200)
+    let after = ClauseBuilder::schedule(NOW - 40)
         .subject(SUBJECT)
         .build(&w.guardian);
     assert_eq!(

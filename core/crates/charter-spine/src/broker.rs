@@ -33,7 +33,13 @@ use crate::transport_facade::{LocalInbound, TransportFacade};
 
 struct State {
     requests: BTreeMap<String, RequestRecord>,
-    cursor: u64,
+    /// When the last poll with a reachable relay finished; `None` until the
+    /// first one. Drives the next poll's `since`: see
+    /// [`charter_transport::nip59::poll_since`], whose 30-day lookback after
+    /// start or an hour's outage lets a clause sent while the device was away
+    /// still be collected. Reprocessing is harmless: a clause stops at its
+    /// `issuedAt` floor, a grant at its Pending state and `consumed_ids`.
+    last_ok_poll: Option<u64>,
     /// Submit timestamps per caller, newest last, pruned to
     /// [`SUBMIT_WINDOW_SECS`] on every check — the sliding window behind
     /// [`MAX_SUBMITS_PER_HOUR`]. In memory only, deliberately: a restart is a
@@ -44,19 +50,6 @@ struct State {
     /// budget; `None` (root / unidentified) is its own key.
     submits: BTreeMap<Option<u32>, VecDeque<u64>>,
 }
-
-/// How far BEHIND wall-clock the next poll's `since` cursor sits. A guardian
-/// gift-wrap's `created_at` may legitimately trail the device's clock by up to
-/// the transport's NIP-59 jitter tolerance (clock skew + store-and-forward
-/// backdating), and a lossy relay may redeliver across poll boundaries.
-/// Advancing the cursor to bare wall-clock `now` lets the relay's `since` filter
-/// **permanently** exclude any such event (its `created_at` < `now`) until the
-/// daemon restarts. Keeping the cursor a full jitter window behind now makes the
-/// relay re-offer anything the transport would still accept. Reprocessing is
-/// side-effect-free: a clause re-verifies and is rejected by the per-(subject,
-/// kind) monotonic `issuedAt` floor, and a grant is gated by its reqId/Pending
-/// state + single-use `consumed_ids`.
-const POLL_LOOKBACK_SECS: u64 = charter_transport::nip59::MAX_JITTER_SECS;
 
 /// Cap on retained **terminal** request records in the persisted `PendingStore`.
 /// Every brokered request eventually reaches a terminal state (Enacted / Denied /
@@ -644,7 +637,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             subject,
             state: Mutex::new(State {
                 requests,
-                cursor: 0,
+                last_ok_poll: None,
                 submits: BTreeMap::new(),
             }),
             handlers: tokio::sync::Mutex::new(()),
@@ -1075,6 +1068,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             Ok(p) => p,
             Err(_) => return ClauseDisposition::Refused,
         };
+        // A clause from an earlier pairing (the 30-day lookback can reach
+        // one) must not configure this one.
+        if charter_verify::clause_predates_pairing(payload.issued_at, self.paired_at()) {
+            return ClauseDisposition::Refused;
+        }
         let store_key = payload.kind.store_key();
         let pinned = self.transport.pinned_guardian();
         let now = self.now();
@@ -1405,7 +1403,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let now = self.now();
         let cursor = {
             let st = self.state.lock().expect("state lock");
-            st.cursor
+            charter_transport::nip59::poll_since(now, st.last_ok_poll)
         };
         let mut counts = PollCounts::default();
         let stopped = PollCounts {
@@ -1477,11 +1475,12 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let health = self.transport.poll_health();
         counts.relays_unreachable = health.relays_unreachable;
         counts.publish_failed = health.publish_failed;
-        let mut st = self.state.lock().expect("state lock");
-        // Lag the cursor a jitter window behind now (see `POLL_LOOKBACK_SECS`) so
-        // a slightly-backdated or late-redelivered guardian event is never
-        // permanently filtered out by the relay's `since` bound.
-        st.cursor = now.saturating_sub(POLL_LOOKBACK_SECS);
+        // A round that reached a relay moves the next `since` up to a jitter
+        // window behind now (see `last_ok_poll`); one that reached none
+        // leaves it, so a long outage ends with the full clause lookback.
+        if !counts.relays_unreachable {
+            self.state.lock().expect("state lock").last_ok_poll = Some(now);
+        }
         counts
     }
 
@@ -1589,10 +1588,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         audits.0.emit(&self.transport).await;
     }
 
-    /// The current subscription cursor (the `since` used by the next poll).
-    /// Introspection for tests — see [`POLL_LOOKBACK_SECS`].
+    /// The current subscription cursor (the `since` the next poll would use
+    /// now). Introspection for tests.
     pub fn cursor(&self) -> u64 {
-        self.state.lock().expect("state lock").cursor
+        let last = self.state.lock().expect("state lock").last_ok_poll;
+        charter_transport::nip59::poll_since(self.now(), last)
     }
 
     /// Status of one request (empty key = all), newest first.

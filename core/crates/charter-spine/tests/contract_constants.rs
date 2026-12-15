@@ -73,3 +73,11 @@ fn marker_tag() {
         vec!["t".to_string(), "charter-device".to_string()]
     );
 }
+
+#[test]
+fn clause_delivery_window() {
+    use charter_transport::nip59::{CLAUSE_WRAP_MAX_AGE_SECS, POLL_RESYNC_GAP_SECS};
+    assert_eq!(CLAUSE_WRAP_MAX_AGE_SECS, 2_592_000);
+    assert_eq!(POLL_RESYNC_GAP_SECS, 3600);
+    assert_eq!(charter_verify::CLAUSE_PAIRING_GRACE_SECS, 172_800);
+}

@@ -18,6 +18,20 @@ use crate::event::{event_id, signature_is_valid};
 // (no-clause = unlocked-by-default, and the guardian's real clause always wins on
 // `issuedAt`). A durable issuedAt floor is the complete fix (deferred).
 
+/// How far a clause's `issuedAt` may precede the current pairing's
+/// `paired_at` and still be taken: two days, for the guardian's clock and a
+/// clause signed while the pairing was being made.
+pub const CLAUSE_PAIRING_GRACE_SECS: u64 = 2 * 24 * 60 * 60;
+
+/// Whether a clause issued at `issued_at` belongs to an earlier pairing than
+/// the one made at `paired_at` (more than [`CLAUSE_PAIRING_GRACE_SECS`]
+/// before it), and must be refused. Wardens look back 30 days for clauses, so
+/// a re-paired device would otherwise be fed its earlier pairing's rules.
+/// `paired_at == 0` (unknown) refuses nothing.
+pub fn clause_predates_pairing(issued_at: u64, paired_at: u64) -> bool {
+    issued_at.saturating_add(CLAUSE_PAIRING_GRACE_SECS) < paired_at
+}
+
 /// An authenticated clause. Fields are private; only [`verify_clause`] builds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedClause {
@@ -97,4 +111,24 @@ pub fn verify_clause(
         issued_at: payload.issued_at,
         body: payload.body,
     })
+}
+
+#[cfg(test)]
+mod pairing_floor_tests {
+    use super::*;
+
+    #[test]
+    fn clause_more_than_two_days_before_pairing_is_refused() {
+        let paired = 1_700_000_000;
+        assert!(!clause_predates_pairing(paired, paired));
+        assert!(!clause_predates_pairing(
+            paired - CLAUSE_PAIRING_GRACE_SECS,
+            paired
+        ));
+        assert!(clause_predates_pairing(
+            paired - CLAUSE_PAIRING_GRACE_SECS - 1,
+            paired
+        ));
+        assert!(!clause_predates_pairing(1, 0));
+    }
 }

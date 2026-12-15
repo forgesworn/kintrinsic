@@ -1729,6 +1729,24 @@ author == pinned guardian **before** acting (a GRANT) or caching (a CLAUSE). A
 hostile relay can delay/drop but can **never forge** a grant or a clause. The
 gift-wrap spread MUST preserve the inner `sig`.
 
+**Delivery window.** A device opens a wrap whose `created_at` is at most
+`172800` s (2 days) ahead of its clock, whatever it holds. Behind its clock,
+the bound depends on the inner kind: a wrap holding a CLAUSE (31113) opens up
+to `2592000` s (30 days) old, because a clause carries its own signature and
+`issuedAt` floor; every other kind (GRANT, RELEASE, USAGE_SYNC, screen-lock
+reset, pair offer) keeps the 2-day bound and its own freshness rules. The
+device's relay query asks `since = now - 30 days` on its first poll after
+start and on its first poll after more than an hour without a successful one
+(a round in which at least one relay answered); otherwise `since = now - 2
+days`. A device therefore collects a clause sent while it was off or offline
+for up to 30 days. Older than that, it does not, and the guardian must resend.
+
+**Clauses from an earlier pairing.** A device refuses a clause whose
+`issuedAt` is more than `172800` s (2 days) before the `paired_at` of its
+current pairing. The 30-day lookback could otherwise feed a re-paired device
+the rules its earlier pairing was given; the 2-day grace allows for the
+guardian's clock and for clauses signed while the pairing was being made.
+
 **Envelopes** (the inner event `content`, JSON, `camelCase`; bytes pinned by
 `charter-proto` golden vectors — 32-byte ids/nonces are lowercase hex):
 
@@ -2520,8 +2538,9 @@ delivery decides it afresh. Otherwise a restart would forget what the
 guardian was told. A platform result (below) whose write fails is kept in
 memory and written again on each tick until it lands.
 
-The relays re-deliver every wrap for about two days, and the local link may
-resend: steps 2 to 4 make every re-delivery a no-op.
+A device opens a reset's wrap until it is two days old (see "Delivery
+window"), and may see it on every poll until then; the local link may also
+resend. Steps 2 to 4 make every re-delivery a no-op.
 
 **Result.** The ward app applies the reset with the platform's reset-password
 token and reports one of four results, which replaces `accepted`:
@@ -3084,6 +3103,9 @@ you change it in both, or a red test tells you which stack drifted.
 | Constant | Value | Rust | PWA |
 |---|---|---|---|
 | Wrap freshness jitter | `172800` (2 days) | `nip59::MAX_JITTER_SECS` | `MAX_WRAP_JITTER_SECS` |
+| CLAUSE wrap maximum age | `2592000` (30 days) | `nip59::CLAUSE_WRAP_MAX_AGE_SECS` | (device-side only) |
+| Long poll lookback after start or a gap over | `3600` s | `nip59::POLL_RESYNC_GAP_SECS` | (device-side only) |
+| CLAUSE grace before `paired_at` | `172800` (2 days) | `CLAUSE_PAIRING_GRACE_SECS` | (device-side only) |
 | Grant freshness skew | `300` s | `verify::FRESHNESS_SKEW_SECS` | (device-side only) |
 | Max `time.extend` minutes | `1440` | `MAX_EXTEND_MINUTES` | `MAX_EXTEND_MINUTES` |
 | Max child `reason`/`label` len | `280` | `MAX_REASON_LEN` | `MAX_REASON_LEN` |
