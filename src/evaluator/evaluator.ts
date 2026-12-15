@@ -14,6 +14,8 @@ const DEFAULT_DB_NAME = 'charter_clause_cache'
 const DB_VERSION = 1
 const STORE = 'clauses'
 const DEFAULT_COLD_START_MS = 5000
+const RECONNECT_BASE_MS = 1000
+const RECONNECT_MAX_MS = 30000
 
 export interface ChartedSession {
   charterAuthors: string[]
@@ -29,6 +31,9 @@ export interface CreateEvaluatorOptions {
   }
   dbName?: string
   coldStartTimeoutMs?: number
+  /** First reconnect delay; doubles per failed attempt up to `reconnectMaxMs`. */
+  reconnectBaseMs?: number
+  reconnectMaxMs?: number
   webSocketFactory?: (url: string) => WebSocket
 }
 
@@ -51,9 +56,16 @@ interface ClauseRecord {
 
 interface RelayHandle {
   url: string
-  ws: WebSocket
+  ws: WebSocket | null
   subId: string
-  closed: boolean
+  /** True while the socket is open. */
+  live: boolean
+  /** True once shutdown or a new init has retired this handle. */
+  dead: boolean
+  attempts: number
+  timer: ReturnType<typeof setTimeout> | null
+  /** Resolves the init wait for this relay (EOSE, clause, or failure). */
+  settle: () => void
 }
 
 function defaultWebSocketFactory(url: string): WebSocket {
@@ -75,12 +87,17 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
   const dbName = opts.dbName ?? DEFAULT_DB_NAME
   const coldStartMs = opts.coldStartTimeoutMs ?? DEFAULT_COLD_START_MS
   const factory = opts.webSocketFactory ?? defaultWebSocketFactory
+  const reconnectBaseMs = opts.reconnectBaseMs ?? RECONNECT_BASE_MS
+  const reconnectMaxMs = opts.reconnectMaxMs ?? RECONNECT_MAX_MS
   const appPubkey = opts.appKeypair.pubkey.toLowerCase()
   const appPrivkeyBytes = hexToBytes(opts.appKeypair.privkey)
 
   let session: ChartedSession | null = null
   let initialized = false
-  let initRelayConnects = 0
+  // True once any relay has sent end-of-stored-events or a clause arrived.
+  let relayAnswered = false
+  let initTimer: ReturnType<typeof setTimeout> | null = null
+  let initTimerResolve: (() => void) | null = null
   const clauseCache = new Map<string, ClauseRecord>()
   const seenEventIds = new Set<string>()
   const relayHandles: RelayHandle[] = []
@@ -181,6 +198,7 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
       receivedAt: Date.now(),
     }
     clauseCache.set(key, record)
+    relayAnswered = true
     persistClause(subject, consumer, record).catch(() => { /* best-effort */ })
   }
 
@@ -195,43 +213,80 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
     }
   }
 
-  function connectAndSubscribe(url: string, filter: Record<string, unknown>): Promise<void> {
-    return new Promise<void>((resolveConnect) => {
-      let ws: WebSocket
-      try {
-        ws = factory(url)
-      } catch {
-        resolveConnect()
-        return
-      }
-      const subId = 'ce-' + Math.random().toString(36).slice(2, 10)
-      const handle: RelayHandle = { url, ws, subId, closed: false }
-      relayHandles.push(handle)
+  function liveRelayCount(): number {
+    let n = 0
+    for (const h of relayHandles) if (h.live) n++
+    return n
+  }
 
-      ws.addEventListener('open', () => {
-        initRelayConnects++
-        try {
-          ws.send(JSON.stringify(['REQ', subId, filter]))
-        } catch { /* swallow */ }
-        resolveConnect()
-      })
-      ws.addEventListener('message', (evt: MessageEvent) => {
-        let msg: unknown
-        try { msg = JSON.parse(typeof evt.data === 'string' ? evt.data : '') } catch { return }
-        if (!Array.isArray(msg)) return
-        if (msg[0] === 'EVENT' && msg[1] === subId && msg[2] && typeof msg[2] === 'object') {
-          processIncomingEvent(msg[2] as NostrEvent)
-        }
-        // EOSE/CLOSED don't close the subscription — clauses can land later.
-      })
-      ws.addEventListener('error', () => {
-        // Resolve the connect promise; init treats the relay as failed-to-connect.
-        if (!handle.closed) resolveConnect()
-      })
-      ws.addEventListener('close', () => {
-        handle.closed = true
-        if (!initialized) resolveConnect()
-      })
+  function scheduleReconnect(handle: RelayHandle, filter: Record<string, unknown>): void {
+    if (handle.dead || handle.timer) return
+    const delay = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** handle.attempts)
+    handle.attempts++
+    handle.timer = setTimeout(() => {
+      handle.timer = null
+      if (!handle.dead) openSocket(handle, filter)
+    }, delay)
+  }
+
+  function openSocket(handle: RelayHandle, filter: Record<string, unknown>): void {
+    let ws: WebSocket
+    try {
+      ws = factory(handle.url)
+    } catch {
+      handle.settle()
+      scheduleReconnect(handle, filter)
+      return
+    }
+    const subId = 'ce-' + Math.random().toString(36).slice(2, 10)
+    handle.ws = ws
+    handle.subId = subId
+    const stale = (): boolean => handle.dead || handle.ws !== ws
+
+    ws.addEventListener('open', () => {
+      if (stale()) return
+      handle.live = true
+      handle.attempts = 0
+      try {
+        ws.send(JSON.stringify(['REQ', subId, filter]))
+      } catch { /* swallow */ }
+    })
+    ws.addEventListener('message', (evt: MessageEvent) => {
+      if (stale()) return
+      let msg: unknown
+      try { msg = JSON.parse(typeof evt.data === 'string' ? evt.data : '') } catch { return }
+      if (!Array.isArray(msg)) return
+      if (msg[0] === 'EVENT' && msg[1] === subId && msg[2] && typeof msg[2] === 'object') {
+        processIncomingEvent(msg[2] as NostrEvent)
+      } else if (msg[0] === 'EOSE' && msg[1] === subId) {
+        relayAnswered = true
+        handle.settle()
+      }
+      // EOSE/CLOSED don't close the subscription: clauses can land later.
+    })
+    ws.addEventListener('error', () => {
+      if (stale()) return
+      handle.settle()
+      // Make sure a failed socket reaches the close path so it is retried.
+      try { ws.close() } catch { /* swallow */ }
+    })
+    ws.addEventListener('close', () => {
+      if (stale()) return
+      handle.live = false
+      handle.ws = null
+      handle.settle()
+      scheduleReconnect(handle, filter)
+    })
+  }
+
+  /** Resolves once this relay has answered the subscription or failed. */
+  function connectAndSubscribe(url: string, filter: Record<string, unknown>): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const handle: RelayHandle = {
+        url, ws: null, subId: '', live: false, dead: false, attempts: 0, timer: null, settle: resolve,
+      }
+      relayHandles.push(handle)
+      openSocket(handle, filter)
     })
   }
 
@@ -257,7 +312,7 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
       depCanonicalPubkey: input.depCanonicalPubkey ? input.depCanonicalPubkey.toLowerCase() : null,
       subjectPubkey: input.subjectPubkey.toLowerCase(),
     }
-    initRelayConnects = 0
+    relayAnswered = false
 
     const subjectKey = session.depCanonicalPubkey ?? session.subjectPubkey
 
@@ -269,6 +324,9 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
 
     const cachedP = loadCachedClauseFromIdb(subjectKey, appPubkey).then((cached) => {
       if (cached && cached.payload && validateClausePayload(cached.payload)) {
+        // Never let the cache replace a newer clause already received.
+        const existing = clauseCache.get(`${subjectKey}:${appPubkey}`)
+        if (existing && existing.created_at >= cached.created_at) return
         clauseCache.set(`${subjectKey}:${appPubkey}`, {
           payload: cached.payload,
           eventId: cached.eventId,
@@ -279,16 +337,24 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
       }
     })
 
+    // Wait for end-of-stored-events from every relay (or its failure), or the
+    // cold-start deadline, whichever comes first.
     await Promise.race([
       Promise.all([...subPromises, cachedP]),
-      new Promise<void>((r) => setTimeout(r, coldStartMs)),
+      new Promise<void>((r) => {
+        initTimerResolve = r
+        initTimer = setTimeout(r, coldStartMs)
+      }),
     ])
+    if (initTimer) clearTimeout(initTimer)
+    initTimer = null
+    initTimerResolve = null
     // Give the message loop a moment to deliver buffered events before reporting.
     await new Promise<void>((r) => setTimeout(r, 0))
 
     initialized = true
     return {
-      relayConnected: initRelayConnects > 0,
+      relayConnected: liveRelayCount() > 0,
       hasInitialClause: clauseCache.has(`${subjectKey}:${appPubkey}`),
     }
   }
@@ -313,7 +379,7 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
     }
 
     if (!cached) {
-      if (initRelayConnects === 0 && session.charterRelays.length > 0) {
+      if (!relayAnswered && session.charterRelays.length > 0) {
         return { allow: false, reason: 'relay_unavailable' }
       }
       return { allow: true, reason: 'no_clause' }
@@ -327,14 +393,23 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
   }
 
   async function shutdown(): Promise<void> {
+    if (initTimer) clearTimeout(initTimer)
+    initTimer = null
+    initTimerResolve?.()
+    initTimerResolve = null
     for (const h of relayHandles) {
-      try { h.ws.close() } catch { /* swallow */ }
-      h.closed = true
+      h.dead = true
+      h.live = false
+      if (h.timer) clearTimeout(h.timer)
+      h.timer = null
+      try { h.ws?.close() } catch { /* swallow */ }
+      h.ws = null
+      h.settle()
     }
     relayHandles.length = 0
     session = null
     initialized = false
-    initRelayConnects = 0
+    relayAnswered = false
     clauseCache.clear()
     seenEventIds.clear()
   }

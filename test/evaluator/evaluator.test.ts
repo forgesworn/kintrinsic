@@ -280,7 +280,7 @@ describe('createCharterEvaluator.check — with delivered clauses', () => {
     expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
   })
 
-  test('TCP-connected but no clause delivered within timeout → no_clause (allow)', async () => {
+  test('TCP-connected but no EOSE or clause within timeout → relay_unavailable (deny)', async () => {
     const app = generateKeypair()
     const parent = generateKeypair()
     const subject = generateKeypair().pubkey
@@ -303,7 +303,189 @@ describe('createCharterEvaluator.check — with delivered clauses', () => {
     // No events delivered before timeout.
 
     await initP
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
+    await ev.shutdown()
+  })
+
+  test('init waits for EOSE; an empty answer then gives no_clause (allow)', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory, coldStartTimeoutMs: 5000,
+    })
+    let done = false
+    const initP = ev.init({
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    }).then((r) => { done = true; return r })
+
+    await Promise.resolve()
+    const ws = FakeWebSocket.byUrl['wss://a']!
+    ws.fireOpen()
+    await new Promise((r) => setTimeout(r, 30))
+    expect(done).toBe(false)
+
+    const { subId } = parseReq(ws.sent[0]!)
+    ws.deliverEose(subId)
+    const result = await initP
+    expect(result.relayConnected).toBe(true)
     expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_clause' })
+    await ev.shutdown()
+  })
+
+  test('clause delivered before EOSE is enforced when init resolves', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory, coldStartTimeoutMs: 5000,
+    })
+    const initP = ev.init({
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    })
+    await Promise.resolve()
+    const ws = FakeWebSocket.byUrl['wss://a']!
+    ws.fireOpen()
+    const { subId } = parseReq(ws.sent[0]!)
+    ws.deliverEvent(subId, makeClauseEvent({
+      parent, appPubkey: app.pubkey, subjectPubkey: subject,
+      payload: baseSchedulePayload({ revoked: true }),
+    }))
+    ws.deliverEose(subId)
+    await initP
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'clause_revoked' })
+    await ev.shutdown()
+  })
+})
+
+describe('createCharterEvaluator reconnect', () => {
+  test('reconnects after a close, resubscribes and picks up a tightened clause', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory,
+      coldStartTimeoutMs: 5000, reconnectBaseMs: 10, reconnectMaxMs: 40,
+    })
+    const initP = ev.init({
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    })
+    await Promise.resolve()
+    const ws1 = FakeWebSocket.byUrl['wss://a']!
+    ws1.fireOpen()
+    ws1.deliverEose(parseReq(ws1.sent[0]!).subId)
+    expect((await initP).relayConnected).toBe(true)
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_clause' })
+
+    ws1.fire('close', {})
+    await new Promise((r) => setTimeout(r, 50))
+    expect(FakeWebSocket.instances.length).toBe(2)
+    const ws2 = FakeWebSocket.instances[1]!
+    ws2.fireOpen()
+    expect(ws2.sent.length).toBe(1)
+    ws2.deliverEvent(parseReq(ws2.sent[0]!).subId, makeClauseEvent({
+      parent, appPubkey: app.pubkey, subjectPubkey: subject,
+      payload: baseSchedulePayload({ revoked: true }),
+    }))
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'clause_revoked' })
+    await ev.shutdown()
+  })
+
+  test('backoff is capped and shutdown cancels the pending reconnect', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory,
+      coldStartTimeoutMs: 20, reconnectBaseMs: 5, reconnectMaxMs: 10,
+    })
+    await ev.init({
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    })
+    // Never opens: each attempt fails by closing.
+    FakeWebSocket.instances[0]!.fire('close', {})
+    await new Promise((r) => setTimeout(r, 25))
+    FakeWebSocket.instances.at(-1)!.fire('close', {})
+    await new Promise((r) => setTimeout(r, 25))
+    FakeWebSocket.instances.at(-1)!.fire('close', {})
+    expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(3)
+
+    await ev.shutdown()
+    const count = FakeWebSocket.instances.length
+    await new Promise((r) => setTimeout(r, 40))
+    expect(FakeWebSocket.instances.length).toBe(count)
+  })
+
+  test('relayConnected reflects live sockets, not past connects', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory,
+      coldStartTimeoutMs: 5000, reconnectBaseMs: 1000,
+    })
+    const initP = ev.init({
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    })
+    await Promise.resolve()
+    const ws = FakeWebSocket.byUrl['wss://a']!
+    ws.fireOpen()
+    // Closes before EOSE: init settles, but no socket is live.
+    ws.fire('close', {})
+    expect((await initP).relayConnected).toBe(false)
+    await ev.shutdown()
+  })
+})
+
+describe('createCharterEvaluator cache seeding', () => {
+  test('a cached clause does not replace a newer one already received', async () => {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const dbName = uniqueDbName()
+    const session = {
+      charterAuthors: [parent.pubkey], charterRelays: ['wss://a'],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    }
+    const now = Math.floor(Date.now() / 1000)
+
+    // First session caches an older, permissive clause.
+    const ev1 = createCharterEvaluator({ appKeypair: app, dbName, webSocketFactory: factory, coldStartTimeoutMs: 5000 })
+    const p1 = ev1.init(session)
+    await Promise.resolve()
+    const ws1 = FakeWebSocket.byUrl['wss://a']!
+    ws1.fireOpen()
+    const sub1 = parseReq(ws1.sent[0]!).subId
+    ws1.deliverEvent(sub1, makeClauseEvent({
+      parent, appPubkey: app.pubkey, subjectPubkey: subject,
+      payload: baseSchedulePayload(), createdAt: now - 100,
+    }))
+    ws1.deliverEose(sub1)
+    await p1
+    await new Promise((r) => setTimeout(r, 50))
+    await ev1.shutdown()
+    FakeWebSocket.reset()
+
+    // Second session: the newer (revoked) clause lands before the cache read finishes.
+    const ev2 = createCharterEvaluator({ appKeypair: app, dbName, webSocketFactory: factory, coldStartTimeoutMs: 5000 })
+    const p2 = ev2.init(session)
+    await Promise.resolve()
+    const ws2 = FakeWebSocket.byUrl['wss://a']!
+    ws2.fireOpen()
+    const sub2 = parseReq(ws2.sent[0]!).subId
+    ws2.deliverEvent(sub2, makeClauseEvent({
+      parent, appPubkey: app.pubkey, subjectPubkey: subject,
+      payload: baseSchedulePayload({ revoked: true }), createdAt: now,
+    }))
+    ws2.deliverEose(sub2)
+    await p2
+    expect(ev2.check(subject)).toEqual({ allow: false, reason: 'clause_revoked' })
+    await ev2.shutdown()
   })
 })
 
