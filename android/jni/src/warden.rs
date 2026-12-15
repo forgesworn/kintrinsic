@@ -2625,7 +2625,14 @@ impl Warden {
     /// an already-present version, and a device at-or-past the clause does
     /// nothing. Invalid bodies are ignored fail-closed.
     pub fn check_self_update(&mut self, now: u64) {
-        let wanted = self.self_update_wanted();
+        // A clause that will not read says nothing about what is wanted: the
+        // queue and its back-off stand until it reads again.
+        let Ok(wanted) = self.self_update_wanted() else {
+            eprintln!(
+                "charter: the update clause could not be read; leaving the install queue as it is"
+            );
+            return;
+        };
         // A url install no current clause names is dropped: superseded by a
         // newer one, withdrawn, or already reached.
         for item in self.installs.list(now) {
@@ -2652,17 +2659,28 @@ impl Warden {
     }
 
     /// The self-update the stored `update` clause asks for, if it is valid,
-    /// for this app, and newer than what runs.
-    fn self_update_wanted(&self) -> Option<crate::install::PendingInstall> {
-        let subject = self.subject?;
-        let body = self
+    /// for this app, and newer than what runs. `Err` when the clause cannot be
+    /// read.
+    fn self_update_wanted(&self) -> Result<Option<crate::install::PendingInstall>, ()> {
+        let Some(subject) = self.subject else {
+            return Ok(None);
+        };
+        let Some(body) = self
             .child_clauses
             .get_child_clause(
                 &subject.to_hex(),
                 charter_proto::ClauseKind::Update.store_key(),
             )
-            .ok()??;
-        let body = serde_json::from_str::<charter_proto::UpdateAppBody>(&body).ok()?;
+            .map_err(|_| ())?
+        else {
+            return Ok(None);
+        };
+        Ok(self.self_update_from(&body))
+    }
+
+    /// [`Warden::self_update_wanted`] for a stored body.
+    fn self_update_from(&self, body: &str) -> Option<crate::install::PendingInstall> {
+        let body = serde_json::from_str::<charter_proto::UpdateAppBody>(body).ok()?;
         // An unknown body version installs nothing (fail-closed): serde drops
         // fields it does not know, so a future shape could otherwise read as
         // a perfectly valid v1 directive.
@@ -11584,6 +11602,41 @@ mod parity_port_tests {
             .join(format!("{}.json", kind.store_key()));
         let _ = std::fs::remove_file(&file);
         std::fs::create_dir_all(&file).unwrap();
+    }
+
+    /// An update clause that will not read leaves the install queue alone: a
+    /// refused update keeps its back-off rather than being dropped and parked
+    /// afresh once the clause reads again.
+    #[test]
+    fn an_unreadable_update_clause_keeps_the_queue_and_its_back_off() {
+        let (mut w, subj, base, _) = paired("update-unreadable");
+        let sha_a = "a".repeat(64);
+        put(
+            &w,
+            &subj,
+            ClauseKind::Update,
+            json!({
+                "v": 1, "packageName": "org.forgesworn.charter", "versionCode": 21,
+                "versionName": "0.21.0", "url": "https://example.org/a.apk",
+                "apkSha256": sha_a, "signerCertSha256": "b".repeat(64),
+            }),
+        );
+        w.check_self_update(1_000);
+        assert_eq!(w.drain_installs(1_000).len(), 1);
+        w.install_result(&sha_a, "terminal", "the app isn't compatible");
+        let before = w.installs.get(&sha_a).expect("queued");
+        assert!(before.terminal && before.retry_at.is_some());
+
+        make_unreadable(&base, &subj, ClauseKind::Update);
+        w.check_self_update(1_001);
+        let after = w
+            .installs
+            .get(&sha_a)
+            .expect("kept through the failed read");
+        assert_eq!(after.retry_at, before.retry_at, "back-off kept");
+        assert!(after.terminal);
+        assert_eq!(after.attempts, before.attempts);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// One unreadable clause of an unrelated kind no longer holds the ward:
