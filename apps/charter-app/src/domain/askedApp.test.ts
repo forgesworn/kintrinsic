@@ -13,6 +13,11 @@ const CHILD: Child = {
 };
 
 describe("askedApp", () => {
+  it("strips invisible format characters from the ward's label", () => {
+    const a = askedApp({ appId: "com.roblox.client", appLabel: "\u202EBBC\u200B Bitesize\u202C" }, CHILD, {})!;
+    expect(a.wardLabel).toBe("BBC Bitesize");
+  });
+
   it("names a pkg nothing here knows by the pkg, and quotes the ward's label", () => {
     const a = askedApp({ appId: "com.roblox.client", appLabel: "BBC Bitesize", deviceId: "d1" }, CHILD, {})!;
     expect(a).toEqual({ name: "com.roblox.client", pkg: "com.roblox.client", showPkg: false, wardLabel: "BBC Bitesize" });

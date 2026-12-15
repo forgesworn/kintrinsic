@@ -11,6 +11,7 @@
 // why the seal signature must be verified. The payload is numbers + enums
 // only — never any child PII.
 
+import { cleanWardText } from "../domain/wardText";
 import { nip44, verifyEvent, type NostrEvent } from "nostr-tools";
 import { decodeMinutes } from "../insights/minuteSet";
 import { MAX_WRAP_JITTER_SECS } from "./request";
@@ -357,7 +358,7 @@ function parseApps(v: unknown): AppRef[] | undefined {
         const hidden = (e as Record<string, unknown>).hidden;
         out.push({
           pkg,
-          label: label || pkg,
+          label: cleanWardText(label) || pkg,
           ...(userInstalled === true ? { userInstalled: true as const } : {}),
           ...(hidden === true ? { hidden: true as const } : {}),
         });
@@ -588,7 +589,7 @@ function parseInstallWindow(o: unknown): DeviceStatus["installWindow"] {
       if (!isNonNegInt(e.at)) return null;
       const label =
         typeof e.label === "string" && e.label.length > 0 && e.label.length <= 100
-          ? e.label
+          ? cleanWardText(e.label) || e.pkg
           : e.pkg;
       const kind: "installed" | "updated" = e.kind;
       return { pkg: e.pkg, label, kind, at: e.at };
@@ -614,7 +615,7 @@ function parseUpdateHealth(o: unknown): DeviceStatus["updateHealth"] {
     sinceUnix: m.sinceUnix,
     lastError:
       typeof m.lastError === "string" && m.lastError.length > 0 && m.lastError.length <= 200
-        ? m.lastError
+        ? cleanWardText(m.lastError)
         : undefined,
   };
 }

@@ -23,6 +23,7 @@ import {
   type AppOpenWindow,
 } from "../wire/grant";
 import { isAskExpired } from "../domain/askExpiry";
+import { cleanWardText } from "../domain/wardText";
 import { endAskDecision, tryBeginAskDecision, useAskDecisionInFlight } from "./askDecisionLock";
 import { UNKNOWN_TIME_PHRASE, canUseTimes, timeLabelFor } from "../domain/times";
 
@@ -596,7 +597,7 @@ export function RequestCard({
 
       {req.reason && (
         <p style={{ margin: "10px 0 0" }}>
-          <span className="muted">They said: </span>“{req.reason}”
+          <span className="muted">They said: </span>“{cleanWardText(req.reason)}”
         </p>
       )}
 

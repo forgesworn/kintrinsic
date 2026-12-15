@@ -367,6 +367,11 @@ describe("AppRef.userInstalled", () => {
     ]);
   });
 
+  it("cleans invisible format characters out of an app's label", () => {
+    const parsed = parseStatus(JSON.stringify(withApps([{ pkg: "com.roblox.client", label: "\u202EBitesize\u200B" }])));
+    expect(parsed?.apps?.[0].label).toBe("Bitesize");
+  });
+
   it("stays undefined (never false) when absent — root-owned is the unflagged default", () => {
     const parsed = parseStatus(JSON.stringify(withApps([{ pkg: "org.mozilla.firefox", label: "Firefox" }])));
     expect(parsed?.apps?.[0].userInstalled).toBeUndefined();

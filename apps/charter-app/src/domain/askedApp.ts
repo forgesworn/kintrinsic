@@ -7,6 +7,7 @@
 // the guardian's side knows about the pkg, never from the ask's label; that
 // label is only ever shown quoted, as what the ward called it.
 
+import { cleanWardText } from "./wardText";
 import type { Child, ChildRequest } from "./types";
 import type { DeviceStatus } from "../wire/status";
 import { catalogLookup } from "../data/appCatalog";
@@ -65,8 +66,10 @@ export function askedApp(
 ): AskedApp | undefined {
   const pkg = req.appId;
   if (!pkg) return undefined;
-  const name = trustedAppName(pkg, child, deviceStatus, req.deviceId) ?? pkg;
-  const raw = req.appLabel?.trim();
+  const trusted = trustedAppName(pkg, child, deviceStatus, req.deviceId);
+  const name = (trusted && cleanWardText(trusted).trim()) || pkg;
+  // Stored asks from before labels were cleaned on arrival are cleaned here.
+  const raw = req.appLabel === undefined ? undefined : cleanWardText(req.appLabel).trim();
   const wardLabel =
     raw && raw !== name && raw !== pkg
       ? raw.length > WARD_LABEL_MAX
