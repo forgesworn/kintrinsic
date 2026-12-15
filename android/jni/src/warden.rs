@@ -12453,6 +12453,101 @@ mod parity_port_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// An install of the live version upgrades with what it wrote: its usage
+    /// ledger (no chargeable journal, no owner record) is adopted, and a gift
+    /// it applied from the clause slot, with no gift record yet, is not
+    /// applied again but retired. A gift record in the first shape this
+    /// branch wrote (no retired ids) still loads and lands.
+    #[test]
+    fn ledgers_and_gifts_written_by_earlier_builds_load() {
+        let (mut w, subj, base, guardian) = paired("earlier-builds");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        // The day and week keys as any build writes them for NOW.
+        let fresh: serde_json::Value =
+            serde_json::from_str(&w.usage.as_ref().unwrap().snapshot()).unwrap();
+        drop(w);
+        let _ = std::fs::remove_file(base.join("ledger-owner"));
+        // The live version's usage ledger: exactly its fields.
+        let usage = json!({
+            "tz": "Europe/London", "week_start": "mon",
+            "day_key": fresh["day_key"], "week_key": fresh["week_key"],
+            "used_today_secs": 300, "used_week_secs": 300, "learning_today_secs": 0,
+            "unrecognised_today_secs": 0, "out_of_hours_today_secs": 0,
+            "out_of_hours_week_secs": 0, "out_of_hours_nights_week": 0,
+            "minutes_today": fresh["minutes_today"],
+            "bucket_today_secs": {}, "bucket_week_secs": {},
+        });
+        std::fs::write(base.join("usage.json"), usage.to_string()).unwrap();
+        // Its extension ledger, with a slot gift already applied.
+        let ext = json!({
+            "tz": "Europe/London", "day_key": fresh["day_key"], "applied": ["gift:g1"],
+            "schedule_secs": 0, "budget_secs": 600, "schedule_consumed_secs": 0,
+            "budget_baseline_today_secs": null, "budget_baseline_week_secs": null,
+            "schedule_deduct_secs": 0, "budget_deduct_secs": 0, "bucket_extra": {},
+            "time_pools": {}, "time_topup_seq": 0,
+        });
+        std::fs::write(base.join("extension.json"), ext.to_string()).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let gift = |id: &str, minutes: u16| {
+            json!({"v": 1, "issuedAt": NOW as u64 - 60, "id": id, "minutes": minutes,
+                   "expiresAt": NOW as u64 + 3 * 3600})
+        };
+        put(&w2, &subj, ClauseKind::Gift, gift("g1", 10));
+
+        let d = w2.tick(Some(&subj), true, NOW + 10, None);
+        assert_eq!(
+            w2.usage.as_ref().unwrap().used_today(NOW + 10),
+            300,
+            "adopted, not wiped"
+        );
+        assert!(
+            !d[0]
+                .effects
+                .iter()
+                .any(|e| matches!(e, dto::Effect::Granted { .. })),
+            "the slot gift the live version applied is not applied again"
+        );
+        assert_eq!(
+            w2.extension.as_ref().unwrap().budget_extra_secs(NOW + 10),
+            600
+        );
+        assert!(
+            w2.gifts_now(NOW as u64 + 11).is_empty(),
+            "and it is retired"
+        );
+        drop(w2);
+
+        // A gift record in its first shape: a counter and the pending gifts.
+        let mut w3 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w3.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let first_shape = json!({"seq": 50, "gifts": {"g2": gift("g2", 15)}});
+        w3.child_clauses
+            .put_child_clause(
+                &subj,
+                charter_proto::PENDING_GIFTS_STORE_KEY,
+                50,
+                &first_shape.to_string(),
+            )
+            .unwrap();
+        let d = w3.tick(Some(&subj), true, NOW + 20, None);
+        assert!(
+            d[0].effects
+                .iter()
+                .any(|e| matches!(e, dto::Effect::Granted { minutes: 15 })),
+            "{:?}",
+            d[0].effects
+        );
+        assert!(w3.gifts_now(NOW as u64 + 21).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// An owner record that will not read is moved aside on its own: the
     /// ledgers that read are kept. Whose they are is then unknown, so the
     /// extra time starts afresh and the usage is kept only to the day's end.
