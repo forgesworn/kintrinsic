@@ -1842,7 +1842,9 @@ back while another relay reads in full. If no relay reads the whole window,
 `since` stays where it was, and the next poll asks again (after an hour,
 for the full 30 days) while the gaps continue: every event is still read,
 over several polls, except one a flooded second hides, which stays owed and
-reported.
+reported. The time of the last poll a relay read in full is kept across a
+restart (the gaps are not), so a restart within the hour looks back two days,
+not the full 30 days; a release forgets it.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its

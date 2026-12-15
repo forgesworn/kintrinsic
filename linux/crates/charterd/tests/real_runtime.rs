@@ -263,3 +263,23 @@ fn the_real_facade_unwraps_a_local_wrap_exactly_like_a_relay_copy() {
         "a wrap for another machine does not open"
     );
 }
+
+/// The real facade polls with ONE read of the inbox. A relay set it cannot
+/// reach gives an unfinished read (so the broker keeps its `since`) and is
+/// reported as unreachable. The relay URL does not parse, so nothing is
+/// contacted.
+#[tokio::test]
+async fn the_real_facade_reads_the_inbox_once_and_an_unreachable_read_is_unfinished() {
+    use charterd::transport_facade::TransportFacade as _;
+    let mut secret = [0u8; 32];
+    secret[31] = 9;
+    let guardian = PubKey::from_hex(&"cd".repeat(32)).unwrap();
+    let facade = RealTransportFacade::new(secret, guardian, vec!["not a relay url".into()]);
+    let inbox = facade
+        .poll_inbox(1_700_000_000 - 3600, 1_700_000_000)
+        .await
+        .expect("the real facade reads the inbox in one go");
+    assert!(!inbox.complete, "an unreachable read never moves `since`");
+    assert!(inbox.clauses.is_empty() && inbox.grants.is_empty());
+    assert!(facade.poll_health().relays_unreachable);
+}

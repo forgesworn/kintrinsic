@@ -49,7 +49,7 @@ use crate::enforcer_runtime::{lock_message, managed_freeze_target, EnforcerRunti
 use crate::managed_guard::ManagedRoster;
 use crate::multi_child::{ChildDecision, ExtensionInbox, MultiChildEnforcer};
 use crate::ports::EventSink;
-use crate::transport_facade::{classify_inbound, LocalInbound, TransportFacade};
+use crate::transport_facade::{classify_inbound, LocalInbound, PolledInbox, TransportFacade};
 use crate::web_content::WebContentEnforcer;
 
 /// STATUS-feed heartbeat: re-publish an unchanged child's state at least this
@@ -387,6 +387,25 @@ impl TransportFacade for RealTransportFacade {
         self.inner
             .unwrap_inbound(wrap, now)
             .map(|(event, seal_author)| classify_inbound(event, seal_author))
+    }
+    /// The whole inbox in ONE relay read, opened once and sorted by kind
+    /// (the per-kind polls above each read the window again, and cannot
+    /// resume a window a relay left unfinished). An unreachable relay set
+    /// is an empty, unfinished read, so the broker keeps its `since`.
+    async fn poll_inbox(&self, since: u64, now: u64) -> Option<PolledInbox> {
+        let read = self.inner.poll_inbox(since, now).await;
+        crate::watchdog::ping_from_enforcement_task();
+        Some(match read {
+            Ok(read) => PolledInbox {
+                flooded_seconds: u32::try_from(read.flooded.len()).unwrap_or(u32::MAX),
+                ..PolledInbox::sort(read.events, read.complete)
+            },
+            Err(RelayIoError::Unreachable(_)) => {
+                self.relay_unreachable
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                PolledInbox::default()
+            }
+        })
     }
     fn poll_health(&self) -> PollHealth {
         PollHealth {
@@ -2415,6 +2434,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // to construct, B4) still leaves every cached clause on disk enforced by
     // the rest of this loop, which reads them straight from `sys`, not
     // through the broker.
+    // The last good relay poll, kept across restarts (see `LastPollFile`).
+    let mut last_poll = crate::local_link::LastPollFile::new(&link_state_dir(&config.key_path));
+    let mut poll_window_log = crate::local_link::PollWindowLog::default();
     let (broker, signal_rx): (Option<Arc<RealBroker>>, Option<_>) = match (pairing_opt, secret) {
         // G3: paired, but no usable machine key. There is nothing to sign with,
         // so there is no broker and no pair listener — and, exactly as in the
@@ -2440,6 +2462,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                         pairing.subject_pubkey,
                         extension_inbox.clone(),
                     ));
+                    if let Some(at) = last_poll.load() {
+                        broker.restore_last_ok_poll(at);
+                    }
                     eprintln!("charterd: paired — guardian grants + per-child limits enforced");
                     (Some(broker), Some(rx))
                 }
@@ -2681,6 +2706,12 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                 } else {
                     0
                 };
+                if let Some(line) = poll_window_log.observe(&round) {
+                    eprintln!("{line}");
+                }
+            }
+            if let Some(b) = broker.as_ref() {
+                last_poll.keep(b.last_ok_poll());
             }
         }
         // A guardian RELEASE authenticated on either route — the relay poll
@@ -2695,6 +2726,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             if n > 0 {
                 eprintln!("charterd: withdrew {n} approved program(s) on release");
             }
+            last_poll.forget();
             restart_after_release(poller.as_ref(), ward_link.as_deref());
             return Ok(());
         }
