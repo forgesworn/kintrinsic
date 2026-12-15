@@ -36,3 +36,12 @@ test("the auto-merge job finishes without merging when no other check exists", (
   assert.match(wf, /no other checks ran on this PR/);
   assert.match(wf, /\$empty" -ge 6/);
 });
+
+test("every reusable workflow and action is pinned to a commit", () => {
+  for (const f of ["auto-release.yml", "release.yml", "release-artifacts.yml", "dependabot-auto-merge.yml"]) {
+    for (const m of code(read(f)).matchAll(/^\s*(?:-\s*)?uses:\s*(\S+)/gm)) {
+      if (m[1].startsWith("./")) continue;
+      assert.match(m[1], /@[0-9a-f]{40}$/, `${f}: ${m[1]}`);
+    }
+  }
+});
