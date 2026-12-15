@@ -131,7 +131,8 @@ fn set_world_readable(_path: &str) {}
 ///
 /// `enforcement_gap_secs` is the loop's CURRENT figure, not whatever the frozen
 /// snapshot carried: once a gap has been delivered to the guardian it is
-/// retired (L2), and a pause must not resurrect it.
+/// retired (L2), and a pause must not resurrect it. Nobody's rules are in
+/// force during a pause, the guardian's included.
 pub fn mark_paused(user: &str, at: i64, enforcement_gap_secs: Option<i64>) {
     let path = format!("{}/{user}.json", state_dir());
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -140,12 +141,16 @@ pub fn mark_paused(user: &str, at: i64, enforcement_gap_secs: Option<i64>) {
     let Ok(mut state) = serde_json::from_str::<PublishedState>(&text) else {
         return;
     };
-    if state.paused_by_admin && state.at == at && state.enforcement_gap_secs == enforcement_gap_secs
+    if state.paused_by_admin
+        && !state.guardian_rules_in_force
+        && state.at == at
+        && state.enforcement_gap_secs == enforcement_gap_secs
     {
         return;
     }
     state.at = at;
     state.paused_by_admin = true;
+    state.guardian_rules_in_force = false;
     state.enforcement_gap_secs = enforcement_gap_secs;
     publish(&state);
 }
@@ -266,11 +271,16 @@ mod tests {
         // from a daemon that has died, and the two want opposite reactions.
         let mut gapped = state("robin");
         gapped.enforcement_gap_secs = Some(4 * 3600);
+        gapped.guardian_rules_in_force = true;
         publish(&gapped);
         mark_paused("robin", 1_782_738_000, None);
         let paused: PublishedState =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(paused.paused_by_admin, "the pause is stated, not implied");
+        assert!(
+            !paused.guardian_rules_in_force,
+            "nothing reads as in force while enforcement is paused"
+        );
         assert_eq!(paused.at, 1_782_738_000, "and the snapshot is fresh");
         assert_eq!(
             paused.enforcement_gap_secs, None,
