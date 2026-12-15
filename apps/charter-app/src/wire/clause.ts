@@ -12,6 +12,7 @@ import { normalizeWebDomain } from "../domain/webDomain";
 import { findTaggedOverlaps } from "../domain/times";
 import { isValidTimeId, normaliseNamedTime, timesFault } from "./times";
 import { RELEASE_PUBKEY_HEX } from "../release/releaseTrust";
+import { emergencyCallOn } from "../domain/emergencyCall";
 import type { AlwaysAvailablePolicy, AppsPolicy, Budget, BucketsPolicy, Connections, LearningPolicy, Lifeline, ListeningPolicy, NamedTime, Policy, Schedule, ScheduleWindow, Tethering, WebPolicy } from "../domain/types";
 import type {
   AppBucket,
@@ -360,9 +361,11 @@ export function lifelineToGrant(lifeline: Lifeline, issuedAt: number): GrantLife
     numbers: lifeline.numbers.map((n) => ({ label: n.label.trim(), number: n.number.trim() })),
     issuedAt,
   };
-  // v2 fields are emitted ONLY when set, so a family who touches neither
-  // keeps a byte-identical payload (and older devices keep working).
-  if (lifeline.emergencyServices) g.emergencyServices = true;
+  // The emergency call button is always said out loud: the device reads an
+  // absent flag as ON, so only an explicit false turns it off, and a lifeline
+  // that never chose stays on. Older devices ignore the unknown field.
+  g.emergencyServices = emergencyCallOn(lifeline);
+  // Torch is emitted ONLY when set (absent is off on both sides).
   if (lifeline.torch) g.torch = true;
   // Break-glass is the exception to "only when set": the device reads an
   // ABSENT field as the safety net being UP (`BreakGlassCfg::safety_net`), so

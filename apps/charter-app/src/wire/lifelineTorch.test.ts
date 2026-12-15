@@ -20,6 +20,7 @@ describe("lifelineToGrant — torch", () => {
       v: 1,
       numbers: [{ label: "Dad", number: "07700900123" }],
       issuedAt: 1700,
+      emergencyServices: true,
     });
     expect(lifelineToGrant({ ...base, torch: false }, 1700).torch).toBeUndefined();
   });

@@ -317,6 +317,9 @@ export interface Lifeline {
   /** Show the platform's region-correct emergency number (999/911/112/…).
    *  The DEVICE resolves the digits — we never carry them. */
   emergencyServices?: boolean;
+  /** Set once the value above was chosen in a version that sends it; an
+   *  older stored `false` was only a default (see domain/emergencyCall). */
+  emergencyServicesChosen?: boolean;
   /** Offer a torch on the lock screen. A locked phone is still a light — a
    *  child walking home in the dark shouldn't have to break the glass to see. */
   torch?: boolean;
