@@ -24,7 +24,9 @@ use charter_spine::{
     Broker, CharterTransportAdapter, EnactError, EnactorRegistry, LocalInbound, LocalIngestOptions,
     PollHealth, RequestRecord, RequestState, TransportFacade,
 };
-use charter_sys::persistence::{ChildClauseStore, ConsumedIdStore, MockDisk, PairingStore};
+use charter_sys::persistence::{
+    ChildClauseStore, ClauseStore, ConsumedIdStore, MockDisk, PairingStore,
+};
 use charter_sys::relay::{Filter, MockRelayTransport, RelayTransport};
 use charter_sys::{MockSystem, SystemLayer};
 use charter_transport::nip59::{self, Rumor, WrapRandomness};
@@ -655,6 +657,56 @@ fn release_event(g: &TestGuardian, issued_at: u64) -> NostrEvent {
 
 fn paired(b: &B) -> bool {
     b.sys().pairing().load().unwrap().is_some()
+}
+
+/// A release leaves nothing the guardian set: not the machine-wide web rules,
+/// not another subject's clauses.
+#[tokio::test]
+async fn a_release_clears_machine_wide_and_every_subjects_clauses() {
+    let w = Ward::new();
+    let b = w.broker();
+    pair(&b, &w.guardian);
+    let content = ClauseBuilder::content(NOW - 50).build(&w.guardian);
+    let own = ClauseBuilder::schedule(NOW - 50)
+        .subject(SUBJECT)
+        .build(&w.guardian);
+    let other = ClauseBuilder::budget(NOW - 50)
+        .subject(ALICE)
+        .build(&w.guardian);
+    for (i, c) in [content, own, other].iter().enumerate() {
+        assert_eq!(
+            b.ingest_local(&w.wrap(c, i as u8 + 1), LOCAL).await.result,
+            AckResult::Applied
+        );
+    }
+    assert!(b
+        .sys()
+        .clauses()
+        .get_clause(ClauseKind::Content.store_key())
+        .unwrap()
+        .is_some());
+
+    let rel = b
+        .ingest_local(&w.wrap(&release_event(&w.guardian, NOW), 9), LOCAL)
+        .await;
+    assert!(rel.released);
+    assert_eq!(
+        b.sys()
+            .clauses()
+            .get_clause(ClauseKind::Content.store_key())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        b.sys()
+            .clauses()
+            .highest_issued_at(ClauseKind::Content.store_key())
+            .unwrap(),
+        None,
+        "the floor goes too, so a later pairing starts clean"
+    );
+    assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Schedule).is_none());
+    assert!(stored_child_clause(&b, &ALICE, ClauseKind::Budget).is_none());
 }
 
 #[tokio::test]

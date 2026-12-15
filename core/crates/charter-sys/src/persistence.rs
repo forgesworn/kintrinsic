@@ -87,6 +87,9 @@ pub trait ClauseStore: Send + Sync {
     fn replay_floor(&self, kind: u16) -> SysResult<Option<ReplayFloor>> {
         Ok(self.highest_issued_at(kind)?.map(ReplayFloor::Record))
     }
+    /// Forget every clause and its floor (a release: nothing the released
+    /// guardian set may outlive the pairing).
+    fn clear_all(&self) -> SysResult<()>;
 }
 
 /// Cache of signature-verified curator web lists, keyed by an opaque string
@@ -193,6 +196,8 @@ pub trait ChildClauseStore: Send + Sync {
     /// Forget every clause for `subject_hex` (a release: enforcement must stop,
     /// and the rollback floor must reset so a later re-pair starts clean).
     fn clear_for(&self, subject_hex: &str) -> SysResult<()>;
+    /// Forget every clause for every subject (a release).
+    fn clear_all(&self) -> SysResult<()>;
 }
 
 /// Usage-accounting snapshot store (opaque JSON; shape owned by Phase 6).
@@ -448,6 +453,12 @@ mod mock {
             g.clauses.insert(kind, (issued_at, json.to_string()));
             Ok(true)
         }
+        fn clear_all(&self) -> SysResult<()> {
+            let mut g = self.disk.0.lock().expect("disk lock");
+            g.clauses.clear();
+            g.clause_high.clear();
+            Ok(())
+        }
         fn get_clause(&self, kind: u16) -> SysResult<Option<String>> {
             if self.disk.clause_reads_broken() {
                 return Err(unreadable());
@@ -613,6 +624,10 @@ mod mock {
                 .retain(|(s, _), _| s != subject_hex);
             Ok(())
         }
+        fn clear_all(&self) -> SysResult<()> {
+            self.disk.0.lock().expect("disk lock").child_clauses.clear();
+            Ok(())
+        }
     }
 
     macro_rules! blob_store {
@@ -685,7 +700,7 @@ mod real {
 
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     use charter_primitives::ReqId;
@@ -947,6 +962,15 @@ mod real {
         Ok(true)
     }
 
+    /// Remove a directory tree; one that is not there is already removed.
+    fn remove_tree(dir: &Path) -> SysResult<()> {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err("remove clauses", e)),
+        }
+    }
+
     pub struct RealClauseStore {
         base: PathBuf,
         lock: Mutex<()>,
@@ -989,6 +1013,10 @@ mod real {
             // Locked: `floor_of` may backfill the sidecar.
             let _g = self.lock.lock().expect("clause lock");
             floor_of(self.current(kind), &self.floor(kind))
+        }
+        fn clear_all(&self) -> SysResult<()> {
+            let _g = self.lock.lock().expect("clause lock");
+            remove_tree(&self.base.join("clauses"))
         }
     }
 
@@ -1159,6 +1187,21 @@ mod real {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(io_err("remove child clauses", e)),
             }
+        }
+        fn clear_all(&self) -> SysResult<()> {
+            let _g = self.lock.lock().expect("child clause lock");
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            // Only each child's `clauses` directory: anything else kept per
+            // child is not this store's to remove.
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                remove_tree(&entry.path().join("clauses"))?;
+            }
+            Ok(())
         }
     }
 
@@ -1401,6 +1444,30 @@ mod real {
                 ChildClauses::default(),
                 "an absent directory is a child nobody has set anything for"
             );
+        }
+
+        #[test]
+        fn clear_all_forgets_every_clause_and_floor() {
+            let base = tmp("clear-all");
+            let m = RealClauseStore::with_base(&base);
+            assert!(m.put_clause(3, 100, r#"{"c":1}"#).unwrap());
+            let c = RealChildClauseStore::with_base(&base);
+            let (aa, bb) = (subj("a"), subj("b"));
+            assert!(c.put_child_clause(&aa, 1, 100, r#"{"s":1}"#).unwrap());
+            assert!(c.put_child_clause(&bb, 2, 100, r#"{"b":1}"#).unwrap());
+            m.clear_all().unwrap();
+            c.clear_all().unwrap();
+            assert_eq!(m.get_clause(3).unwrap(), None);
+            assert_eq!(m.highest_issued_at(3).unwrap(), None);
+            assert!(m.put_clause(3, 50, r#"{"c":2}"#).unwrap());
+            assert_eq!(c.clauses_for(&aa).unwrap(), ChildClauses::default());
+            assert_eq!(c.clauses_for(&bb).unwrap(), ChildClauses::default());
+            assert_eq!(c.highest_issued_at(&aa, 1).unwrap(), None);
+            // Clearing what is already gone is not an error.
+            c.clear_all().unwrap();
+            RealChildClauseStore::with_base(tmp("clear-none"))
+                .clear_all()
+                .unwrap();
         }
 
         #[test]

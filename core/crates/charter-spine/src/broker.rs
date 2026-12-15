@@ -1351,7 +1351,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // Order matters: the clauses first, so a crash between the two leaves a
         // still-pinned device with no rules rather than an unpinned device
         // still enforcing rules nobody can lift.
-        let _ = self.sys.child_clauses().clear_for(&self.subject.to_hex());
+        // Every clause, every subject's and the machine-wide ones (web
+        // rules): none may outlive the guardian who set it.
+        let _ = self.sys.child_clauses().clear_all();
+        let _ = self.sys.clauses().clear_all();
         let _ = self.sys.pairing().clear();
         // Say it on the audit feed BEFORE the caller tears the daemon down —
         // this is the last thing this process will ever have a guardian to
