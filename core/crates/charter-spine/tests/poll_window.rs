@@ -71,6 +71,45 @@ async fn an_outage_over_an_hour_brings_back_the_long_lookback() {
     assert_eq!(b.cursor(), now - MAX_JITTER_SECS);
 }
 
+/// What a relay still owes lives in memory: the stamp kept for a restart
+/// is no later than its oldest second, so the restart looks back for it.
+#[tokio::test]
+async fn the_kept_stamp_is_no_later_than_what_a_relay_still_owes() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    assert_eq!(b.poll_stamp(), None, "nothing read yet");
+    b.poll_once().await;
+    assert_eq!(b.poll_stamp(), Some(NOW));
+    b.transport().set_owed_floor(Some(NOW + 60));
+    assert_eq!(b.poll_stamp(), Some(NOW), "owed only after the last poll");
+    b.transport().set_owed_floor(Some(NOW - 3 * DAY));
+    assert_eq!(b.poll_stamp(), Some(NOW - 3 * DAY));
+
+    // A restart a minute later takes the long lookback.
+    let again = broker(&guardian);
+    again.sys().mock_clock().set_utc(NOW + 60);
+    again.restore_last_ok_poll(b.poll_stamp().unwrap());
+    assert_eq!(again.cursor(), NOW + 60 - CLAUSE_WRAP_MAX_AGE_SECS);
+}
+
+/// A poll stamped while the clock ran fast is not kept once the clock is
+/// put right, and the next complete poll is kept although it is earlier.
+#[tokio::test]
+async fn a_stamp_made_by_a_fast_clock_is_not_kept_after_the_fix() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    b.sys().mock_clock().set_utc(NOW + 5 * DAY);
+    b.poll_once().await;
+    assert_eq!(b.poll_stamp(), Some(NOW + 5 * DAY));
+    b.sys().mock_clock().set_utc(NOW);
+    assert_eq!(b.poll_stamp(), None, "ahead of the clock: says nothing");
+    b.transport().set_relays_unreachable(true);
+    b.poll_once().await;
+    assert_eq!(b.poll_stamp(), None);
+    b.poll_once().await;
+    assert_eq!(b.poll_stamp(), Some(NOW));
+}
+
 #[tokio::test]
 async fn a_clause_from_an_earlier_pairing_is_refused() {
     let guardian = TestGuardian::new();

@@ -1870,9 +1870,14 @@ back while another relay reads in full. If no relay reads the whole window,
 `since` stays where it was, and the next poll asks again (after an hour,
 for the full 30 days) while the gaps continue: every event is still read,
 over several polls, except one a flooded second hides, which stays owed and
-reported. The time of the last poll a relay read in full is kept across a
-restart (the gaps are not), so a restart within the hour looks back two days,
-not the full 30 days; a release forgets it.
+reported. The gaps are not kept across a restart; a poll stamp is: the
+time of the last poll a relay read in full, or the oldest second any relay
+still owes when that is older. A restart within the hour of that stamp looks
+back two days, not the full 30 days, and one with anything owed from before
+the last good poll takes the full 30. The stamp is written when it moves on
+(at most every five minutes) and at once whenever it moves back: something
+older is owed, or the clock was put back. A stamp ahead of the clock (made
+while it ran fast) says nothing and is not kept. A release forgets it.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its

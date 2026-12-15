@@ -594,6 +594,10 @@ pub struct Warden {
     /// The request/grant broker (None until paired with relays). Arc so the
     /// poll orchestrator drives it with the warden lock RELEASED.
     broker: Option<std::sync::Arc<AndroidBroker>>,
+    /// The relay transports under [`Self::relay`] and [`Self::broker`], each
+    /// with its own owed stretches in memory: the kept poll cursor is never
+    /// later than the oldest second either still owes.
+    owing: Vec<std::sync::Arc<dyn charter_sys::relay::RelayTransport + Send + Sync>>,
     /// Verified time-extensions the enactor deposits; the tick drains them
     /// into the ONE enforcing ledger (I13).
     inbox: ExtensionInbox,
@@ -818,6 +822,7 @@ impl Warden {
             pair_token,
             boot_watch,
             broker: None,
+            owing: Vec::new(),
             inbox: std::sync::Arc::new(Mutex::new(Vec::new())),
             installs: std::sync::Arc::new(crate::install::InstallQueue::new(Path::new(base_dir))),
             break_glass: crate::breakglass::BreakGlass::new(Path::new(base_dir)),
@@ -910,6 +915,9 @@ impl Warden {
         {
             // The old link belongs to the old pairing and relay set.
             self.retire_link(std::time::Duration::ZERO, false);
+            // What the old transports still owe goes with them: read again.
+            let floor = self.owing.drain(..).filter_map(|r| r.owed_floor()).min();
+            self.last_ok_poll = self.last_ok_poll.map(|t| floor.map_or(t, |f| f.min(t)));
             // No machine key (M6) means no identity to seal or sign with, so
             // no transport at all: the tick still enforces the cached clauses.
             if let (Some(g), false, Some(sk)) = (
@@ -920,17 +928,27 @@ impl Warden {
                 // The link first: both transports take its sink.
                 self.start_link();
                 let sink = self.link.as_ref().map(|l| l.sink());
-                self.relay =
-                    crate::relay::real_relay(sk, g, self.relays.clone(), &self.base, sink).ok();
-                self.broker = self
-                    .build_broker(Box::new(
-                        charter_sys::relay::RealRelayTransport::default().with_auth_signer(
-                            std::sync::Arc::new(
-                                charter_sys::signer::RealMachineSigner::from_secret(sk),
-                            ),
-                        ),
-                    ))
+                // Built here rather than by `relay::real_relay`, to keep a
+                // handle on what each transport still owes (`owing`).
+                let transport = || {
+                    charter_sys::relay::RealRelayTransport::default().with_auth_signer(
+                        std::sync::Arc::new(charter_sys::signer::RealMachineSigner::from_secret(
+                            sk,
+                        )),
+                    )
+                };
+                let (reader, brokers) = (transport(), transport());
+                self.owing = vec![
+                    std::sync::Arc::new(reader.clone()),
+                    std::sync::Arc::new(brokers.clone()),
+                ];
+                self.relay = crate::relay::BlockingRelay::new(reader, sk, g, self.relays.clone())
+                    .map(|r| {
+                        std::sync::Arc::new(r.with_outbox(&self.base).with_local_sink(sink))
+                            as std::sync::Arc<dyn WardenRelay>
+                    })
                     .ok();
+                self.broker = self.build_broker(Box::new(brokers)).ok();
                 // Nothing to ingest into without a broker.
                 if self.broker.is_none() {
                     self.retire_link(std::time::Duration::ZERO, false);
@@ -1290,6 +1308,7 @@ impl Warden {
         let _ = std::fs::remove_file(poll_cursor_path(&self.base));
         self.relay = None;
         self.broker = None;
+        self.owing.clear();
         // A short grace so the ACK for a release that arrived over the link
         // still goes out; the link then stops (nothing is paired any more).
         self.retire_link(std::time::Duration::from_millis(1500), true);
@@ -3131,6 +3150,7 @@ impl Warden {
             .with_outbox(&self.base)
             .with_local_sink(self.link.as_ref().map(|l| l.sink())),
         ));
+        self.owing = vec![std::sync::Arc::new(mock.clone())];
         self.broker = Some(self.build_broker(Box::new(mock))?);
         Ok(())
     }
@@ -3572,15 +3592,39 @@ impl Warden {
         }
     }
 
-    /// This round's own inbox read: a complete one moves the cursor (kept
-    /// across restarts); an incomplete or failed one leaves it, so the
-    /// window is asked for again.
+    /// The cursor to keep across a restart: the last complete inbox read,
+    /// or the oldest second a relay of either reader still owes when that
+    /// is older (what is owed lives in memory). `None` before a complete
+    /// read, and while the last one is ahead of `now`: made while the clock
+    /// ran fast, it says nothing about what has been read.
+    fn poll_stamp(&self, now: u64) -> Option<u64> {
+        let last = self.last_ok_poll.filter(|&t| t <= now)?;
+        let floor = self.owing.iter().filter_map(|r| r.owed_floor()).min();
+        Some(floor.map_or(last, |f| f.min(last)))
+    }
+
+    /// This round's own inbox read (the broker's comes before it): a
+    /// complete one moves the cursor; an incomplete or failed one leaves
+    /// it, so the window is asked for again. What is kept across a restart
+    /// is [`Self::poll_stamp`], written on every complete read and whenever
+    /// it falls behind the cursor; with no stamp, none is kept.
     fn note_inbox_read(&mut self, now: u64, complete: bool) {
-        if !complete {
-            return;
+        if complete {
+            self.last_ok_poll = Some(now);
+        } else if self.last_ok_poll.is_some_and(|t| t > now) {
+            self.last_ok_poll = None;
         }
-        self.last_ok_poll = Some(now);
-        if let Err(e) = store_poll_cursor(&self.base, now) {
+        let kept = match self.poll_stamp(now) {
+            Some(at) if complete || Some(at) != self.last_ok_poll => {
+                store_poll_cursor(&self.base, at)
+            }
+            Some(_) => return,
+            None => match std::fs::remove_file(poll_cursor_path(&self.base)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                r => r,
+            },
+        };
+        if let Err(e) = kept {
             eprintln!("charter: could not store the poll cursor ({:?})", e.kind());
         }
     }
@@ -8791,6 +8835,8 @@ mod tests {
     struct WindowRelay {
         inner: charter_sys::relay::MockRelayTransport,
         complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// What it reports as still owed (`RelayTransport::owed_floor`).
+        owed: std::sync::Arc<Mutex<Option<u64>>>,
     }
 
     #[async_trait::async_trait]
@@ -8823,6 +8869,9 @@ mod tests {
                 flooded: Vec::new(),
             })
         }
+        fn owed_floor(&self) -> Option<u64> {
+            *self.owed.lock().unwrap()
+        }
     }
 
     /// The poll's `since` moves only past a window read to the end, for the
@@ -8849,6 +8898,7 @@ mod tests {
         w.wire_test_relay(WindowRelay {
             inner: charter_sys::relay::MockRelayTransport::new(),
             complete: complete.clone(),
+            owed: Default::default(),
         })
         .unwrap();
         let lock = Mutex::new(Some(w));
@@ -8894,6 +8944,96 @@ mod tests {
         assert_eq!(
             poll_since(t0 + 30, w2.last_ok_poll),
             t0 + 30 - MAX_JITTER_SECS
+        );
+        drop(w2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A paired warden over a [`WindowRelay`], with its switches.
+    #[allow(clippy::type_complexity)]
+    fn window_warden(
+        base: &Path,
+        t0: u64,
+    ) -> (
+        Mutex<Option<Warden>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<Mutex<Option<u64>>>,
+    ) {
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        w.pair(&uri, t0 - 100).unwrap();
+        let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let owed = std::sync::Arc::new(Mutex::new(None));
+        w.wire_test_relay(WindowRelay {
+            inner: charter_sys::relay::MockRelayTransport::new(),
+            complete: complete.clone(),
+            owed: owed.clone(),
+        })
+        .unwrap();
+        (Mutex::new(Some(w)), complete, owed)
+    }
+
+    /// What a relay still owes lives in memory: the kept cursor is no later
+    /// than its oldest second, written as soon as it falls behind, so a
+    /// restart looks back far enough to ask for it again.
+    #[test]
+    fn the_poll_cursor_kept_is_no_later_than_what_a_relay_still_owes() {
+        use charter_transport::nip59::{poll_since, CLAUSE_WRAP_MAX_AGE_SECS};
+        use std::sync::atomic::Ordering;
+        let base = temp_base(concat!(module_path!(), line!()));
+        let t0 = now_unix_ms() / 1000;
+        let (lock, complete, owed) = window_warden(&base, t0);
+        assert!(poll_once_locked(&lock, t0).polled);
+        assert_eq!(load_poll_cursor(&base), Some(t0));
+
+        // An incomplete round: a relay owes from three days back.
+        complete.store(false, Ordering::SeqCst);
+        *owed.lock().unwrap() = Some(t0 - 3 * 86_400);
+        assert!(poll_once_locked(&lock, t0 + 30).polled);
+        assert_eq!(load_poll_cursor(&base), Some(t0 - 3 * 86_400));
+
+        drop(lock);
+        let w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert_eq!(
+            poll_since(t0 + 60, w2.last_ok_poll),
+            t0 + 60 - CLAUSE_WRAP_MAX_AGE_SECS
+        );
+        drop(w2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A cursor kept while the clock ran fast, the clock put right, polls
+    /// going on, then a restart after the old cursor: it looks back 30 days.
+    #[test]
+    fn a_poll_cursor_kept_ahead_does_not_outlive_the_clock_fix() {
+        use charter_transport::nip59::{poll_since, CLAUSE_WRAP_MAX_AGE_SECS};
+        use std::sync::atomic::Ordering;
+        let base = temp_base(concat!(module_path!(), line!()));
+        let t0 = now_unix_ms() / 1000;
+        let ahead = t0 + 5 * 86_400;
+        let (lock, complete, _) = window_warden(&base, t0);
+        assert!(poll_once_locked(&lock, ahead).polled);
+        assert_eq!(load_poll_cursor(&base), Some(ahead));
+
+        // Put right; the polls since do not read their window in full.
+        complete.store(false, Ordering::SeqCst);
+        assert!(poll_once_locked(&lock, t0 + 60).polled);
+        assert!(poll_once_locked(&lock, t0 + 120).polled);
+        {
+            let g = lock.lock().unwrap();
+            assert_eq!(g.as_ref().unwrap().last_ok_poll, None);
+        }
+        assert_eq!(load_poll_cursor(&base), None);
+
+        drop(lock);
+        let w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert_eq!(
+            poll_since(ahead + 10, w2.last_ok_poll),
+            ahead + 10 - CLAUSE_WRAP_MAX_AGE_SECS
         );
         drop(w2);
         let _ = std::fs::remove_dir_all(&base);

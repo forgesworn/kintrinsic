@@ -1730,6 +1730,18 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         self.state.lock().expect("state lock").last_ok_poll
     }
 
+    /// The stamp to keep across a restart: [`Broker::last_ok_poll`], or the
+    /// oldest second a relay still owes when that is older (what is owed
+    /// lives in memory, so a restart must look back far enough to ask for it
+    /// again). `None` before a complete poll, and while the last one is
+    /// ahead of this clock: a stamp made while the clock ran fast says
+    /// nothing about what has been read, and must not outlive the fix.
+    pub fn poll_stamp(&self) -> Option<u64> {
+        let now = self.now();
+        let last = self.last_ok_poll().filter(|&t| t <= now)?;
+        Some(self.transport.owed_floor().map_or(last, |f| f.min(last)))
+    }
+
     /// Carry a kept [`Broker::last_ok_poll`] over from before a restart, so
     /// a quick restart does not ask for the whole 30 days again. A stamp
     /// ahead of this clock is ignored (the long lookback stands), and so is

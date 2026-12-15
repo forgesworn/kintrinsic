@@ -128,6 +128,15 @@ pub trait RelayTransport: Send + Sync {
             flooded: Vec::new(),
         })
     }
+    /// The oldest second a relay still owes from earlier
+    /// [`Self::query_window`] reads, or `None` when none is owed. What is
+    /// owed lives in memory only, so a warden keeps its poll stamp no later
+    /// than this: a restart then looks back far enough to ask for it again.
+    ///
+    /// Default: `None` (a store with no paging owes nothing).
+    fn owed_floor(&self) -> Option<u64> {
+        None
+    }
     /// Optional: persist nothing — relays are stateless to us.
     fn noop(&self) -> SysResult<()> {
         Ok(())
@@ -1045,7 +1054,8 @@ mod real {
         timeout: Duration,
         auth_signer: Option<std::sync::Arc<dyn crate::signer::MachineSigner>>,
         /// Each relay's outstanding [`Gap`]s per window shape, in memory: a
-        /// restart begins again from the caller's `since`.
+        /// restart begins again from the caller's `since`, which the caller
+        /// keeps no later than [`RelayTransport::owed_floor`].
         gaps: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Owed>>>,
     }
     impl Default for RealRelayTransport {
@@ -1410,6 +1420,15 @@ mod real {
         ) -> Result<WindowRead, RelayIoError> {
             let results = join_all(relays.iter().map(|r| self.window_one(r, &filter))).await;
             fold_window(relays, results)
+        }
+
+        fn owed_floor(&self) -> Option<u64> {
+            self.gaps
+                .lock()
+                .expect("gaps lock")
+                .values()
+                .flat_map(|owed| owed.gaps.iter().map(|g| g.floor))
+                .min()
         }
     }
 
@@ -2345,6 +2364,7 @@ mod real {
                 .is_err());
             let owed = t.gaps.lock().unwrap().get(&gap_key(&url, &first)).cloned();
             let owed = owed.expect("the unreachable relay keeps a gap");
+            assert_eq!(t.owed_floor(), Some(now - 3_600), "and says how far back");
             assert_eq!(
                 owed.gaps,
                 vec![Gap {
