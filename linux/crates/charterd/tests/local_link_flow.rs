@@ -505,7 +505,8 @@ async fn a_release_over_the_link_reaches_the_loop_and_stops_the_poll() {
         )
         .unwrap();
     r.send_expect(
-        &r.wrap(&schedule_clause(&r.guardian, 100, "before"), 1),
+        // Issued after the pairing: the pairing floor refuses older clauses.
+        &r.wrap(&schedule_clause(&r.guardian, NOW - 50, "before"), 1),
         AckResult::Applied,
     )
     .await;
@@ -526,7 +527,7 @@ async fn a_release_over_the_link_reaches_the_loop_and_stops_the_poll() {
 
     // Nothing lands afterwards on either route.
     r.send_expect(
-        &r.wrap(&schedule_clause(&r.guardian, 200, "after"), 3),
+        &r.wrap(&schedule_clause(&r.guardian, NOW - 40, "after"), 3),
         AckResult::Refused,
     )
     .await;

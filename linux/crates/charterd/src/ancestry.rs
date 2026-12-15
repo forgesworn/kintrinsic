@@ -414,7 +414,12 @@ mod exe_ownership_tests {
     #[test]
     fn a_deleted_ward_binary_still_reports_its_true_owner() {
         let _serialised = STAGED_EXEC.lock().unwrap_or_else(|e| e.into_inner());
-        let path = format!("{}/.charter-test-deleted-exe", home());
+        // Unique per run: two checkouts' suites may run at once in one home.
+        let path = format!(
+            "{}/.charter-test-deleted-exe-{}",
+            home(),
+            std::process::id()
+        );
         stage_executable("/bin/sleep", &path);
         let child =
             Reaped(spawn_staged(Command::new(&path).arg("60")).expect("spawn the ward binary"));
