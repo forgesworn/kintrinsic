@@ -928,8 +928,9 @@ impl Warden {
                 // The link first: both transports take its sink.
                 self.start_link();
                 let sink = self.link.as_ref().map(|l| l.sink());
-                // Built here rather than by `relay::real_relay`, to keep a
-                // handle on what each transport still owes (`owing`).
+                // The wss client with compiled-in roots (no OS cert store).
+                // Built here to keep a handle on what each transport still
+                // owes (`owing`).
                 let transport = || {
                     charter_sys::relay::RealRelayTransport::default().with_auth_signer(
                         std::sync::Arc::new(charter_sys::signer::RealMachineSigner::from_secret(

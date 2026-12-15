@@ -305,27 +305,6 @@ impl<R: RelayTransport + Send + Sync + Clone> WardenRelay for BlockingRelay<R> {
     }
 }
 
-/// Build the production relay (feature `real-relay`): the real `wss://` client
-/// with rustls + compiled-in webpki roots — no OS cert store, no Google.
-#[cfg(feature = "real-relay")]
-pub fn real_relay(
-    machine_sk: [u8; 32],
-    guardian: PubKey,
-    relays: Vec<RelayUrl>,
-    base: &std::path::Path,
-    local_sink: Option<Arc<dyn LocalSink>>,
-) -> Result<std::sync::Arc<dyn WardenRelay>, String> {
-    let transport =
-        charter_sys::relay::RealRelayTransport::default().with_auth_signer(std::sync::Arc::new(
-            charter_sys::signer::RealMachineSigner::from_secret(machine_sk),
-        ));
-    Ok(std::sync::Arc::new(
-        BlockingRelay::new(transport, machine_sk, guardian, relays)?
-            .with_outbox(base)
-            .with_local_sink(local_sink),
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // The broker's delivery seam.
 // ---------------------------------------------------------------------------
