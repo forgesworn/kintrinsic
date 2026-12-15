@@ -245,16 +245,7 @@ class WardenController(
         return held
     }
 
-    /** The usage-access app-op, read from the platform. A read that throws is
-     *  read as not held: the strict direction, since it only charges time. */
-    private fun usageAccessAllowed(): Boolean = runCatching {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
-        appOps.unsafeCheckOpNoThrow(
-            android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-            android.os.Process.myUid(),
-            context.packageName,
-        ) == android.app.AppOpsManager.MODE_ALLOWED
-    }.getOrDefault(false)
+    private fun usageAccessAllowed(): Boolean = usageAccessHeldNow(context)
 
     /**
      * Hand the warden the platform boot counter so it can tally the boots it
@@ -1378,6 +1369,33 @@ internal fun shadeRaiseWanted(
 
 /** See [shadeRaiseWanted]. */
 internal const val RAISE_GRACE_MS = 2_000L
+
+/** The usage-access app-op, read from the platform (see [usageAccessHeld]). A
+ *  read that throws is read as not held: the strict direction, since it only
+ *  charges time. */
+internal fun usageAccessHeldNow(context: Context): Boolean = runCatching {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+    val mode = appOps.unsafeCheckOpNoThrow(
+        android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+        android.os.Process.myUid(),
+        context.packageName,
+    )
+    usageAccessHeld(mode) {
+        context.checkSelfPermission(android.Manifest.permission.PACKAGE_USAGE_STATS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+}.getOrDefault(false)
+
+/**
+ * Whether an app-op [mode] grants usage access. `MODE_DEFAULT` means "fall back
+ * to the permission", so it is held exactly when [permissionGranted] says so
+ * (asked only then).
+ */
+internal fun usageAccessHeld(mode: Int, permissionGranted: () -> Boolean): Boolean = when (mode) {
+    android.app.AppOpsManager.MODE_ALLOWED -> true
+    android.app.AppOpsManager.MODE_DEFAULT -> permissionGranted()
+    else -> false
+}
 
 /**
  * Whether the baseline must be cleared this tick: no charter to apply it for
