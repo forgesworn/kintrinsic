@@ -323,6 +323,52 @@ describe("rule editors as pages", () => {
       });
     });
 
+    // A family that never chose has the emergency call button on here, but a
+    // phone on an older Kintrinsic reads a lifeline without the flag as off.
+    describe("the emergency call button on phones not yet sent it", () => {
+      const withPhone = (stated?: boolean): Child => ({
+        ...SAM,
+        devices: [
+          ...SAM.devices,
+          {
+            id: "d2",
+            label: "Sam's phone",
+            platform: "android",
+            pairing: "paired",
+            devicePubkey: "b".repeat(64),
+            ...(stated ? { lifelineStated: true } : {}),
+          },
+        ],
+        policies: [{ ...SAM.policies[0], lifeline: { numbers: [{ label: "Mum", number: "07700900000" }] } }],
+      });
+
+      it("says the phone may not show it yet and sends the lifeline from a button", async () => {
+        const c = withPhone();
+        mount(<RuleEditor childId="c1" section="lifeline" />, [c]);
+        expect(text()).toContain("Sam's phone may not show the emergency call button yet");
+        await click(button("Send it now"));
+        expect(spies.savePolicy).toHaveBeenCalledTimes(1);
+        const sent = payloadAt(c.policies[0]);
+        expect(sent.lifeline.numbers).toEqual([{ label: "Mum", number: "07700900000" }]);
+        expect(sent.lifeline.emergencyServices).toBe(true);
+        expect(sent.schedule).toBeUndefined();
+      });
+
+      it("says nothing once the phone was sent a lifeline that states it", () => {
+        mount(<RuleEditor childId="c1" section="lifeline" />, [withPhone(true)]);
+        expect(text()).not.toContain("may not show the emergency call button");
+      });
+
+      it("the Rules row says the same", () => {
+        mount(<ChildRules child={withPhone()} />, [withPhone()]);
+        expect(text()).toContain("emergency services (may not show on Sam's phone yet)");
+        act(() => root.unmount());
+        root = createRoot(container);
+        mount(<ChildRules child={withPhone(true)} />, [withPhone(true)]);
+        expect(text()).not.toContain("may not show");
+      });
+    });
+
     it("Save for websites calls savePolicy once with the web draft", async () => {
       mount(<RuleEditor childId="c1" section="web" />);
       await click(byLabel("Filter websites")!);

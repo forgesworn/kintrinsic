@@ -35,6 +35,7 @@ export function ChildRules({ child }: { child: Child }) {
   const summaries = ruleSummaries(
     devicePolicy ?? { id: "", scope: { kind: "device" } },
     Math.floor(Date.now() / 1000),
+    child,
   );
 
   return (

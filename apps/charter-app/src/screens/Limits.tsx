@@ -8,7 +8,7 @@ import {
   type AppSection,
 } from "../domain/deviceApps";
 import { deviceSetLimits } from "../domain/standing";
-import { emergencyCallOn } from "../domain/emergencyCall";
+import { emergencyButtonUnsure, emergencyCallOn, lifelineSendable } from "../domain/emergencyCall";
 import { devicesWithoutScreenLock, NO_SCREEN_LOCK_WARNING } from "../domain/screenLock";
 import { LEARNING_CATALOGUE } from "../data/learning_catalogue";
 import { normalizeWebDomain } from "../domain/webDomain";
@@ -474,12 +474,23 @@ export function namedTimesSummary(groups: NamedGroup[]): string {
   return bits.join(", ");
 }
 
-export function lifelineSummary(l: Lifeline): string {
+export function lifelineSummary(
+  l: Lifeline,
+  /** Phones that may not show the emergency call button yet (see
+   *  `emergencyButtonUnsure`). */
+  notYetOn: string[] = [],
+): string {
   const n = l.numbers.filter((x) => x.label.trim() && x.number.trim()).length;
   const bits: string[] = [
     n === 0 ? "No numbers set" : `${n} number${n === 1 ? "" : "s"}`,
   ];
-  if (emergencyCallOn(l)) bits.push("emergency services");
+  if (emergencyCallOn(l)) {
+    bits.push(
+      notYetOn.length
+        ? `emergency services (may not show on ${notYetOn.join(" or ")} yet)`
+        : "emergency services",
+    );
+  }
   // Absent means ON, matching the device (`BreakGlassCfg::safety_net`) — a
   // summary that read "off" for a ward who has never opened this section would
   // be the screen lying about the one thing that gets them out of a lock.
@@ -3610,6 +3621,38 @@ export function DeviceLimits({
     saving,
   };
 
+  // Phones that may not show the emergency call button although it is on.
+  const lifelineUnsure = emergencyButtonUnsure(child, policy.lifeline);
+  const [lifelineSending, setLifelineSending] = useState(false);
+  const [lifelineSendNote, setLifelineSendNote] = useState<string | null>(null);
+  /** Send the saved lifeline as it is, which states the button. */
+  async function sendLifeline() {
+    setLifelineSending(true);
+    setLifelineSendNote(null);
+    try {
+      const delivery = await savePolicy(child.id, policy.id, (latest) => {
+        const l = latest?.lifeline && buildLifeline(latest.lifeline);
+        return {
+          lifeline: l && { ...l, numbers: l.numbers.filter((n) => n.label.trim() && n.number.trim()) },
+        };
+      });
+      if (delivery.outcome === "cancelled") return;
+      if (delivery.outcome !== "sent") {
+        setLifelineSendNote(
+          delivery.outcome === "undelivered"
+            ? delivery.why === "no-signer"
+              ? "Not sent: turn on parent approval to send it."
+              : "Not sent: their phone isn’t set up in this app yet."
+            : queuedSaveWarning(delivery),
+        );
+      }
+    } catch (e) {
+      setLifelineSendNote(e instanceof Error && e.message ? `Couldn’t send it: ${e.message}` : "Couldn’t send it.");
+    } finally {
+      if (mounted.current) setLifelineSending(false);
+    }
+  }
+
   async function save(leaveWhenDone = true) {
     if (scheduleError) {
       setSaveError(scheduleError);
@@ -4026,6 +4069,30 @@ export function DeviceLimits({
       id: "lifeline",
       body: (
         <>
+          {lifelineUnsure.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <Banner tone="warn">
+                <div>
+                  {lifelineUnsure.map((d) => d.label).join(" and ")} may not show the emergency call
+                  button yet: a phone on an older Kintrinsic shows it only once it has been sent a
+                  lifeline that says so.
+                  {!lifelineSendable(policy.lifeline)
+                    ? " A lifeline is only sent with a number: add one here and save, or update Kintrinsic on the phone."
+                    : lifelineDirty
+                      ? " Saving here sends it."
+                      : ""}
+                </div>
+                {lifelineSendable(policy.lifeline) && !lifelineDirty && (
+                  <div style={{ marginTop: 8 }}>
+                    <Button variant="secondary" disabled={lifelineSending} onClick={() => void sendLifeline()}>
+                      {lifelineSending ? "Sending…" : "Send it now"}
+                    </Button>
+                  </div>
+                )}
+                {lifelineSendNote && <div style={{ marginTop: 8 }}>{lifelineSendNote}</div>}
+              </Banner>
+            </div>
+          )}
           <LifelineEditor
             lifeline={draftLifeline}
             onChange={setDraftLifeline}

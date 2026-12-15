@@ -147,6 +147,30 @@ describe("overlapping rule saves for one child", () => {
     expect(policy("p1").deviceOverrides).toEqual({ d1: { apps: appsOverride } });
   });
 
+  // A phone on an older Kintrinsic shows the emergency call button only once
+  // it has a lifeline that states it: a sent lifeline is recorded per device.
+  it("records a sent lifeline on each device it went to, and nothing for other saves", async () => {
+    let p!: Promise<unknown>;
+    act(() => {
+      p = api.savePolicy("c1", "p1", { budget: NEW_BUDGET });
+    });
+    await flush();
+    await act(async () => {
+      fake.calls[0].resolve();
+      await p;
+    });
+    expect(api.state.children[0].devices[0].lifelineStated).toBeUndefined();
+    act(() => {
+      p = api.savePolicy("c1", "p1", { lifeline: { numbers: [{ label: "Mum", number: "07700900000" }] } });
+    });
+    await flush();
+    await act(async () => {
+      fake.calls[1].resolve();
+      await p;
+    });
+    expect(api.state.children[0].devices[0].lifelineStated).toBe(true);
+  });
+
   it("schedule and budget saves sign the other dimension as the earlier save left it", async () => {
     act(() => {
       void api.setSchedule("c1", "p1", NEW_SCHEDULE);

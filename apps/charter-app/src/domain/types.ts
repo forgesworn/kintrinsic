@@ -447,6 +447,12 @@ export interface Device {
    * says what to finish once a retry gets through.
    */
   releasePending?: { action: "unpair" | "remove" | "remove-child"; error: string; at: number };
+  /**
+   * A lifeline that states the emergency call button (on or off) was sent to
+   * this key. Until then an older Kintrinsic on it, which reads a lifeline
+   * without the flag as the button off, may not show it. Dropped with the key.
+   */
+  lifelineStated?: boolean;
 }
 
 /** The last screen-lock reset sent to a device — see `Device.screenLockReset`. */
