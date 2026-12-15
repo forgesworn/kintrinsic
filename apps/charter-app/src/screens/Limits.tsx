@@ -4076,7 +4076,9 @@ function SingledOutApps({
                   {p.scope.kind === "app" ? p.scope.label : "App"}
                 </span>
                 <br />
-                <span className="row-sub">{appRuleSummary(p)}</span>
+                <span className="row-sub" style={p.removalPending ? { color: "var(--warn, #9a6516)" } : undefined}>
+                  {p.removalPending ? "Removal not sent yet: their device still has these rules" : appRuleSummary(p)}
+                </span>
               </span>
               <span className="row-chevron" aria-hidden="true">
                 ›
@@ -4293,6 +4295,15 @@ export function AppRuleEditor({
         </div>
       )}
 
+      {policy.removalPending && !saveError && (
+        <div style={{ marginTop: 14 }}>
+          <Banner tone="warn">
+            Removal not sent yet: their device still has these rules.{" "}
+            {policy.removalPending.error}
+          </Banner>
+        </div>
+      )}
+
       <div style={{ marginTop: 20 }}>
         <Button
           variant="danger"
@@ -4301,14 +4312,14 @@ export function AppRuleEditor({
           disabled={saving}
           onClick={() => void remove()}
         >
-          Remove {label}
+          {policy.removalPending ? `Try again to remove ${label}` : `Remove ${label}`}
         </Button>
       </div>
 
       <RuleSaveBar
         dirty={dirty}
         saving={saving}
-        blocked={scheduleError != null}
+        blocked={scheduleError != null || !!policy.removalPending}
         onSave={() => void save()}
         onCancel={leave}
         note={

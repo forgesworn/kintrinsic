@@ -367,6 +367,7 @@ type Action =
   | { type: "PATCH_POLICY"; childId: string; policyId: string; scope: Policy["scope"]; patch: Partial<Policy> }
   | { type: "ADD_POLICY"; childId: string; policy: Policy }
   | { type: "REMOVE_POLICY"; childId: string; policyId: string }
+  | { type: "SET_POLICY_REMOVAL_PENDING"; childId: string; policyId: string; pending: Policy["removalPending"] }
   | { type: "ADD_REQUEST"; request: ChildRequest }
   | { type: "SET_REQUEST_STATUS"; id: string; status: ChildRequest["status"] }
   | { type: "SET_REQUEST_CHOSEN_MINUTES"; id: string; minutes: number }
@@ -587,6 +588,23 @@ export function reducer(state: CharterState, action: Action): CharterState {
           return upsertPolicy(c, { ...(cur ?? { id: action.policyId, scope: action.scope }), ...action.patch });
         }),
       };
+    case "SET_POLICY_REMOVAL_PENDING":
+      return {
+        ...state,
+        children: state.children.map((c) =>
+          c.id === action.childId
+            ? {
+                ...c,
+                policies: c.policies.map((p) => {
+                  if (p.id !== action.policyId) return p;
+                  const { removalPending: _old, ...rest } = p;
+                  void _old;
+                  return action.pending ? { ...rest, removalPending: action.pending } : rest;
+                }),
+              }
+            : c,
+        ),
+      };
     case "REMOVE_POLICY":
       return {
         ...state,
@@ -750,9 +768,10 @@ export interface CharterContextValue {
   ) => Device | undefined;
   /** Re-pair using the stored real key; undefined = no real key to reuse. */
   reconnectDevice: (childId: string, deviceId: string) => Device | undefined;
-  /** Send every standing rule of the child again, under one confirmation;
-   *  `to` names the device for the sheet and the log. */
-  resendRules: (childId: string, to: string) => Promise<ResendOutcome>;
+  /** Send every standing rule of the child again, under one confirmation,
+   *  to the one device `machine` only; `to` names it for the sheet and the
+   *  log. */
+  resendRules: (childId: string, machine: string, to: string) => Promise<ResendOutcome>;
   /**
    * Adopt a phone we have heard from but never recorded — the far side of a
    * split-brain pairing. Undefined if the key is malformed or already claimed.
@@ -2700,17 +2719,19 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   );
 
   // Send a child's standing rules again, every policy under ONE
-  // confirmation. A newly paired device was never a target of any earlier
-  // save, so it has no clause until this runs. Logged either way.
+  // confirmation, to the one device asked for. A newly paired device was
+  // never a target of any earlier save, so it has no clause until this runs;
+  // the child's other devices are left alone, since they may hold rules newer
+  // than this phone's copy. Logged either way.
   const resendRules = useCallback(
-    (childId: string, to: string): Promise<ResendOutcome> =>
+    (childId: string, machine: string, to: string): Promise<ResendOutcome> =>
       inChildQueue(childId, async () => {
         const child = stateRef.current.children.find((c) => c.id === childId);
         const policies = child?.policies ?? [];
         if (!child || policies.length === 0) return { outcome: "nothing" };
         const blocked = clauseDeliveryPrecheck(
           signer.current!.status().connected,
-          resolveChild(childId)?.devices.length ?? 0,
+          resolveChild(childId)?.devices.some((d) => d.pubkey === machine) ? 1 : 0,
         );
         const retry = `use “Send rules again” on ${to} to retry`;
         if (blocked) {
@@ -2720,7 +2741,12 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         }
         let results: Array<{ ok: true; wraps?: string[] } | { error: unknown }>;
         try {
-          results = await signer.current!.signClauses(childId, policies, `Send ${child.name}'s rules to ${to}`);
+          results = await signer.current!.signClauses(
+            childId,
+            policies,
+            `Send ${child.name}'s rules to ${to} only`,
+            machine,
+          );
         } catch (err) {
           if (err instanceof SignerCancelled) {
             const message = `Their rules were not sent to ${to} — ${retry}`;
@@ -2757,7 +2783,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     const ready = readyResends(pendingResends.current, state.children);
     if (ready.length === 0) return;
     pendingResends.current = pendingResends.current.filter((p) => !ready.includes(p));
-    for (const p of ready) void resendRules(p.childId, p.label ?? "the new phone");
+    for (const p of ready) void resendRules(p.childId, p.machine, p.label ?? "the new phone");
   }, [state.children, resendRules]);
 
   const setSchedule = useCallback(
@@ -3001,21 +3027,44 @@ export function CharterProvider({ children }: { children: ReactNode }) {
 
   // Removing an app rule tells the device: the remaining set (empty when
   // this was the last) is signed and sent first, and only then is the row
-  // dropped. Cancelled changes nothing; a failure throws, as a save does.
+  // dropped. Cancelled changes nothing. Like a release, a removal that did
+  // not reach every device keeps the row, marked removal pending with a
+  // retry, and throws so the editor says why.
   const removePolicy = useCallback(
     (childId: string, policyId: string): Promise<ClauseDelivery | void> =>
       inChildQueue(childId, async () => {
         const child = stateRef.current.children.find((c) => c.id === childId);
         const policy = child?.policies.find((p) => p.id === policyId);
         if (!policy) return;
-        if (policy.scope.kind !== "app") {
-          dispatch({ type: "REMOVE_POLICY", childId, policyId });
-          addActivity(childId, "rule-changed", "You removed a rule");
-          return;
-        }
+        // Only an app rule is a row of its own; a device's rules are changed
+        // by saving them, which sends.
+        if (policy.scope.kind !== "app") throw new Error("Only app rules can be removed here.");
         const label = policy.scope.label;
-        const delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
+        const notSent = (error: string) => {
+          dispatchNow({ type: "SET_POLICY_REMOVAL_PENDING", childId, policyId, pending: { error, at: Date.now() } });
+          addActivity(childId, "rule-changed", `Removing controls for ${label} has not reached their device: ${error}`);
+          return new Error(`Their device still has these rules. ${error}`);
+        };
+        let delivery: ClauseDelivery;
+        try {
+          delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
+        } catch (e) {
+          throw notSent(e instanceof Error && e.message ? e.message : "Couldn't send it.");
+        }
         if (delivery.outcome === "cancelled") return delivery;
+        // No signer while devices are paired: nothing told them.
+        if (
+          delivery.outcome === "undelivered" &&
+          delivery.why === "no-signer" &&
+          (resolveChild(childId)?.devices.length ?? 0) > 0
+        ) {
+          throw notSent("Turn on parent approval, then try again.");
+        }
+        // Held for the home network is on its way; a device it did not get
+        // to keeps enforcing the rule.
+        if (delivery.outcome === "queued" && (delivery.failed?.length ?? 0) > 0) {
+          throw notSent(delivery.failed!.join(" "));
+        }
         dispatchNow({ type: "REMOVE_POLICY", childId, policyId });
         addActivity(
           childId,
@@ -3026,7 +3075,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         );
         return delivery;
       }),
-    [addActivity, deliverIfConnected, inChildQueue, dispatchNow],
+    [addActivity, deliverIfConnected, inChildQueue, dispatchNow, resolveChild],
   );
 
   // --- Signed parent decisions -----------------------------------------

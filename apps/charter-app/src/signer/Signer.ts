@@ -219,11 +219,17 @@ export interface Signer {
   signAppRulesWithout(childId: string, policyId: string, label: string): Promise<SignOutcome>;
 
   /**
-   * Send several of a child's policies under ONE confirmation, each reported
-   * on its own (`error` when that one did not go). Throws `SignerCancelled`
-   * when the guardian cancels.
+   * Send several of a child's policies under ONE confirmation to the one
+   * device `machine` only, each reported on its own (`error` when that one
+   * did not go), app rules as one whole set, empty when there are none.
+   * Throws `SignerCancelled` when the guardian cancels.
    */
-  signClauses(childId: string, policies: Policy[], detail: string): Promise<Array<SignOutcome | { error: unknown }>>;
+  signClauses(
+    childId: string,
+    policies: Policy[],
+    detail: string,
+    machine: string,
+  ): Promise<Array<SignOutcome | { error: unknown }>>;
 
   /**
    * Publish each device its consolidated cross-device usage view

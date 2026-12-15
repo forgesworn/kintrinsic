@@ -330,6 +330,12 @@ export interface Lifeline {
 export interface Policy {
   id: string;
   scope: Scope;
+  /**
+   * App scope only: the guardian removed this rule but the device has not
+   * taken the set without it yet. The row stays, with a retry, and no set
+   * this phone signs includes it any more.
+   */
+  removalPending?: { error: string; at: number };
   schedule?: Schedule;
   budget?: Budget;
   web?: WebPolicy;

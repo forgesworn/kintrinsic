@@ -27,6 +27,7 @@ import { resetGuardianKeyCacheForTests } from "../signer/guardianKey";
 
 const guardianSk = generateSecretKey();
 const PHONE = getPublicKey(generateSecretKey());
+const TABLET = getPublicKey(generateSecretKey());
 let api: ReturnType<typeof useCharter>;
 
 function seeded(): CharterState {
@@ -99,7 +100,7 @@ describe("rules for a newly paired device", () => {
       api.confirmPairing("c1", d, PHONE);
     });
     await flush();
-    expect(api.pendingSignature?.detail).toBe("Send Sam's rules to Phone");
+    expect(api.pendingSignature?.detail).toBe("Send Sam's rules to Phone only");
     await act(async () => api.resolveSignature(true));
     await flush();
     expect(api.pendingSignature).toBeNull();
@@ -131,7 +132,7 @@ describe("rules for a newly paired device", () => {
     relay.sent = [];
     let done!: Promise<unknown>;
     act(() => {
-      done = api.resendRules("c1", "Phone");
+      done = api.resendRules("c1", PHONE, "Phone");
     });
     await flush();
     await act(async () => {
@@ -140,5 +141,41 @@ describe("rules for a newly paired device", () => {
     });
     expect(await done).toEqual({ outcome: "sent", message: "Their rules went to Phone" });
     expect(relay.sent.length).toBeGreaterThanOrEqual(2);
+  });
+
+  // A resend lays this phone's copy of the rules over what a device holds, so
+  // it must go only to the device being paired or chosen: the child's other
+  // devices may already hold newer rules.
+  it("pairing a second device, and 'Send rules again', send to that one device only", async () => {
+    act(() => {
+      const d = api.addDevice("c1", "Phone", "android");
+      api.confirmPairing("c1", d, PHONE);
+    });
+    await flush();
+    await act(async () => api.resolveSignature(true));
+    await flush();
+    relay.sent = [];
+    act(() => {
+      const d = api.addDevice("c1", "Tablet", "android");
+      api.confirmPairing("c1", d, TABLET);
+    });
+    await flush();
+    await act(async () => api.resolveSignature(true));
+    await flush();
+    expect(relay.sent.length).toBeGreaterThanOrEqual(2);
+    expect(relay.sent.every((p) => p === TABLET)).toBe(true);
+
+    relay.sent = [];
+    let done!: Promise<unknown>;
+    act(() => {
+      done = api.resendRules("c1", PHONE, "Phone");
+    });
+    await flush();
+    await act(async () => {
+      api.resolveSignature(true);
+      await done;
+    });
+    expect(relay.sent.length).toBeGreaterThanOrEqual(2);
+    expect(relay.sent.every((p) => p === PHONE)).toBe(true);
   });
 });

@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { generateSecretKey, getPublicKey, nip19, type NostrEvent } from "nostr-tools";
 
-const relay = vi.hoisted(() => ({ sent: [] as NostrEvent[] }));
+const relay = vi.hoisted(() => ({ sent: [] as NostrEvent[], fail: false }));
 vi.mock("nostr-tools", async (importOriginal) => {
   const real = await importOriginal<typeof import("nostr-tools")>();
   class FakePool {
@@ -13,6 +13,7 @@ vi.mock("nostr-tools", async (importOriginal) => {
       return [];
     }
     publish(_relays: string[], event: NostrEvent): Promise<string>[] {
+      if (relay.fail) return [Promise.reject(new Error("relay down"))];
       relay.sent.push(event);
       return [Promise.resolve("ok")];
     }
@@ -71,6 +72,7 @@ describe("removing an app rule", () => {
     localStorage.setItem("charter.guardian.key.v1", nip19.nsecEncode(guardianSk));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded()));
     relay.sent = [];
+    relay.fail = false;
     container = document.createElement("div");
     document.body.appendChild(container);
     act(() => {
@@ -124,5 +126,50 @@ describe("removing an app rule", () => {
     expect(relay.sent).toEqual([]);
     expect(api.state.children[0].policies).toHaveLength(1);
     expect(api.state.activity).toEqual([]);
+  });
+
+  // Like a release: a removal that never reached the device keeps the row,
+  // marked and saved, until a retry gets there.
+  it("a removal that could not be sent keeps the row, marked, until a retry goes", async () => {
+    relay.fail = true;
+    let err: unknown;
+    let done!: Promise<unknown>;
+    act(() => {
+      done = api.removePolicy("c1", "pa1").catch((e) => (err = e));
+    });
+    await flush();
+    await act(async () => {
+      api.resolveSignature(true);
+      await done;
+    });
+    await flush(1000);
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err)).toContain("still has these rules");
+    const kept = api.state.children[0].policies;
+    expect(kept).toHaveLength(1);
+    expect(kept[0].removalPending?.error).toBeTruthy();
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY)!) as CharterState;
+    expect(saved.children[0].policies[0].removalPending).toBeTruthy();
+
+    // A resend carries the set without it: an empty apprules clause.
+    relay.fail = false;
+    let resent!: Promise<unknown>;
+    act(() => {
+      resent = api.resendRules("c1", PHONE, "Phone");
+    });
+    await flush();
+    await act(async () => {
+      api.resolveSignature(true);
+      await resent;
+    });
+    const rules = relay.sent
+      .map((e) => unwrapClause(e, phoneSk, getPublicKey(guardianSk)))
+      .filter((u) => u.valid && u.payload.kind === "apprules");
+    expect(rules).toHaveLength(1);
+    expect(rules[0].valid && (rules[0].payload.body as GrantAppRules).rules).toEqual([]);
+
+    relay.sent = [];
+    expect(await removeAnswering(true)).toMatchObject({ outcome: "sent" });
+    expect(api.state.children[0].policies).toEqual([]);
   });
 });

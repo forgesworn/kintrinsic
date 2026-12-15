@@ -290,6 +290,20 @@ describe("rule editors as pages", () => {
       expect(text()).toContain("Couldn’t remove Roblox: Couldn't reach any relay.");
     });
 
+    it("a removal not sent yet says so, offers Try again, and blocks saving the rule", async () => {
+      const pending: Child = {
+        ...SAM,
+        policies: SAM.policies.map((p) =>
+          p.id === "app1" ? { ...p, removalPending: { error: "Couldn't reach any relay.", at: 1 } } : p,
+        ),
+      };
+      window.location.hash = "/ward/c1/rule/app/app1";
+      mount(<AppRulePage childId="c1" policyId="app1" />, [pending]);
+      expect(text()).toContain("Removal not sent yet: their device still has these rules.");
+      await click(button("Try again to remove Roblox"));
+      expect(spies.removePolicy).toHaveBeenCalledWith("c1", "app1");
+    });
+
     it("Remove calls removePolicy and leaves", async () => {
       window.location.hash = "/ward/c1/rule/app/app1";
       mount(<AppRulePage childId="c1" policyId="app1" />);

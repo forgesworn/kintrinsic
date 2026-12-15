@@ -499,7 +499,8 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
     setResending(true);
     setResendNote(null);
     try {
-      const r = await resendRules(child.id, device.label);
+      if (!device.devicePubkey) return;
+      const r = await resendRules(child.id, device.devicePubkey, device.label);
       setResendNote(r.outcome === "nothing" ? `${child.name} has no rules to send yet.` : r.message);
     } catch (e) {
       setResendNote(e instanceof Error ? e.message : "Couldn't send their rules.");
@@ -672,7 +673,7 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
           {rulesMissingOnDevice(child, device, status) && (
             <div className="card-sub" style={WARN} role="alert">
               {device.label} says it has no rules from you, but {child.name} has rules here. Use
-              “Send rules again” below.
+              “Send rules again to this device” below.
             </div>
           )}
           {healthNotes.length > 0 && healthStale && (
@@ -782,7 +783,7 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
               aria-label={`Send rules again to ${device.label}`}
               onClick={() => void sendRulesAgain()}
             >
-              {resending ? "Sending…" : "Send rules again"}
+              {resending ? "Sending…" : "Send rules again to this device"}
             </Button>
             {resendNote && (
               <p className="card-sub" aria-live="polite" style={{ margin: "8px 0" }}>

@@ -193,7 +193,8 @@ describe("child administration", () => {
       render(<DevicePage childId="c1" deviceId="d1" />, s);
       expect(container.textContent).toContain("says it has no rules from you");
       await clickAndSettle("Send rules again to Sam's laptop");
-      expect(s.resendRules).toHaveBeenCalledWith("c1", "Sam's laptop");
+      expect(s.resendRules).toHaveBeenCalledWith("c1", KEY, "Sam's laptop");
+      expect(container.textContent).toContain("Send rules again to this device");
       expect(container.textContent).toContain("Their rules went to Sam's laptop");
     });
 
