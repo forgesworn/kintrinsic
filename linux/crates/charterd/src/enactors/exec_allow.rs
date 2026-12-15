@@ -322,9 +322,72 @@ pub async fn plan_exec_allow<S: ApprovedExecStore>(
     Ok((params, req.source_path))
 }
 
+/// Outstanding requests a caller may have before an `exec.allow` is refused
+/// without hashing anything: the broker's own per-caller cap, checked first
+/// so a flood is turned away before it costs a read of the file.
+pub const EXEC_PRECHECK_MAX_PENDING: usize = 8;
+
+/// Whether a caller with `outstanding` unanswered requests is refused up
+/// front.
+pub fn too_many_pending(outstanding: usize) -> bool {
+    outstanding >= EXEC_PRECHECK_MAX_PENDING
+}
+
+/// One `exec.allow` inspection per caller uid at a time: hashing reads up to
+/// the whole file, so concurrent calls from one ward must not multiply it.
+#[derive(Default, Clone)]
+pub struct InspectGate {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+}
+
+/// Held while a caller's inspection runs; frees the slot on drop.
+pub struct InspectPass {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+    uid: u32,
+}
+
+impl InspectGate {
+    /// The caller's slot, or `None` if one of their inspections is running.
+    pub fn try_enter(&self, uid: u32) -> Option<InspectPass> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.insert(uid).then(|| InspectPass {
+            busy: std::sync::Arc::clone(&self.busy),
+            uid,
+        })
+    }
+}
+
+impl Drop for InspectPass {
+    fn drop(&mut self) {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.uid);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_inspection_per_caller_at_a_time() {
+        let gate = InspectGate::default();
+        let pass = gate.try_enter(1001).expect("first is let in");
+        assert!(gate.try_enter(1001).is_none(), "a second waits its turn");
+        assert!(
+            gate.try_enter(1002).is_some(),
+            "another caller is not held up"
+        );
+        drop(pass);
+        assert!(gate.try_enter(1001).is_some(), "freed on drop");
+    }
+
+    #[test]
+    fn a_caller_at_the_pending_cap_is_refused_before_hashing() {
+        assert!(!too_many_pending(EXEC_PRECHECK_MAX_PENDING - 1));
+        assert!(too_many_pending(EXEC_PRECHECK_MAX_PENDING));
+    }
 
     #[test]
     fn name_from_path_is_sanitized() {

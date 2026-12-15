@@ -200,6 +200,8 @@ pub struct CharterInterface {
     subject_hex: Option<String>,
     /// `limits.d`, where each child's account is bound to a subject.
     limits_dir: String,
+    /// One `exec.allow` inspection per caller at a time.
+    inspecting: crate::enactors::exec_allow::InspectGate,
 }
 
 impl CharterInterface {
@@ -366,17 +368,43 @@ impl CharterInterface {
             let managed_root = home_for_uid(&passwd, uid).ok_or_else(|| {
                 zbus::fdo::Error::Failed("no home directory for the requesting user".into())
             })?;
-            // Guard + inspect. A rejection (confused-deputy / unreadable / not a
-            // regular file / bad hash) fails the call — no broken request is
-            // published.
-            let (params, path) = plan_exec_allow(
-                &params,
-                uid,
-                &RealApprovedExecStore::default(),
-                &managed_root,
-                &RealProbeExec,
-            )
+            // Cheap refusals first: a caller already at the broker's pending
+            // cap, or with an inspection still running, is turned away before
+            // anything is read. Hashing can read the whole file.
+            let outstanding = broker
+                .list_for(uid, usize::MAX)
+                .iter()
+                .filter(|r| !r.state.is_terminal())
+                .count();
+            if crate::enactors::exec_allow::too_many_pending(outstanding) {
+                return Err(zbus::fdo::Error::Failed(
+                    "too many requests waiting for your guardian — wait for an answer or try \
+                     again later"
+                        .into(),
+                ));
+            }
+            let pass = self.inspecting.try_enter(uid).ok_or_else(|| {
+                zbus::fdo::Error::Failed(
+                    "still checking your last program — try again in a moment".into(),
+                )
+            })?;
+            // Guard + inspect, on the blocking pool so a large file never
+            // starves the async workers the enforcement loop runs on. A
+            // rejection (confused-deputy / unreadable / not a regular file /
+            // bad hash) fails the call — no broken request is published.
+            let handle = tokio::runtime::Handle::current();
+            let (params, path) = tokio::task::spawn_blocking(move || {
+                let _pass = pass;
+                handle.block_on(plan_exec_allow(
+                    &params,
+                    uid,
+                    &RealApprovedExecStore::default(),
+                    &managed_root,
+                    &RealProbeExec,
+                ))
+            })
             .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
             (params, Some(path))
         } else {
@@ -524,6 +552,7 @@ pub async fn serve(
         snapshots,
         subject_hex,
         limits_dir,
+        inspecting: Default::default(),
     };
     zbus::connection::Builder::system()?
         .name(BUS_NAME)?
