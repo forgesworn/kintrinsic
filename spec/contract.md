@@ -1789,8 +1789,12 @@ interface RequestPayload { v: 1; op: 'install.flatpak'|'exec.allow'|'time.extend
 // GRANT (31112, guardian → machine, inner event signed by the pinned guardian)
 interface GrantPayload   { v: 1; op: …; reqId: Hex32; nonce: Hex32; decision: 'allow'|'deny';
   ts: number; exp: number /* exp > ts; device accepts within ±300s skew */; params: OpParams; }
-// CLAUSE (31113, guardian → machine, inner event signed) — body is GrantSchedule | GrantBudget
-interface ClausePayload  { kind: 'schedule'|'budget'; subject?: Hex32 /* the child this clause targets (== Signet dependantId); absent = the pairing's sole subject_pubkey, back-compat */; issuedAt: number; body: object; }
+// CLAUSE (31113, guardian → machine, inner event signed) — body is the kind's shape (Clause data shapes, above)
+interface ClausePayload  { v: 1 /* required; any other value refuses the clause */;
+  kind: 'schedule'|'budget'|'content'|'apps'|'learning'|'apprules'|'tethering'|'update'|'lifeline'|
+        'buckets'|'maintenance'|'gift'|'standdown'|'listening'|'alwaysavailable'|'debugging'|'times'|'connections';
+  subject?: Hex32 /* the child this clause targets (== Signet dependantId); absent = the pairing's sole subject_pubkey, back-compat */;
+  issuedAt: number; body: object; }
 ```
 
 The GRANT echoes the request's `reqId`+`nonce` verbatim and (for install/exec)
