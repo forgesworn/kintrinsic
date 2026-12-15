@@ -96,6 +96,27 @@ ALLOWED_TREES=(/usr /etc /opt /snap /var/lib/flatpak /var/lib/charter/approved)
 SEED_FORBIDDEN=(/home /root /media /mnt /run/media /run/user /tmp /var/tmp /dev/shm)
 # Denied to wards on purpose by the template (not a self-test failure).
 INTENDED_DENY=(/usr/bin/fusermount3 /usr/bin/fusermount /usr/bin/aa-exec)
+# The programs a ward's desktop session cannot start, or show the lock,
+# without. Each is checked only where it lies on a root-owned path. After a
+# refresh, a refusal of one of these (or of the ward's shell, or of what a
+# session entry below starts) disarms the lock; a refused autostart program
+# is reported and the lock stays.
+SESSION_FIXED=(
+    /etc/X11/Xsession /usr/bin/sh /usr/bin/bash                    # session starter, shells
+    /usr/bin/dbus-daemon /usr/bin/dbus-run-session /usr/bin/dbus-launch
+    /usr/bin/cinnamon-session /usr/bin/cinnamon                    # Cinnamon (muffin is in-process)
+    /usr/bin/mate-session /usr/bin/marco                           # MATE
+    /usr/bin/xfce4-session /usr/bin/xfwm4                          # Xfce
+    /usr/bin/gnome-session /usr/bin/gnome-shell                    # GNOME
+    /usr/bin/charter-tray /usr/bin/charter /usr/bin/charter-lock /usr/bin/charter-console
+    /usr/sbin/charterd /usr/lib/charter/charter-lock               # Kintrinsic's own
+)
+# The system's session entries (the login screen's choices); root-owned.
+SESSION_ENTRY_DIRS=(/usr/share/xsessions /usr/share/wayland-sessions)
+SYSTEM_AUTOSTART_DIR=/etc/xdg/autostart
+# Where a bare program name is looked up for the checks that decide whether
+# the lock is armed: system directories only, never a ward's PATH.
+SYSTEM_BIN_DIRS=(/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin)
 # Filesystems added to watch_fs: the kernel exFAT/NTFS drivers USB sticks use.
 # FUSE is deliberately NOT added — fapolicyd reading a file through a FUSE
 # daemon that is itself waiting on a permission decision can hang the box.
@@ -292,41 +313,129 @@ file_is_ours() {
     return 1
 }
 
-# essential_paths <ward user> <ward home> — the programs the desktop session of
-# this ward cannot start or show the lock without: the session starter, the
-# shell, Kintrinsic's own ward-side programs and what the system's session and
-# autostart entries launch. One resolved path per line. Used by `arm` to
-# classify and by `refresh` to re-check after a re-render.
-essential_paths() {
-    local user="$1" home="$2" p f prog shell
-    for p in /etc/X11/Xsession /usr/bin/sh /usr/bin/bash /usr/bin/dbus-daemon /usr/bin/dbus-run-session \
-             /usr/bin/charter-tray /usr/bin/charter /usr/bin/charter-lock /usr/bin/charter-console \
-             /usr/sbin/charterd /usr/lib/charter/charter-lock; do
-        [ -e "$p" ] && realpath -e "$p"
+# trusted_path <path> — 0 if nothing but root can change what <path> is: the
+# file and every directory above it are owned by root and not group- or
+# world-writable, and each symbolic link on the way is judged the same way
+# from where it points.
+trusted_path() {
+    local a="$1" depth="${2:-0}" t st
+    [ "$depth" -lt 40 ] || return 1
+    case "$a" in /*) ;; *) return 1 ;; esac
+    while :; do
+        if [ -L "$a" ]; then
+            t="$(readlink -- "$a")" || return 1
+            case "$t" in /*) ;; *) t="$(dirname -- "$a")/$t" ;; esac
+            trusted_path "$t" $((depth + 1)) || return 1
+        else
+            st="$(stat -c '%u %a' -- "$a" 2>/dev/null)" || return 1
+            [ "${st%% *}" = 0 ] || return 1
+            (( (8#${st#* } & 8#022) == 0 )) || return 1
+        fi
+        [ "$a" = / ] && break
+        a="$(dirname -- "$a")"
     done
-    shell="$(getent passwd "$user" | awk -F: '{print $7}')"
-    [ -n "$shell" ] && [ -e "$shell" ] && realpath -e "$shell"
-    for f in /usr/share/xsessions/*.desktop /etc/xdg/autostart/*.desktop; do
-        [ -f "$f" ] || continue
-        prog="$(desktop_exec_prog "$f")" || continue
-        p="$(resolve_prog "$prog" "$home")"
-        [ -n "$p" ] && echo "$p"
+}
+
+# resolve_system_prog <prog> — the resolved path of <prog>, looked up only in
+# SYSTEM_BIN_DIRS (a bare name) and only if trusted_path holds for it; empty
+# otherwise. Nothing in a ward's home or PATH is consulted.
+resolve_system_prog() {
+    local prog="$1" d
+    case "$prog" in
+        /*)
+            [ -f "$prog" ] && [ -x "$prog" ] && trusted_path "$prog" && realpath -e -- "$prog" 2>/dev/null
+            return 0 ;;
+        */*|'~'*|'') return 0 ;;
+    esac
+    for d in "${SYSTEM_BIN_DIRS[@]}"; do
+        [ -f "$d/$prog" ] && [ -x "$d/$prog" ] || continue
+        trusted_path "$d/$prog" && realpath -e -- "$d/$prog" 2>/dev/null
+        return 0
     done
     return 0
 }
 
-# essentials_refused <uid> <gid> <user> <home> — prints each essential program
-# the rules now in force refuse to this ward; empty when the session can start.
+# session_entry_progs <dir>... — the system-resolved program each root-owned
+# .desktop file in <dir> launches, one per line.
+session_entry_progs() {
+    local dir f prog
+    for dir in "$@"; do
+        for f in "$dir"/*.desktop; do
+            [ -f "$f" ] && trusted_path "$f" || continue
+            prog="$(desktop_exec_prog "$f")" || continue
+            resolve_system_prog "$prog"
+        done
+    done
+    return 0
+}
+
+# session_fixed_paths <ward user> — the programs this ward's desktop session
+# cannot start or show the lock without (SESSION_FIXED, the ward's shell and
+# the session starters the system's session entries name), resolved only
+# from root-owned system paths. One path per line. Nothing a ward can write
+# changes this list.
+session_fixed_paths() {
+    local p shell
+    for p in "${SESSION_FIXED[@]}"; do
+        [ -e "$p" ] && trusted_path "$p" && realpath -e -- "$p" 2>/dev/null
+    done
+    shell="$(getent passwd "$1" | awk -F: '{print $7}')"
+    [ -n "$shell" ] && resolve_system_prog "$shell"
+    session_entry_progs "${SESSION_ENTRY_DIRS[@]}"
+}
+
+# essentials_refused <uid> <gid> <user> — each fixed session program the rules
+# now in force refuse to this ward; empty when the session can start.
 essentials_refused() {
     local p
     while IFS= read -r p; do
         [ -n "$p" ] || continue
+        intended_deny "$p" && continue
         [ "$(probe_exec "$1" "$2" "$p")" = ok ] || printf '%s\n' "$p"
-    done < <(essential_paths "$3" "$4")
+    done < <(session_fixed_paths "$3")
+}
+
+# autostart_refused <uid> <gid> — each program the system's autostart entries
+# launch (system-resolved) that the rules refuse to this ward.
+autostart_refused() {
+    local p
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ "$(probe_exec "$1" "$2" "$p")" = ok ] || printf '%s\n' "$p"
+    done < <(session_entry_progs "$SYSTEM_AUTOSTART_DIR" | sort -u)
+}
+
+# refresh_session_check <uid> <gid> <user> — after a refresh: if the rules
+# refuse a fixed session program the lock is disarmed so the ward can still
+# sign in; a refused autostart program is only reported (the lock stays).
+refresh_session_check() {
+    local refused
+    refused="$(essentials_refused "$1" "$2" "$3")"
+    if [ -n "$refused" ]; then
+        cmd_disarm --quiet
+        die "the refreshed rules refuse programs the session of '$3' needs ($(printf '%s' "$refused" | head -n3 | tr '\n' ' ')) — the app lock was disarmed so nobody is locked out. Run '$PROG arm' to redo it with the full self-test."
+    fi
+    refused="$(autostart_refused "$1" "$2")"
+    [ -z "$refused" ] \
+        || log "note: for '$3' the rules refuse these autostart programs, which will not start (the lock stays armed): $(printf '%s' "$refused" | tr '\n' ' ')"
+    return 0
+}
+
+# ward_desktop_exec_prog <uid> <gid> <file> — desktop_exec_prog of a .desktop
+# file in a ward's home, read as the ward and briefly (a ward's link to a
+# FIFO or a root-only file must neither stall nor reach root's reads).
+ward_desktop_exec_prog() {
+    LC_ALL=C timeout -s KILL 5 setpriv --reuid="$1" --regid="$2" --init-groups --reset-env -- \
+        head -c 65536 -- "$3" 2>/dev/null </dev/null | desktop_exec_prog /dev/stdin
 }
 
 # Let a test harness `source` this script for the helpers above.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+# Run as root: only system tools, whatever PATH it was started with.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
 
 # ---------------------------------------------------------------------------
 # System helpers.
@@ -988,19 +1097,31 @@ $hits"
         done
         PROBE_WARD+=("$1"); PROBE_CLASS+=("$2"); PROBE_PATH+=("$3")
     }
-    local prog p d exe shell
+    local prog p d exe
     for i in "${!W_USER[@]}"; do
         home="${W_HOME[$i]}"
-        # The session starter, the ward's shell, Kintrinsic's own ward-side
-        # programs and what the system's session entries launch.
+        # Essential: the fixed session programs, the ward's shell and what the
+        # system's session entries start, from root-owned paths only.
         while IFS= read -r p; do
             [ -n "$p" ] && add_probe "$i" essential "$p"
-        done < <(essential_paths "${W_USER[$i]}" "$home")
-        for f in "$home"/.config/autostart/*.desktop "$home"/.local/share/applications/*.desktop \
-                 /usr/share/applications/*.desktop /usr/local/share/applications/*.desktop \
-                 /var/lib/flatpak/exports/share/applications/*.desktop; do
+        done < <(session_fixed_paths "${W_USER[$i]}")
+        # The system's autostart programs, as the system has them.
+        while IFS= read -r p; do
+            [ -n "$p" ] && add_probe "$i" session "$p"
+        done < <(session_entry_progs "$SYSTEM_AUTOSTART_DIR")
+        # As this ward's session would find them (its PATH puts ~/.local/bin
+        # first): ward content found here is blocked and listed, never essential.
+        for f in "$SYSTEM_AUTOSTART_DIR"/*.desktop /usr/share/applications/*.desktop \
+                 /usr/local/share/applications/*.desktop /var/lib/flatpak/exports/share/applications/*.desktop; do
             [ -f "$f" ] || continue
             prog="$(desktop_exec_prog "$f")" || continue
+            p="$(resolve_prog "$prog" "$home")"
+            [ -n "$p" ] && add_probe "$i" session "$p"
+        done
+        # The ward's own entries, read as the ward.
+        for f in "$home"/.config/autostart/*.desktop "$home"/.local/share/applications/*.desktop; do
+            [ -f "$f" ] || continue
+            prog="$(ward_desktop_exec_prog "${W_UID[$i]}" "${W_GID[$i]}" "$f")" || continue
             p="$(resolve_prog "$prog" "$home")"
             [ -n "$p" ] && add_probe "$i" session "$p"
         done
@@ -1183,14 +1304,10 @@ $(tail -n 15 "$stlog")"
             fi
         done
         if [ "$known" = 0 ]; then
-            # Not probed: something the live session did during the test.
-            if under_allowed_tree "$p"; then
-                bad="$bad
-  $p (seen live)"
-            else
-                unexpected="$unexpected
+            # Not probed: something the live session did during the test. A
+            # ward can cause that at will, so it is listed, never decisive.
+            unexpected="$unexpected
   $p"
-            fi
         fi
     done <<< "$denied"
     [ -n "$bad" ] && abort_arm "the self-test would have denied files the session needs:$bad
@@ -1252,7 +1369,8 @@ Log: $stlog"
 # refresh — an armed lock extended to the wards added since (charter-setup
 # runs this after putting a new account in charter-managed). A new ward that
 # fails the tree audit leaves the rules untouched (STATUS then reads
-# not-armed); a new ward the reloaded rules do not enforce disarms the lock.
+# not-armed). Only a refused fixed session program disarms the lock; a new
+# ward whose canaries say the rules do not hold is reported, armed.
 cmd_refresh() {
     need_root refresh
     if ! { [ -f "$RULES_DST" ] && rules_file_is_ours "$RULES_DST"; }; then
@@ -1289,7 +1407,9 @@ $hits"
     fagenrules >/dev/null 2>&1 && grep -qF "$DENY_MARK uid=${W_UID[${NEW[0]}]} : all" "$COMPILED" \
         || { cmd_disarm --quiet; die "the rules would not recompile for the new ward — the app lock was disarmed rather than left half-applied."; }
     fapolicyd-cli --reload-rules >/dev/null 2>&1 || systemctl restart fapolicyd >/dev/null 2>&1
-    local dir why n st
+    # The canaries are the ward's own files, so a failure here cannot be
+    # trusted to mean the rules failed: it is reported and the lock stays.
+    local dir why n st unverified=""
     for i in "${NEW[@]}"; do
         dir="$(make_canaries "${W_USER[$i]}" "${W_UID[$i]}" "${W_GID[$i]}" "${W_HOME[$i]}")" \
             || { log "WARN no canary place for '${W_USER[$i]}'; covered but not verified"; continue; }
@@ -1299,21 +1419,18 @@ $hits"
             sleep 1
         done
         if ! why="$(verify_ward_enforced "${W_UID[$i]}" "${W_GID[$i]}" "$dir" "${W_USER[$i]}")"; then
-            cmd_disarm --quiet
-            die "$why after refresh — the app lock was disarmed. Run '$PROG arm' to redo it with the full self-test."
+            log "WARNING: $why after refresh"
+            unverified="$unverified ${W_USER[$i]}"
         fi
     done
     # An upgrade must never end with sign-in broken: the rules were just
-    # re-rendered, so make sure every program each ward's session needs is
-    # still allowed (arm's own check of the same list), for ALL wards.
-    local refused
+    # re-rendered, so make sure each ward's fixed session programs are still
+    # allowed, for ALL wards.
     for i in "${!W_USER[@]}"; do
-        refused="$(essentials_refused "${W_UID[$i]}" "${W_GID[$i]}" "${W_USER[$i]}" "${W_HOME[$i]}")"
-        if [ -n "$refused" ]; then
-            cmd_disarm --quiet
-            die "the refreshed rules refuse programs the session of '${W_USER[$i]}' needs ($(printf '%s' "$refused" | head -n3 | tr '\n' ' ')) — the app lock was disarmed so nobody is locked out. Run '$PROG arm' to redo it with the full self-test."
-        fi
+        refresh_session_check "${W_UID[$i]}" "${W_GID[$i]}" "${W_USER[$i]}"
     done
+    [ -z "$unverified" ] \
+        || die "the lock's own check failed for:$unverified. The app lock stays armed; run '$PROG arm' to redo it with the full self-test."
     echo "$PROG: app lock now covers: ${W_USER[*]}"
 }
 

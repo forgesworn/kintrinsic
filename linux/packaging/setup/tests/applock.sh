@@ -55,17 +55,79 @@ grep -q 'rules_template_stale "\$RULES_DST" "\$RULES_TEMPLATE"' "$HERE/../charte
     && grep -q 're-rendering for every ward' "$HERE/../charter-applock" \
     && ok "refresh re-renders for every ward when the template changed" || bad "refresh does not act on a stale template"
 
-# refresh's re-check of the session's essential programs: refused ones are
-# reported (probe_exec and essential_paths stubbed; no root needed).
-essential_paths() { printf '%s\n' /usr/bin/ok-one /usr/bin/needed-but-refused /usr/bin/ok-two; }
-probe_exec() { [ "$3" = /usr/bin/needed-but-refused ] && echo denied || echo ok; }
-expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "/usr/bin/needed-but-refused" "an essential program the new rules refuse is reported"
-probe_exec() { echo ok; }
-expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "" "nothing is reported when the session can still start"
-grep -q 'essentials_refused "\${W_UID\[\$i\]}"' "$HERE/../charter-applock" \
-    && grep -q 'refuse programs the session' "$HERE/../charter-applock" \
-    && ok "refresh disarms when the session's programs are refused" || bad "refresh does not re-check the session's programs"
-unset -f essential_paths probe_exec
+# --- trusted_path / resolve_system_prog ------------------------------------------
+# Real system paths are root-owned; anything under $TMP belongs to the tester.
+if [ "$(stat -c %u /usr/bin)" = 0 ]; then
+    if trusted_path /usr/bin/env; then ok "a root-owned program is trusted"; else bad "a root-owned program is trusted"; fi
+    if [ -L /usr/bin/sh ]; then
+        if trusted_path /usr/bin/sh; then ok "a root-owned link to a root-owned program is trusted"; else bad "a root-owned link to a root-owned program is trusted"; fi
+    fi
+    expect_eq "$(resolve_system_prog env)" "$(realpath -e /usr/bin/env)" "a bare name is found in the system directories"
+fi
+mkdir -p "$TMP/own" && printf '#!/bin/sh\n' > "$TMP/own/prog" && chmod 0755 "$TMP/own/prog"
+ln -s /usr/bin/env "$TMP/own/link"
+if trusted_path "$TMP/own/prog"; then bad "a program the tester owns is not trusted"; else ok "a program the tester owns is not trusted"; fi
+if trusted_path "$TMP/own/link"; then bad "a link in a directory the tester owns is not trusted, wherever it points"; else ok "a link in a directory the tester owns is not trusted, wherever it points"; fi
+if trusted_path relative/path; then bad "a relative path is not trusted"; else ok "a relative path is not trusted"; fi
+expect_eq "$(resolve_system_prog "$TMP/own/prog")" "" "an absolute path outside root's control resolves to nothing"
+expect_eq "$(resolve_system_prog '~/.local/bin/nm-applet')" "" "a home-relative name resolves to nothing"
+printf '[Desktop Entry]\nExec=env A=1 /usr/bin/from-stdin --x\n' | { expect_eq "$(desktop_exec_prog /dev/stdin)" /usr/bin/from-stdin "Exec= is read from a pipe (a ward's file, read as the ward)"; }
+
+# --- refresh: what may disarm the lock ---------------------------------------------
+# A fixture "system" under $TMP/sys stands in for the root-owned directories
+# (trusted_path is told so); everything else is judged by the real check.
+eval "real_trusted_path() $(declare -f trusted_path | tail -n +2)"
+trusted_path() { case "$1" in "$TMP/sys"|"$TMP/sys/"*) return 0 ;; esac; real_trusted_path "$@"; }
+mkdir -p "$TMP/sys/bin" "$TMP/sys/xsessions" "$TMP/sys/autostart" "$TMP/wardhome/.local/bin"
+for prog in sh dbus-daemon desktop-session blueman-applet; do
+    printf '#!/bin/sh\n' > "$TMP/sys/bin/$prog"; chmod 0755 "$TMP/sys/bin/$prog"
+done
+# The ward planted its own nm-applet (and a shadowing blueman-applet) where
+# its session's PATH looks first.
+for prog in nm-applet blueman-applet; do
+    printf '#!/bin/sh\n' > "$TMP/wardhome/.local/bin/$prog"; chmod 0755 "$TMP/wardhome/.local/bin/$prog"
+done
+printf '[Desktop Entry]\nExec=desktop-session\n' > "$TMP/sys/xsessions/desk.desktop"
+printf '[Desktop Entry]\nExec=nm-applet\n' > "$TMP/sys/autostart/nm-applet.desktop"
+printf '[Desktop Entry]\nExec=blueman-applet\n' > "$TMP/sys/autostart/blueman.desktop"
+SESSION_FIXED=("$TMP/sys/bin/sh" "$TMP/sys/bin/dbus-daemon" "$TMP/sys/bin/absent")
+SESSION_ENTRY_DIRS=("$TMP/sys/xsessions")
+SYSTEM_AUTOSTART_DIR="$TMP/sys/autostart"
+SYSTEM_BIN_DIRS=("$TMP/sys/bin")
+getent() { [ "$1 $2" = "passwd kid" ] && echo "kid:x:1001:1001::$TMP/wardhome:$TMP/sys/bin/sh"; }
+cmd_disarm() { echo disarmed >> "$TMP/disarm-calls"; }
+# Fapolicyd as armed: anything in the ward's home is refused.
+denied_list=""
+probe_exec() {
+    case "$3" in "$TMP/wardhome/"*) echo denied; return ;; esac
+    grep -qxF "$3" <<< "$denied_list" && echo denied || echo ok
+}
+fixed="$(session_fixed_paths kid)"
+expect_eq "$(sort -u <<< "$fixed")" "$(printf '%s\n' "$TMP/sys/bin/"{sh,dbus-daemon,desktop-session} | sort)" "the fixed programs, the shell and the session starter, from system paths only"
+if grep -q "$TMP/wardhome" <<< "$fixed$(session_entry_progs "$SYSTEM_AUTOSTART_DIR")"; then bad "nothing in the ward's home is consulted"; else ok "nothing in the ward's home is consulted"; fi
+rm -f "$TMP/disarm-calls"
+( refresh_session_check 1001 1001 kid ) 2>/dev/null; rc=$?
+expect_eq "$rc:$(cat "$TMP/disarm-calls" 2>/dev/null)" "0:" "a ward's planted ~/.local/bin/nm-applet does not disarm the lock"
+denied_list="$TMP/sys/bin/blueman-applet"
+err="$( ( refresh_session_check 1001 1001 kid ) 2>&1 >/dev/null)"; rc=$?
+expect_eq "$rc:$(cat "$TMP/disarm-calls" 2>/dev/null)" "0:" "a refused autostart program does not disarm the lock"
+if grep -q "autostart programs.*$TMP/sys/bin/blueman-applet" <<< "$err"; then ok "a refused autostart program is reported"; else bad "a refused autostart program is reported: $err"; fi
+for prog in sh dbus-daemon desktop-session; do
+    rm -f "$TMP/disarm-calls"
+    denied_list="$TMP/sys/bin/$prog"
+    ( refresh_session_check 1001 1001 kid ) 2>/dev/null; rc=$?
+    expect_eq "$rc:$(cat "$TMP/disarm-calls" 2>/dev/null)" "1:disarmed" "a refused $prog disarms the lock"
+done
+# The refresh itself leaves the decision to that check (and to nothing a
+# canary in the ward's home says).
+refresh_body="$(sed -n '/^cmd_refresh()/,/^}/p' "$HERE/../charter-applock")"
+if grep -q 'refresh_session_check "\${W_UID\[\$i\]}"' <<< "$refresh_body" \
+    && [ "$(grep -c 'cmd_disarm' <<< "$refresh_body")" = 1 ]; then
+    ok "refresh disarms only for a broken recompile, and runs the session check for every ward"
+else
+    bad "refresh disarms for something other than a broken recompile or the session check"
+fi
+unset -f trusted_path real_trusted_path getent cmd_disarm probe_exec
 source "$HERE/../charter-applock"
 
 # Every ward's allow-list precedes that ward's default-deny (first match wins).
