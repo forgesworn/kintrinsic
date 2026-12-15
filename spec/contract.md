@@ -174,16 +174,30 @@ themselves, and once they have reset there is nothing to replay them from.
 This is closed in one direction only: `issuedAt` rollback protection and the
 `week_key_of` walk-back mean a clock going **backwards** cannot mint extra
 quota or re-open a bucket that already closed, but a spurious **forward** jump
-is not itself detected or corrected — it is accepted as a real boundary
-crossing, the same as `budget`'s and `buckets`' shared day/week arithmetic.
+is not itself detected or corrected by the clause arithmetic — it is
+accepted as a real boundary crossing, the same as `budget`'s and `buckets`'
+shared day/week arithmetic. The Linux warden's usage ledgers add their own
+guard against it (below): what a detected forward step rolled is set aside
+and merged back when the clock returns.
 
 **The usage ledger's own day/week keys are a separate high-water mark, with a
 smaller, bounded residual.** The ward's day and week keys only move forward,
 so a backward clock step never refills a quota. A clock that returns from a
 future excursion of more than a day drops the key back without zeroing usage;
-the next real midnight then resets normally. Residual: each forward-then-back
-clock cycle can gain one refill, which requires control of the clock (root on
-Linux; blocked by the Device Owner on Android).
+the next real midnight then resets normally. Setting the clock needs no root
+on Linux: whoever answers the device's NTP query sets it, and a ward may run
+their own router. So the Linux warden compares the wall clock with the boot
+clock (`CLOCK_BOOTTIME`) against an anchor kept across reboots, and a forward
+step of more than five minutes leaves the clock untrusted, even while it
+reads as synchronised: the ledgers keep their counters and the spent time
+set aside before the roll, and when the clock comes back what was spent
+either side of the step is merged. It stays untrusted, across reboots, until
+the clock comes back or a day of synchronised running has passed since the
+step. Untrusted never locks, and an honest forward correction still rolls
+the day at midnight. Residual: a forward-then-back cycle the warden cannot
+see as a step (under five minutes, or held for a day of synchronised
+running) can still gain one refill. Android's Device Owner blocks setting
+the clock.
 
 `charter_set_budget` / `charter_set_default_budget` mirror the schedule methods
 `(dependantId, [...scope keys], GrantBudget | null)`; the device authenticates
@@ -773,7 +787,8 @@ invariant forbids. Both edges are announced to the ward, and the end wording is
 read from the resolved policy rather than assumed from the hold's direction.
 
 **Linux (charterd ≥ 0.7.1).** The same resolved clause feeds the per-app
-SIGTERM sweep alongside `appRules` and spent buckets — the shared
+sweep (SIGTERM, then SIGKILL for a process still running two ticks later)
+alongside `appRules` and spent buckets — the shared
 `GrantApps::effective_at` does the resolving, so a hold ends at the same
 instant on every platform. Two Linux-specific rules:
 
@@ -889,8 +904,21 @@ interface GrantAppRules {
 `blocked` wins outright; otherwise an app with a per-app schedule is usable only
 when that schedule is Open/Unbounded, and Blocked when Locked or the schedule
 won't parse (never fail-open). Blocked/out-of-window apps are suspended (Android
-`DevicePolicyManager`) or frozen (Linux). Apps with no rule are unaffected by
-this clause.
+`DevicePolicyManager`) or closed (Linux: SIGTERM, then SIGKILL through a pidfd
+if the process is still running two ticks later; it is reported closed only
+once it has gone). Apps with no rule are unaffected by this clause.
+
+**Linux lock and the escape sweep.** A Linux lock freezes the ward's whole
+user slice. A job the ward scheduled with cron or `at` runs outside it, in the
+system slice, so while the ward is locked (and before the lock is shown)
+whatever they started outside their slice is SIGKILLed, in passes repeated
+until two in a row find nothing, bounded in count and time; a fork chain
+faster than the bound is taken up on the next tick, and the journal says so.
+What is the ward's is judged by the audit login uid, which `pam_loginuid`
+sets for cron and `at` jobs and the ward cannot change: a guardian's
+`sudo -u`, a service running as the ward, another user's slice, a session
+scope and anything carrying uid 0 are spared. Setup closes the source by
+naming the wards in `cron.deny` and `at.deny`.
 
 **Identity vocabulary (the `pkg` string, Linux ≥ 0.7.5 / versionCode 705).**
 `pkg` is a bare string in one of three forms — no wire-shape change, the
