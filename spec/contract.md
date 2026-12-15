@@ -529,10 +529,23 @@ pairing, and is refused once its `expiresAt` has passed. Replay protection is
 by id: a device remembers each applied gift's `id` until that gift expires,
 so a replayed gift is either remembered or already dead.
 
+**Gift id retention.** A device remembers a gift's `id` for at most
+`172800` s (2 days) after its `issuedAt`, so it refuses a gift whose
+`issuedAt` is more than `172800` s before its clock, and one whose
+`expiresAt` is more than `172800` s after its `issuedAt`. The guardian sends
+`expiresAt` at the end of the ward's day (at most 25 hours after
+`issuedAt`), well inside this. A release does not forget used ids: every gift
+the device holds, applied or not, is retired and its `id` kept until the gift
+expires, so a release and re-pair cannot apply one gift twice, and a gift
+still waiting at the release is never applied. A retired `id` is refused
+unless it is the gift the slot already holds. If the device's record of gift
+ids is damaged (present but unreadable), it is started again and every gift
+whose `issuedAt` is before that moment is refused: the ids it held are lost.
+
 Because the clause slot holds only the latest gift, a device files each
-accepted gift under its `id` (a device-local record, store key `103`, cleared
-on release), and keeps it until the gift is applied to a durable extension
-ledger or expires. Two gifts in one poll, in either order, an older gift
+accepted gift under its `id` (a device-local record, store key `103`; a
+release keeps it, with every gift in it retired), and keeps it until the
+gift is applied to a durable extension ledger or expires. Two gifts in one poll, in either order, an older gift
 arriving after a newer one, or a restart between acceptance and application
 therefore lose nothing. Wardens apply every live filed gift, not just the
 slot's (`charter_spine::gifts`). Every other clause kind in one poll is

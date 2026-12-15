@@ -10,8 +10,16 @@
 //! nothing.
 //!
 //! The record lives in the ward's clause store at
-//! [`PENDING_GIFTS_STORE_KEY`], so a release clears it with the clauses. Its
-//! store `issued_at` is a write counter.
+//! [`PENDING_GIFTS_STORE_KEY`]. A release retires every gift in it and keeps
+//! the record (see [`seal_for_release`]), so a release and re-pair cannot
+//! apply a gift twice. Its store `issued_at` is a write counter.
+//!
+//! An id is remembered until its gift expires, and a gift is accepted only
+//! within [`GIFT_ID_RETENTION_SECS`] of its `issuedAt` and lasting no longer
+//! than that, so the record stays small and a retired id outlives every
+//! copy of its gift that could still be accepted. A record that cannot be
+//! read is started again, refusing every gift issued before that moment:
+//! the ids it held are gone.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +27,18 @@ use charter_proto::{ClauseKind, GiftBody, PENDING_GIFTS_STORE_KEY};
 use charter_sys::error::SysResult;
 use charter_sys::persistence::ChildClauseStore;
 use serde::{Deserialize, Serialize};
+
+/// How long after its `issuedAt` a gift may be accepted, and the longest a
+/// gift may last: two days. The guardian's app sends a gift lasting to the
+/// end of the ward's day, never more than 25 hours.
+pub const GIFT_ID_RETENTION_SECS: u64 = 2 * 24 * 60 * 60;
+
+/// Is `gift` within [`GIFT_ID_RETENTION_SECS`]: issued no longer ago than
+/// that, and expiring no later than that after issue?
+pub fn within_retention(gift: &GiftBody, now: u64) -> bool {
+    now.saturating_sub(gift.issued_at) <= GIFT_ID_RETENTION_SECS
+        && gift.expires_at.saturating_sub(gift.issued_at) <= GIFT_ID_RETENTION_SECS
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PendingGifts {
@@ -30,13 +50,32 @@ struct PendingGifts {
     /// is not offered again. Pruned once expired.
     #[serde(default)]
     retired: BTreeMap<String, u64>,
+    /// When a damaged record was started again: a gift issued before this
+    /// may have been applied already, so it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered_at: Option<u64>,
 }
 
-fn load(store: &impl ChildClauseStore, subject_hex: &str) -> SysResult<PendingGifts> {
+impl PendingGifts {
+    fn admits(&self, gift: &GiftBody) -> bool {
+        self.recovered_at.is_none_or(|at| gift.issued_at >= at)
+    }
+}
+
+/// The record, or, when it is there but cannot be read, a fresh one that
+/// refuses every gift issued before `now`. An unreadable store is an error.
+fn load(store: &impl ChildClauseStore, subject_hex: &str, now: u64) -> SysResult<PendingGifts> {
     let floor = store.highest_issued_at(subject_hex, PENDING_GIFTS_STORE_KEY)?;
-    let mut rec = match store.get_child_clause(subject_hex, PENDING_GIFTS_STORE_KEY)? {
-        Some(json) => serde_json::from_str::<PendingGifts>(&json).unwrap_or_default(),
-        None => PendingGifts::default(),
+    let damaged = || PendingGifts {
+        recovered_at: Some(now),
+        ..PendingGifts::default()
+    };
+    let mut rec = match store.get_child_clause(subject_hex, PENDING_GIFTS_STORE_KEY) {
+        Ok(Some(json)) => serde_json::from_str::<PendingGifts>(&json).unwrap_or_else(|_| damaged()),
+        Ok(None) => PendingGifts::default(),
+        // The floor read, the record did not: the record itself is torn.
+        Err(_) if floor.is_some() => damaged(),
+        Err(e) => return Err(e),
     };
     // A torn or unparseable record starts again above its floor.
     rec.seq = rec.seq.max(floor.unwrap_or(0));
@@ -50,11 +89,45 @@ fn save(store: &impl ChildClauseStore, subject_hex: &str, mut rec: PendingGifts)
     Ok(())
 }
 
+/// May `body`, a gift, be accepted for this ward now? No when it is not a
+/// live gift, falls outside [`GIFT_ID_RETENTION_SECS`], was issued before
+/// a damaged record was started again, or is retired and no longer the
+/// slot's (a release keeps retired ids and clears the slot: a replay must
+/// not put it back where a warden reading only the slot would apply it). A
+/// gift already filed passes, as does the slot's own: [`record_pending_gift`]
+/// leaves it as it is.
+pub fn gift_admissible(
+    store: &impl ChildClauseStore,
+    subject_hex: &str,
+    body: &serde_json::Value,
+    now: u64,
+) -> SysResult<bool> {
+    let Ok(gift) = serde_json::from_value::<GiftBody>(body.clone()) else {
+        return Ok(false);
+    };
+    if gift.minutes_now(now).is_none() || !within_retention(&gift, now) {
+        return Ok(false);
+    }
+    let rec = load(store, subject_hex, now)?;
+    if rec.retired.contains_key(&gift.id) {
+        let slot = store.get_child_clause(subject_hex, ClauseKind::Gift.store_key())?;
+        let in_slot = slot
+            .and_then(|json| serde_json::from_str::<GiftBody>(&json).ok())
+            .is_some_and(|g| g.id == gift.id);
+        if !in_slot {
+            return Ok(false);
+        }
+    }
+    Ok(rec.admits(&gift))
+}
+
 /// File an accepted gift clause body under its id. `Ok(true)` when it was
 /// newly filed; a gift already filed or retired is left as it is
-/// (`Ok(false)`), as is a body that is not a gift. Expired gifts are pruned
-/// on the way: a retired id is kept until its gift expires, so the caller
-/// must refuse an expired gift for a replay never to land.
+/// (`Ok(false)`), as is a body that is not a gift, one outside
+/// [`GIFT_ID_RETENTION_SECS`] or one issued before a damaged record was
+/// started again. Expired gifts are pruned on the way: a retired id is kept
+/// until its gift expires, so the caller must refuse an expired gift for a
+/// replay never to land.
 pub fn record_pending_gift(
     store: &impl ChildClauseStore,
     subject_hex: &str,
@@ -64,8 +137,11 @@ pub fn record_pending_gift(
     let Ok(gift) = serde_json::from_value::<GiftBody>(body.clone()) else {
         return Ok(false);
     };
-    let mut rec = load(store, subject_hex)?;
+    let mut rec = load(store, subject_hex, now)?;
     if rec.gifts.contains_key(&gift.id) || rec.retired.contains_key(&gift.id) {
+        return Ok(false);
+    }
+    if !rec.admits(&gift) || !within_retention(&gift, now) {
         return Ok(false);
     }
     rec.gifts.retain(|_, g| g.expires_at > now);
@@ -80,8 +156,10 @@ pub fn record_pending_gift(
 /// extension ledger, keyed `gift:<id>`, then calls [`retire_gift`] once that
 /// ledger is saved.
 pub fn live_gifts(store: &impl ChildClauseStore, subject_hex: &str, now: u64) -> Vec<GiftBody> {
-    let rec = load(store, subject_hex).unwrap_or_default();
-    let mut by_id = rec.gifts;
+    let Ok(rec) = load(store, subject_hex, now) else {
+        return Vec::new();
+    };
+    let mut by_id = rec.gifts.clone();
     if let Ok(Some(json)) = store.get_child_clause(subject_hex, ClauseKind::Gift.store_key()) {
         if let Ok(g) = serde_json::from_str::<GiftBody>(&json) {
             if !rec.retired.contains_key(&g.id) {
@@ -91,7 +169,7 @@ pub fn live_gifts(store: &impl ChildClauseStore, subject_hex: &str, now: u64) ->
     }
     let mut out: Vec<GiftBody> = by_id
         .into_values()
-        .filter(|g| g.minutes_now(now).is_some())
+        .filter(|g| g.minutes_now(now).is_some() && within_retention(g, now) && rec.admits(g))
         .collect();
     out.sort_by(|a, b| a.issued_at.cmp(&b.issued_at).then(a.id.cmp(&b.id)));
     out
@@ -105,7 +183,7 @@ pub fn retire_gift(
     id: &str,
     now: u64,
 ) -> SysResult<()> {
-    let mut rec = load(store, subject_hex)?;
+    let mut rec = load(store, subject_hex, now)?;
     if rec.retired.contains_key(id) {
         return Ok(());
     }
@@ -125,6 +203,57 @@ pub fn retire_gift(
     rec.retired.retain(|_, exp| *exp > now);
     rec.retired.insert(id.to_string(), expires_at);
     save(store, subject_hex, rec)
+}
+
+/// Before a release clears the clause store: retire every gift each ward
+/// has, applied or not, each until it expires, so that the record the
+/// release keeps (see [`release_clear`]) offers nothing and a re-paired
+/// device refuses every copy of them.
+pub fn seal_for_release(
+    store: &impl ChildClauseStore,
+    subject_hex: &str,
+    now: u64,
+) -> SysResult<()> {
+    let mut rec = load(store, subject_hex, now)?;
+    let pending = std::mem::take(&mut rec.gifts);
+    let mut retired: Vec<(String, u64)> = pending
+        .into_iter()
+        .map(|(id, g)| (id, g.expires_at))
+        .collect();
+    if let Ok(Some(json)) = store.get_child_clause(subject_hex, ClauseKind::Gift.store_key()) {
+        if let Ok(g) = serde_json::from_str::<GiftBody>(&json) {
+            retired.push((g.id, g.expires_at));
+        }
+    }
+    rec.retired.retain(|_, exp| *exp > now);
+    for (id, exp) in retired {
+        if exp > now {
+            rec.retired.entry(id).or_insert(exp);
+        }
+    }
+    save(store, subject_hex, rec)
+}
+
+/// The release's clear of the per-ward clause store: every ward's gifts
+/// sealed (see [`seal_for_release`]), then every clause cleared but the
+/// gift record. A ward whose gifts cannot be sealed loses its record too,
+/// and if that fails, or the wards cannot be listed, everything is cleared:
+/// no gift of the released pairing is ever offered.
+pub fn release_clear(store: &impl ChildClauseStore, now: u64) -> SysResult<()> {
+    let Ok(subjects) = store.subjects() else {
+        return store.clear_all();
+    };
+    let mut unsealed = false;
+    for subject in subjects {
+        if seal_for_release(store, &subject, now).is_err() {
+            unsealed |= store.clear_for(&subject).is_err();
+        }
+    }
+    if unsealed {
+        store.clear_all()
+    } else {
+        store.clear_all_but(PENDING_GIFTS_STORE_KEY)
+    }
 }
 
 #[cfg(all(test, feature = "mock"))]

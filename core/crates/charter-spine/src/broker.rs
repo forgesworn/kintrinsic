@@ -1184,9 +1184,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
     /// floor does not apply: relays serve newest first, and the newer of two
     /// gifts would otherwise shut out the older. Signature, pinning, the
     /// pairing floor (checked by the caller) and the gift's own expiry still
-    /// do. A retired id is remembered until its gift expires, and an expired
-    /// gift is refused here, so a replay can never land twice. The slot still
-    /// gets the newest gift, for a warden that reads only the slot.
+    /// do. A retired id is remembered until its gift expires, across a
+    /// release too, and an expired gift is refused here, as is one outside
+    /// the id retention or issued before a damaged gift record was started
+    /// again (see `crate::gifts`), so a replay can never land twice. The slot
+    /// still gets the newest gift, for a warden that reads only the slot.
     fn gift_disposition(
         &self,
         received: &ReceivedClause,
@@ -1200,11 +1202,13 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let Ok(vc) = verify_clause(&received.clause, pinned, ClauseKind::Gift, None, now) else {
             return ClauseDisposition::Refused;
         };
-        let live = serde_json::from_value::<charter_proto::GiftBody>(vc.body().clone())
-            .ok()
-            .and_then(|g| g.minutes_now(now));
-        if live.is_none() {
-            return ClauseDisposition::Refused;
+        match crate::gifts::gift_admissible(self.sys.child_clauses(), subject_hex, vc.body(), now) {
+            Ok(true) => {}
+            Ok(false) => return ClauseDisposition::Refused,
+            Err(e) => {
+                warn_write_failed(&format!("pending gifts {subject_hex}"), e);
+                return ClauseDisposition::WriteFailed;
+            }
         }
         let filed = match crate::gifts::record_pending_gift(
             self.sys.child_clauses(),
@@ -1429,8 +1433,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // still-pinned device with no rules rather than an unpinned device
         // still enforcing rules nobody can lift.
         // Every clause, every subject's and the machine-wide ones (web
-        // rules): none may outlive the guardian who set it.
-        let _ = self.sys.child_clauses().clear_all();
+        // rules): none may outlive the guardian who set it. Only the record
+        // of used gift ids stays, every gift in it retired, so a re-paired
+        // device cannot apply one twice.
+        let _ = crate::gifts::release_clear(self.sys.child_clauses(), now);
         let _ = self.sys.clauses().clear_all();
         let _ = self.sys.pairing().clear();
         // Say it on the audit feed BEFORE the caller tears the daemon down —

@@ -198,6 +198,18 @@ pub trait ChildClauseStore: Send + Sync {
     fn clear_for(&self, subject_hex: &str) -> SysResult<()>;
     /// Forget every clause for every subject (a release).
     fn clear_all(&self) -> SysResult<()>;
+    /// Every subject with anything stored. Default: none, for a store that
+    /// cannot list its subjects.
+    fn subjects(&self) -> SysResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// [`Self::clear_all`], keeping each subject's `keep` record and its
+    /// floor (a release that must still remember what was used). Default:
+    /// clears everything.
+    fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+        let _ = keep;
+        self.clear_all()
+    }
 }
 
 /// Usage-accounting snapshot store (opaque JSON; shape owned by Phase 6).
@@ -626,6 +638,21 @@ mod mock {
         }
         fn clear_all(&self) -> SysResult<()> {
             self.disk.0.lock().expect("disk lock").child_clauses.clear();
+            Ok(())
+        }
+        fn subjects(&self) -> SysResult<Vec<String>> {
+            let g = self.disk.0.lock().expect("disk lock");
+            let mut out: Vec<String> = g.child_clauses.keys().map(|(s, _)| s.clone()).collect();
+            out.dedup();
+            Ok(out)
+        }
+        fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+            self.disk
+                .0
+                .lock()
+                .expect("disk lock")
+                .child_clauses
+                .retain(|(_, k), _| *k == keep);
             Ok(())
         }
     }
@@ -1229,6 +1256,62 @@ mod real {
             }
             Ok(())
         }
+        fn subjects(&self) -> SysResult<Vec<String>> {
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            let mut out = Vec::new();
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                let name = entry.file_name();
+                let Some(subject) = name.to_str().and_then(Self::safe) else {
+                    continue;
+                };
+                if entry.path().join("clauses").is_dir() {
+                    out.push(subject);
+                }
+            }
+            out.sort();
+            Ok(out)
+        }
+        fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+            let _g = self.lock.lock().expect("child clause lock");
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            // The record and its floor (see `floor_file`).
+            let kept = [format!("{keep}.json"), format!("floor-{keep}")];
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                let dir = entry.path().join("clauses");
+                let files = match fs::read_dir(&dir) {
+                    Ok(files) => files,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_err("read_dir child clauses", e)),
+                };
+                for file in files {
+                    let file = file.map_err(|e| io_err("read_dir child clauses", e))?;
+                    let path = file.path();
+                    if kept.iter().any(|k| file.file_name().to_str() == Some(k)) {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        remove_tree(&path)?;
+                    } else {
+                        match fs::remove_file(&path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(io_err("remove child clause", e)),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     // ---- curator lists ----------------------------------------------------
@@ -1490,6 +1573,30 @@ mod real {
                 ChildClauses::default(),
                 "an absent directory is a child nobody has set anything for"
             );
+        }
+
+        #[test]
+        fn clear_all_but_keeps_one_kind_and_lists_subjects() {
+            let base = tmp("clear-all-but");
+            let c = RealChildClauseStore::with_base(&base);
+            assert_eq!(c.subjects().unwrap(), Vec::<String>::new());
+            let (aa, bb) = (subj("a"), subj("b"));
+            assert!(c.put_child_clause(&aa, 1, 100, r#"{"s":1}"#).unwrap());
+            assert!(c.put_child_clause(&aa, 103, 7, r#"{"g":1}"#).unwrap());
+            assert!(c.put_child_clause(&bb, 2, 100, r#"{"b":1}"#).unwrap());
+            let mut both = vec![aa.clone(), bb.clone()];
+            both.sort();
+            assert_eq!(c.subjects().unwrap(), both);
+            c.clear_all_but(103).unwrap();
+            assert_eq!(c.get_child_clause(&aa, 1).unwrap(), None);
+            assert_eq!(c.highest_issued_at(&aa, 1).unwrap(), None);
+            assert_eq!(c.get_child_clause(&bb, 2).unwrap(), None);
+            assert_eq!(
+                c.get_child_clause(&aa, 103).unwrap().as_deref(),
+                Some(r#"{"g":1}"#)
+            );
+            // Its floor is kept with it.
+            assert!(!c.put_child_clause(&aa, 103, 7, "{}").unwrap());
         }
 
         #[test]
