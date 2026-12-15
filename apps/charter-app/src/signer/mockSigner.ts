@@ -112,6 +112,16 @@ export class MockSigner implements Signer {
     return { ok: true };
   }
 
+  async signAppRulesWithout(childId: string, _policyId: string, label: string): Promise<{ ok: true }> {
+    await this.authorize("clause", `Remove the rules for ${label} for ${childId}`);
+    return { ok: true };
+  }
+
+  async signClauses(_childId: string, policies: Policy[], detail: string): Promise<{ ok: true }[]> {
+    await this.authorize("clause", detail);
+    return policies.map(() => ({ ok: true as const }));
+  }
+
   // `url` is omitted deliberately: the mock signs nothing, so it has no use
   // for the download location. TypeScript allows an implementation to take
   // fewer parameters than its interface declares.
@@ -168,6 +178,14 @@ export class MockSigner implements Signer {
   async releaseDevice(): Promise<{ ok: true }> {
     // No wire in the mock — the store still updates its device list.
     return { ok: true };
+  }
+
+  async releaseDevices(
+    targets: { machine: string; label?: string }[],
+    detail?: string,
+  ): Promise<{ machine: string }[]> {
+    await this.authorize("clause", detail ?? `Disconnect ${targets.map((t) => t.label ?? "a device").join(", ")}`);
+    return targets.map((t) => ({ machine: t.machine }));
   }
 
   async signDecision(

@@ -111,6 +111,12 @@ describe("appOpenRequestToCard", () => {
     });
   });
 
+  it("titles the card with the pkg, never the ward's own label", () => {
+    const card = appOpenRequestToCard(appOpenReq({ label: "BBC Bitesize" }), DEVICE, "child_1", "req_2", NOW_MS);
+    expect(card.title).toContain("com.mojang.minecraftpe");
+    expect(card.title).not.toContain("BBC Bitesize");
+  });
+
   it("falls back to the raw pkg as the label when the device sent none", () => {
     const card = appOpenRequestToCard(appOpenReq(), DEVICE, "child_1", "req_2", NOW_MS);
     expect(card.appLabel).toBe("com.mojang.minecraftpe");

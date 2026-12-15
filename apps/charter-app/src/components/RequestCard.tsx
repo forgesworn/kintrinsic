@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import type { Child, ChildRequest, Device, RequestKind } from "../domain/types";
 import { Avatar, Banner, Button, Card, Pill } from "./ui";
 import { LeverSheet } from "./LeverSheet";
@@ -14,7 +14,7 @@ import {
   groupProgressLine,
   groupProgressRows,
 } from "../domain/groupProgress";
-import { identityDisplayLabel } from "../domain/launchSignatures";
+import { askedApp, type AskedApp } from "../domain/askedApp";
 import { resolveChildTz } from "../domain/childTz";
 import {
   appOpenWindowUnix,
@@ -23,6 +23,7 @@ import {
   type AppOpenWindow,
 } from "../wire/grant";
 import { isAskExpired } from "../domain/askExpiry";
+import { cleanWardText } from "../domain/wardText";
 import { endAskDecision, tryBeginAskDecision, useAskDecisionInFlight } from "./askDecisionLock";
 import { UNKNOWN_TIME_PHRASE, canUseTimes, timeLabelFor } from "../domain/times";
 
@@ -80,12 +81,13 @@ function displayTitle(
   req: ChildRequest,
   bucketLabel: string | undefined,
   typeLabel?: string,
+  app?: AskedApp,
 ): string {
-  // Belt and braces (F1 review): `identityDisplayLabel` resolves a raw
-  // `cmdline:` string (which should never itself be device-reported, but
-  // could ride back on an already-saved policy) to its signature's label
-  // rather than showing the needle on the card's heading.
-  if (req.kind === "app.open") return `Open ${identityDisplayLabel(req.appLabel, req.appId) ?? "this app"}?`;
+  // Named from the guardian's own records (see domain/askedApp), never from
+  // the ward's label, and never as a raw `cmdline:` needle.
+  if (req.kind === "app.open") return `Open ${app?.name ?? "this app"}?`;
+  if (req.kind === "install.app") return `Install ${app?.name ?? "an app"}?`;
+  if (req.kind === "run.program") return `Run ${app?.name ?? "a program"}?`;
   if (bucketLabel) return `More ${bucketLabel} time?`;
   // Times: the kind of time asked for ("More Learning time?"), named the way a
   // bucket ask is. Free time is the plain ask and keeps its plain title.
@@ -99,8 +101,9 @@ function compactTitle(
   childName: string,
   bucketLabel: string | undefined,
   typeLabel?: string,
+  app?: AskedApp,
 ): string {
-  const what = identityDisplayLabel(req.appLabel, req.appId);
+  const what = app?.name;
   switch (req.kind) {
     case "time.extend":
       if (bucketLabel) return `${childName} wants more ${bucketLabel} time`;
@@ -138,11 +141,24 @@ function artifactVerb(kind: RequestKind): "install" | "open" {
  * The load-bearing Stage 1 promise, in plain words: approving here is for
  * THIS app, THIS once — never a blanket "can install/run anything".
  */
-function singleUseLine(req: ChildRequest): string {
-  const what = identityDisplayLabel(req.appLabel, req.appId) ?? "this app";
+function singleUseLine(req: ChildRequest, app?: AskedApp): string {
+  const what = app?.name ?? "this app";
   return req.kind === "install.app"
     ? `You're approving ${what} this once — not letting them install anything else.`
     : `You're allowing ${what} this once — not letting them open anything else.`;
+}
+
+/** The pkg an approval acts on, and what the ward called it, quoted: the
+ *  ward's label is never trusted enough to head the card. */
+function AppIdentity({ app, style }: { app: AskedApp; style?: CSSProperties }) {
+  if (!app.showPkg && !app.wardLabel) return null;
+  return (
+    <p className="card-sub" style={{ ...style, overflowWrap: "anywhere" }} data-testid="asked-app">
+      {app.showPkg && <code>{app.pkg}</code>}
+      {app.showPkg && app.wardLabel && " · "}
+      {app.wardLabel && <>They called it “{app.wardLabel}”</>}
+    </p>
+  );
 }
 
 interface BusyState {
@@ -191,6 +207,8 @@ export function RequestCard({
   const isExtend = req.kind === "time.extend";
   const isArtifact = req.kind === "install.app" || req.kind === "run.program";
   const isAppOpen = req.kind === "app.open";
+  // The hold that opens the app already landed; only the answer is owed.
+  const answerOwed = isAppOpen ? req.appOpenGranted : undefined;
   // Persisted on the REQUEST record (M-1, hardware round 2026-08-03), not
   // component state — a `useState` here reset to the FULL requested amount on
   // remount, which is exactly what happens on a failed send (C-1's error path:
@@ -225,6 +243,7 @@ export function RequestCard({
   const deviceById = new Map<string, Device>(child.devices.map((d) => [d.id, d]));
   const device = req.deviceId ? deviceById.get(req.deviceId) : undefined;
   const deviceLabel = device?.label ?? "their device";
+  const app = askedApp(req, child, deviceStatus);
 
   // Bucket ask: join the raw wire id to the saved group's label — a group
   // renamed/removed since the device asked still renders, by its raw id
@@ -315,6 +334,21 @@ export function RequestCard({
     void run({ action: "approve", window }, () => approveAppOpen(req.id, untilUnix, window));
   };
 
+  // Retries only the answer: the store reuses the landed hold's window.
+  const onSendAnswer = () => {
+    if (!answerOwed) return;
+    void run({ action: "approve", window: answerOwed.window }, () =>
+      approveAppOpen(req.id, answerOwed.untilUnix, answerOwed.window),
+    );
+  };
+
+  /** The hold landed and the answer did not: say so, and offer just that. */
+  const answerOwedNote = (
+    <p className="card-sub" style={{ margin: "8px 0 0" }}>
+      They can open it now. Your answer to their ask hasn&apos;t been sent yet.
+    </p>
+  );
+
   const onDeny = () => run({ action: "deny" }, () => denyRequest(req.id));
 
   // Local-only: signs nothing, tells the ward nothing (see store.tsx's
@@ -398,10 +432,11 @@ export function RequestCard({
         >
           <Avatar name={child.name} color={child.color} size={32} />
           <span className="request-compact-title">
-            {compactTitle(req, child.name, bucketLabel, typeLabel)}
+            {compactTitle(req, child.name, bucketLabel, typeLabel, app)}
           </span>
           <span className="request-compact-more">Details ›</span>
         </button>
+        {app && <AppIdentity app={app} style={{ margin: "6px 0 0" }} />}
         {expired && (
           <p className="card-sub" style={{ color: "var(--warn, #8a5a00)", margin: "8px 0 0" }}>
             This ask expired on the device.
@@ -412,6 +447,7 @@ export function RequestCard({
             {decideError}
           </p>
         )}
+        {answerOwed && !expired && answerOwedNote}
         {stopped && !expired && (
           <div style={{ marginTop: 8 }}>
             <StoppedNotice name={child.name} onAllowBack={allowBack} />
@@ -429,6 +465,10 @@ export function RequestCard({
                 Dismiss
               </Button>
             </>
+          ) : answerOwed ? (
+            <Button className="lever-primary" disabled={isBusy} onClick={onSendAnswer}>
+              {approving ? "Sending…" : "Send answer again"}
+            </Button>
           ) : (
             <>
               {isAppOpen ? (
@@ -492,11 +532,13 @@ export function RequestCard({
         ✕
       </button>
       <div className="row-between" style={{ alignItems: "flex-start", paddingRight: 40 }}>
-        <h2 className="card-title">{displayTitle(req, bucketLabel, typeLabel)}</h2>
+        <h2 className="card-title">{displayTitle(req, bucketLabel, typeLabel, app)}</h2>
         <span style={{ fontSize: 22, lineHeight: 1 }} aria-hidden="true">
           {KIND_EMOJI[req.kind]}
         </span>
       </div>
+
+      {app && <AppIdentity app={app} style={{ margin: "0 0 4px" }} />}
 
       {/* Always make the source clear: this came from a device. */}
       <p
@@ -555,7 +597,7 @@ export function RequestCard({
 
       {req.reason && (
         <p style={{ margin: "10px 0 0" }}>
-          <span className="muted">They said: </span>“{req.reason}”
+          <span className="muted">They said: </span>“{cleanWardText(req.reason)}”
         </p>
       )}
 
@@ -590,7 +632,7 @@ export function RequestCard({
           <span aria-hidden="true" style={{ fontSize: 18, lineHeight: 1.3 }}>
             🔒
           </span>
-          <span style={{ fontSize: "var(--fs-small)" }}>{singleUseLine(req)}</span>
+          <span style={{ fontSize: "var(--fs-small)" }}>{singleUseLine(req, app)}</span>
         </div>
       )}
 
@@ -624,7 +666,8 @@ export function RequestCard({
       {/* app.open: one-tap windows stand in for the usual Approve button —
           granting IS picking how long, there is no separate "approve, then
           decide" step. */}
-      {isAppOpen && (
+      {answerOwed && answerOwedNote}
+      {isAppOpen && !answerOwed && (
         <div style={{ marginTop: 16 }}>
           <div className="field-label" id={`open-label-${req.id}`}>
             Open for…
@@ -666,6 +709,11 @@ export function RequestCard({
       )}
 
       <div style={{ display: "flex", gap: 12, marginTop: 18 }}>
+        {answerOwed && (
+          <Button variant="primary" block className="lever-primary" disabled={isBusy || expired} onClick={onSendAnswer}>
+            {approving ? "Sending…" : "Send answer again"}
+          </Button>
+        )}
         {!isAppOpen && !unknownType && (
           <Button
             variant="primary"
@@ -677,15 +725,17 @@ export function RequestCard({
             {approveLabel}
           </Button>
         )}
-        <Button
-          variant="secondary"
-          block
-          className="lever-primary"
-          disabled={isBusy || expired}
-          onClick={() => void onDeny()}
-        >
-          {denying ? "Saving…" : "Not now"}
-        </Button>
+        {!answerOwed && (
+          <Button
+            variant="secondary"
+            block
+            className="lever-primary"
+            disabled={isBusy || expired}
+            onClick={() => void onDeny()}
+          >
+            {denying ? "Saving…" : "Not now"}
+          </Button>
+        )}
       </div>
 
       {isExtend && askedFor > 0 && !expired && (

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Button, Card, Pill } from "../components/ui";
 import { useCharter } from "../store/store";
-import type { SignerKind } from "../domain/types";
 import { guardianPubkeyHex } from "../signer/guardianKey";
 import { guardianBunkerUri, guardianNpub } from "../signer/guardianPairing";
 import { DEFAULT_RELAYS } from "../signer/config";
@@ -10,11 +9,11 @@ import { KEY_BACKUP_ANCHOR } from "./KeyBackupNudge";
 import KeyBackupSection from "./KeyBackupSection";
 
 // The Parent approval card on Settings: whether this phone signs for the
-// guardian (the built-in key, or My Signet / Heartwood), the pairing link, the
+// guardian (the built-in key, or My Signet), the pairing link, the
 // auto-sign switch, and the key backup section for a key kept on this phone.
 
 export default function SignerCard() {
-  const { state, connectSigner, enableLocalSigner, pairSignet, disconnectSigner, setAutoSign } = useCharter();
+  const { state, enableLocalSigner, pairSignet, disconnectSigner, setAutoSign } = useCharter();
   const signer = state.signer;
   const [busy, setBusy] = useState(false);
   const [pairing, setPairing] = useState(false);
@@ -49,6 +48,15 @@ export default function SignerCard() {
     }
   }
 
+  async function reconnectSignet(saved: string) {
+    setPairError(null);
+    try {
+      await pairSignet(saved);
+    } catch (e) {
+      setPairError(e instanceof Error ? e.message : "Couldn't connect to Signet.");
+    }
+  }
+
   async function doPair() {
     setPairError(null);
     try {
@@ -69,6 +77,30 @@ export default function SignerCard() {
           requests — a second lock on a parent's decisions. Choose the app
           you'll tap to confirm it's really you.
         </p>
+        {signer.reconnect === "heartwood" && (
+          <p role="alert" className="card-sub" style={{ marginBottom: 14, color: "var(--danger, #B23B30)" }}>
+            Heartwood can't be used with Kintrinsic yet, so approval is off and
+            nothing is being sent. Set up approval again below.
+          </p>
+        )}
+        {signer.reconnect === "signet" && (
+          <div className="stack" style={{ marginBottom: 14 }}>
+            <p role="alert" className="card-sub" style={{ margin: 0, color: "var(--danger, #B23B30)" }}>
+              Signet isn't connected, so nothing is being sent. Connect again
+              to send changes.
+            </p>
+            {signer.bunkerUri && !pairing && (
+              <Button block disabled={busy} onClick={() => run(() => reconnectSignet(signer.bunkerUri!))}>
+                Connect Signet again
+              </Button>
+            )}
+            {pairError && !pairing && (
+              <p className="card-sub" style={{ margin: 0, color: "var(--danger, #B23B30)" }}>
+                {pairError}
+              </p>
+            )}
+          </div>
+        )}
         {pairing ? (
           <div className="stack">
             <p className="card-sub" style={{ margin: 0 }}>
@@ -109,7 +141,6 @@ export default function SignerCard() {
             busy={busy}
             onLocal={() => run(enableLocalSigner)}
             onSignet={() => setPairing(true)}
-            onHeartwood={() => run(() => connectSigner("heartwood" as SignerKind))}
           />
         )}
         <p className="card-sub" style={{ marginTop: 12 }}>

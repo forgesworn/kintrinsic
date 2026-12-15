@@ -3,10 +3,11 @@ import { Avatar, Banner, Button, Card, Pill, SectionLabel } from "../components/
 import { liveness, livenessChip } from "../domain/liveness";
 import { useLocalRoute } from "../carrier/useLocalRoute";
 import { appLockNote, deviceHealthNotes } from "../domain/deviceHealth";
+import { rulesMissingOnDevice } from "../domain/rulesMissing";
 import { deviceProblemLine } from "./deviceProblem";
 import type { Child, Device } from "../domain/types";
 import { wardPath, wardSettingsPath } from "../domain/wardRoute";
-import { useCharter } from "../store/store";
+import { useCharter, type ReleaseOutcome } from "../store/store";
 import type { SendResult } from "../store/clauseDelivery";
 import { linuxUpdateOffer, updateAvailable } from "../store/updateCheck";
 import {
@@ -344,9 +345,17 @@ export function ChildDeviceSettings({ child }: { child: Child }) {
 // Manage the child
 // ---------------------------------------------------------------------------
 
+/** "A", "A and B", "A, B and C". */
+function joinLabels(labels: string[]): string {
+  return labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+}
+
 /** Rename / colour and Remove child. */
 export function ChildManage({ child }: { child: Child }) {
-  const { editChild, removeChild } = useCharter();
+  const { editChild, removeChild, removeAnyway } = useCharter();
+  const [confirmingAnyway, setConfirmingAnyway] = useState(false);
+  // Devices whose release did not go: the child's removal waits on them.
+  const unreleased = child.devices.filter((d) => d.releasePending);
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(child.name);
   // The colour spot is how a ward is recognised at a glance on every screen —
@@ -355,6 +364,24 @@ export function ChildManage({ child }: { child: Child }) {
   // with it forever.
   const [draftColor, setDraftColor] = useState(child.color);
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+
+  async function remove() {
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      const r = await removeChild(child.id);
+      if (r.outcome === "released") go("home");
+      else if (r.outcome === "failed") {
+        setRemoveError(
+          `${r.message} ${child.name} is kept, with the devices that weren't released, until you try again.`,
+        );
+      }
+    } finally {
+      setRemoving(false);
+    }
+  }
 
   function save() {
     const next = draftName.trim();
@@ -423,20 +450,53 @@ export function ChildManage({ child }: { child: Child }) {
               connects.
             </Banner>
             <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
-              <Button variant="secondary" block onClick={() => setConfirmingRemove(false)}>
+              <Button variant="secondary" block disabled={removing} onClick={() => setConfirmingRemove(false)}>
                 Keep
               </Button>
-              <Button
-                variant="danger"
-                block
-                onClick={() => {
-                  removeChild(child.id);
-                  go("home");
-                }}
-              >
-                Remove {child.name}
+              <Button variant="danger" block disabled={removing} onClick={() => void remove()}>
+                {removeError ? "Try again" : `Remove ${child.name}`}
               </Button>
             </div>
+            {removeError && (
+              <p role="alert" className="card-sub" style={{ marginTop: 8, color: "var(--danger, #B23B30)" }}>
+                {removeError}
+              </p>
+            )}
+            {removeError && unreleased.length > 0 && !confirmingAnyway && (
+              <Button
+                variant="secondary"
+                block
+                style={{ marginTop: 8 }}
+                disabled={removing}
+                onClick={() => setConfirmingAnyway(true)}
+              >
+                Remove anyway
+              </Button>
+            )}
+            {removeError && unreleased.length > 0 && confirmingAnyway && (
+              <div style={{ marginTop: 10 }}>
+                <Banner tone="warn">
+                  Remove {child.name} without releasing {joinLabels(unreleased.map((d) => d.label))}?{" "}
+                  {unreleased.length === 1 ? "It" : "They"} will stay locked to the last rules you
+                  sent, and can no longer be changed from this app.
+                </Banner>
+                <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
+                  <Button variant="secondary" block onClick={() => setConfirmingAnyway(false)}>
+                    Keep
+                  </Button>
+                  <Button
+                    variant="danger"
+                    block
+                    onClick={() => {
+                      removeAnyway(child.id);
+                      go("home");
+                    }}
+                  >
+                    Remove anyway
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Card>
@@ -471,9 +531,40 @@ export function DevicePage({
 }
 
 function DeviceDetail({ child, device, onDone }: { child: Child; device: Device; onDone: () => void }) {
-  const { unpairDevice, removeDevice, reconnectDevice, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
+  const { unpairDevice, removeDevice, retryRelease, removeAnyway, reconnectDevice, resendRules, deviceStatus, updateManifest, debManifest, sendLinuxUpdate } =
     useCharter();
+  // "Remove anyway" waits for its own confirmation.
+  const [confirmingAnyway, setConfirmingAnyway] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
+  const [releasing, setReleasing] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendNote, setResendNote] = useState<string | null>(null);
+
+  async function sendRulesAgain() {
+    setResending(true);
+    setResendNote(null);
+    try {
+      if (!device.devicePubkey) return;
+      const r = await resendRules(child.id, device.devicePubkey, device.label);
+      setResendNote(r.outcome === "nothing" ? `${child.name} has no rules to send yet.` : r.message);
+    } catch (e) {
+      setResendNote(e instanceof Error ? e.message : "Couldn't send their rules.");
+    } finally {
+      setResending(false);
+    }
+  }
+
+  // A release changes nothing until it is signed and sent: cancel leaves the
+  // device as it was, failure marks it release pending (shown below).
+  async function release(fn: () => Promise<ReleaseOutcome>) {
+    setReleasing(true);
+    try {
+      const r = await fn();
+      if (r.outcome === "released") onDone();
+    } finally {
+      setReleasing(false);
+    }
+  }
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   // `true` once the update reached the computer; a "queued" object when it is
   // only held for the home network — which must not read as sent.
@@ -580,7 +671,20 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
               <a href={`#/${wardSettingsPath(child.id)}`}>{child.name}’s settings</a>, under “All of {child.name}’s devices”.
             </div>
           )}
-          {health && health.attempts > 2 && (
+          {health?.terminal && (
+            <div className="card-sub" style={WARN}>
+              This phone refused the update for good
+              {health.lastError ? ` (${health.lastError})` : ""}
+              {health.retryAtUnix
+                ? ` and won't try it again before ${new Date(health.retryAtUnix * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.`
+                : "."}{" "}
+              Check the update is meant for this phone.
+              {installsOpen
+                ? " You can repair it by cable while installs are open."
+                : ` Allow installs from ${child.name}’s page to repair it by cable.`}
+            </div>
+          )}
+          {health && !health.terminal && health.attempts > 2 && (
             <div className="card-sub" style={WARN}>
               Update isn’t completing — {health.lastError ?? "the install keeps failing"} (
               {health.attempts} tries since {new Date(health.sinceUnix * 1000).toLocaleDateString()}).
@@ -624,6 +728,12 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
             </div>
           )}
           {updateArrived && <div className="card-sub">Updated ✓</div>}
+          {rulesMissingOnDevice(child, device, status) && (
+            <div className="card-sub" style={WARN} role="alert">
+              {device.label} says it has no rules from you, but {child.name} has rules here. Use
+              “Send rules again to this device” below.
+            </div>
+          )}
           {healthNotes.length > 0 && healthStale && (
             <div className="card-sub" style={WARN}>
               This device hasn't reported in a while — the notes below may be out of date.
@@ -703,13 +813,84 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
           action there is — and with "Approve without the extra tap" on, no
           sign sheet stands in front of it. One mis-tap must not un-govern a
           device, so it gets the same two-step confirm as removing a child. */}
+      {device.releasePending && (
+        <Card className="device-section">
+          <Banner tone="warn">
+            Release pending: {device.label} was not released. {device.releasePending.error} It keeps
+            following your rules until it is.
+          </Banner>
+          <Button
+            block
+            style={{ marginTop: 10 }}
+            disabled={releasing}
+            aria-label={`Try releasing ${device.label} again`}
+            onClick={() => void release(() => retryRelease(child.id, device.id))}
+          >
+            Try again
+          </Button>
+          {/* For a device that can never answer: lost, wiped, or waiting for a
+              home network it will not come back to. Never done silently. */}
+          {!confirmingAnyway ? (
+            <Button
+              variant="secondary"
+              block
+              style={{ marginTop: 8 }}
+              disabled={releasing}
+              onClick={() => setConfirmingAnyway(true)}
+            >
+              {device.releasePending.action === "unpair" ? "Disconnect anyway" : "Remove anyway"}
+            </Button>
+          ) : (
+            <div style={{ marginTop: 10 }}>
+              <Banner tone="warn">
+                {device.releasePending.action === "unpair" ? "Disconnect" : "Remove"} {device.label} without
+                releasing it? {device.label} will stay locked to the last rules you sent, and can no
+                longer be changed from this app.
+              </Banner>
+              <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
+                <Button variant="secondary" block onClick={() => setConfirmingAnyway(false)}>
+                  Keep it
+                </Button>
+                <Button
+                  variant="danger"
+                  block
+                  onClick={() => {
+                    const removed = device.releasePending?.action !== "unpair";
+                    removeAnyway(child.id, device.id);
+                    setConfirmingAnyway(false);
+                    if (removed) onDone();
+                  }}
+                >
+                  {device.releasePending.action === "unpair" ? "Disconnect anyway" : "Remove anyway"}
+                </Button>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
+
       <Card className="device-section">
         {paired ? (
           <>
+            <Button
+              variant="secondary"
+              block
+              disabled={resending}
+              aria-label={`Send rules again to ${device.label}`}
+              onClick={() => void sendRulesAgain()}
+            >
+              {resending ? "Sending…" : "Send rules again to this device"}
+            </Button>
+            {resendNote && (
+              <p className="card-sub" aria-live="polite" style={{ margin: "8px 0" }}>
+                {resendNote}
+              </p>
+            )}
             {!confirmingDisconnect && (
               <Button
                 variant="secondary"
                 block
+                style={{ marginTop: 8 }}
                 aria-label={`Disconnect ${device.label}`}
                 onClick={() => setConfirmingDisconnect(true)}
               >
@@ -723,16 +904,16 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
                   limit lifts — and it would need pairing again to come back.
                 </Banner>
                 <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
-                  <Button variant="secondary" block onClick={() => setConfirmingDisconnect(false)}>
+                  <Button variant="secondary" block disabled={releasing} onClick={() => setConfirmingDisconnect(false)}>
                     Keep
                   </Button>
                   <Button
                     variant="danger"
                     block
+                    disabled={releasing}
                     onClick={() => {
                       setConfirmingDisconnect(false);
-                      unpairDevice(child.id, device.id);
-                      onDone();
+                      void release(() => unpairDevice(child.id, device.id));
                     }}
                   >
                     Disconnect {device.label}
@@ -756,10 +937,8 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
               variant="danger"
               block
               aria-label={`Remove ${device.label}`}
-              onClick={() => {
-                removeDevice(child.id, device.id);
-                onDone();
-              }}
+              disabled={releasing}
+              onClick={() => void release(() => removeDevice(child.id, device.id))}
             >
               Remove
             </Button>

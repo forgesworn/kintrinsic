@@ -182,6 +182,17 @@ describe("parseRequest — app.open (named times' on-request apps)", () => {
     ts: 1_700_000_000,
   };
 
+  it("cleans invisible format characters out of the ward's label and reason", () => {
+    const r = parseRequest(
+      JSON.stringify({
+        ...base,
+        params: { pkg: "com.roblox.client", label: "\u202EBBC Bitesize", reason: "pl\u200Bease \u{1F64F}" },
+      }),
+    );
+    expect(r?.op === "app.open" && r.params.label).toBe("BBC Bitesize");
+    expect(r?.op === "app.open" && r.params.reason).toBe("please \u{1F64F}");
+  });
+
   it("accepts a well-formed ask (pkg only)", () => {
     const r = parseRequest(
       JSON.stringify({ ...base, params: { pkg: "com.mojang.minecraftpe" } }),

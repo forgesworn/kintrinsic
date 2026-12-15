@@ -36,6 +36,8 @@ import {
 import type {
   DecisionContext,
   GiftOptions,
+  ReleaseResult,
+  ReleaseTarget,
   ScreenLockResetOutcome,
   ScreenLockResetTarget,
   SignOutcome,
@@ -45,6 +47,7 @@ import type {
 import { FREE_TIME_ID, isValidTimeId } from "../wire/times";
 import { SignerCancelled, type ConfirmGate } from "./mockSigner";
 import { relayConfigTemplate } from "../wire/relayConfig";
+import { SignTimeoutError } from "./signTimeout";
 import { localRouteAvailable } from "../carrier/localLink";
 import {
   QueuedForHomeNetworkError,
@@ -359,6 +362,32 @@ export class RealSigner implements Signer {
     }
   }
 
+  /**
+   * Sign and send for each device in turn. A signer that stops answering
+   * fails that device and every one after it (each would only wait out the
+   * same timeout), so the batch says which devices were not sent rather than
+   * hanging or claiming the rest.
+   */
+  private async eachDevice<D extends { pubkey: string }>(
+    held: SendBatch,
+    devices: D[],
+    fn: (device: D) => Promise<void>,
+  ): Promise<void> {
+    let timedOut: SignTimeoutError | undefined;
+    for (const device of devices) {
+      if (!timedOut) {
+        try {
+          await fn(device);
+          continue;
+        } catch (e) {
+          if (!(e instanceof SignTimeoutError)) throw e;
+          timedOut = e;
+        }
+      }
+      held.failed.push({ machine: device.pubkey, error: timedOut.message, cause: timedOut });
+    }
+  }
+
   private nameOf(machine: string): string {
     return this.deps.deviceName?.(machine) ?? "their device";
   }
@@ -410,13 +439,83 @@ export class RealSigner implements Signer {
   }
 
   async signClause(childId: string, policy: Policy): Promise<SignOutcome> {
+    if (!this.guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    await this.authorize("clause", `Rule change for ${target.name ?? childId} (${policy.id})`);
+    return this.sendClause(childId, policy);
+  }
+
+  /**
+   * Send several of a child's policies under ONE confirmation (a resend of
+   * the standing rules), to the one device `machine` only: a resend must
+   * never lay this phone's copy over newer rules on the child's other
+   * devices. Each is sent on its own and reported on its own: one that fails
+   * never hides or stops the others. App rules go as one `apprules` clause,
+   * the whole set, empty when there are none, so a removal that never
+   * reached the device is undone by the resend too.
+   */
+  async signClauses(
+    childId: string,
+    policies: Policy[],
+    detail: string,
+    machine: string,
+  ): Promise<Array<SignOutcome | { error: unknown }>> {
+    if (!this.guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    if (!target.devices.some((d) => d.pubkey === machine)) {
+      throw new Error("That device is no longer paired, so nothing was sent.");
+    }
+    await this.authorize("clause", detail);
+    const out: Array<SignOutcome | { error: unknown }> = [];
+    for (const policy of policies.filter((p) => p.scope.kind !== "app")) {
+      try {
+        out.push(await this.sendClause(childId, policy, machine));
+      } catch (error) {
+        out.push({ error });
+      }
+    }
+    try {
+      out.push(await this.sendAppRules(childId, this.liveAppRules(childId), machine));
+    } catch (error) {
+      out.push({ error });
+    }
+    return out;
+  }
+
+  /** The child's app rules that stand: a rule whose removal is still
+   *  waiting to be sent is already gone from every set this phone signs. */
+  private liveAppRules(childId: string, except?: string): Policy[] {
+    return (this.deps.childPolicies?.(childId) ?? []).filter(
+      (p) => p.scope.kind === "app" && !p.removalPending && p.id !== except,
+    );
+  }
+
+  /** Sign and send one `apprules` clause with exactly `rules`. */
+  private async sendAppRules(childId: string, rules: Policy[], machine?: string): Promise<SignOutcome> {
     const guardian = this.guardian;
     if (!guardian) throw new Error("signer not connected");
     const target = this.deps.resolveChild(childId);
     if (!target) throw new Error(`unknown child: ${childId}`);
     const held = new SendBatch();
+    const issuedAt = this.nextIssuedAt();
+    const clause: ClausePayload = { v: 1, kind: "apprules", issuedAt, body: appRulesToGrant(rules, issuedAt) };
+    if (target.subject) clause.subject = target.subject;
+    await this.eachDevice(held, target.devices.filter((d) => !machine || d.pubkey === machine), async (device) => {
+      const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
+      await this.send(target.relays, wrap, CLAUSE_META, held);
+    });
+    return this.settle(held);
+  }
 
-    await this.authorize("clause", `Rule change for ${target.name ?? childId} (${policy.id})`);
+  private async sendClause(childId: string, policy: Policy, machine?: string): Promise<SignOutcome> {
+    const guardian = this.guardian;
+    if (!guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    const devices = target.devices.filter((d) => !machine || d.pubkey === machine);
+    const held = new SendBatch();
 
     const issuedAt = this.nextIssuedAt();
     if (policy.scope.kind === "app") {
@@ -424,10 +523,10 @@ export class RealSigner implements Signer {
       // is the same set for every device — per-app rules are not splittable.
       const clauses = this.appRulesClauses(childId, policy, target.subject, issuedAt);
       for (const clause of clauses) {
-        for (const device of target.devices) {
+        await this.eachDevice(held, devices, async (device) => {
           const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
           await this.send(target.relays, wrap, CLAUSE_META, held);
-        }
+        });
       }
       return this.settle(held);
     }
@@ -437,14 +536,14 @@ export class RealSigner implements Signer {
     // this is the identical clause for everyone, byte for byte, exactly as
     // before per-device rules existed. `effectivePolicyForDevice` also strips
     // the override map, so no device ever learns its siblings' rules.
-    for (const device of target.devices) {
+    await this.eachDevice(held, devices, async (device) => {
       const effective = effectivePolicyForDevice(policy, device.id);
       const clauses = policyToClauses(target.subject, effective, issuedAt);
       for (const clause of clauses) {
         const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
         await this.send(target.relays, wrap, CLAUSE_META, held);
       }
-    }
+    });
     return this.settle(held);
   }
 
@@ -870,15 +969,27 @@ export class RealSigner implements Signer {
    * commit) copy in the child's policy list — so the device receives the
    * parent's true current per-app intent for every app at once.
    */
+  /**
+   * Removing an app rule: the `apprules` clause replaces the whole set, so the
+   * device only stops enforcing a rule once it is sent the set WITHOUT it —
+   * an empty one when it was the last.
+   */
+  async signAppRulesWithout(childId: string, policyId: string, label: string): Promise<SignOutcome> {
+    const guardian = this.guardian;
+    if (!guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    await this.authorize("clause", `Remove the rules for ${label} for ${target.name ?? childId}`);
+    return this.sendAppRules(childId, this.liveAppRules(childId, policyId));
+  }
+
   private appRulesClauses(
     childId: string,
     saved: Policy,
     subject: string | null,
     issuedAt: number,
   ): ClausePayload[] {
-    const others = (this.deps.childPolicies?.(childId) ?? []).filter(
-      (p) => p.scope.kind === "app" && p.id !== saved.id,
-    );
+    const others = this.liveAppRules(childId, saved.id);
     const body = appRulesToGrant([...others, saved], issuedAt);
     const clause: ClausePayload = { v: 1, kind: "apprules", issuedAt, body };
     if (subject) clause.subject = subject;
@@ -907,6 +1018,42 @@ export class RealSigner implements Signer {
     const wrap = await giftWrapRelease(machinePubkey, guardian, this.deps.now());
     await this.deps.publish(relays, wrap);
     return { ok: true };
+  }
+
+  /**
+   * RELEASE several devices under one confirmation, each sent on its own: a
+   * device the relays would not take is reported, never hidden behind the
+   * others, and never stops the rest.
+   */
+  async releaseDevices(targets: ReleaseTarget[], detail?: string): Promise<ReleaseResult[]> {
+    const guardian = this.guardian;
+    if (!guardian) throw new Error("Not sent: your signer isn't connected. Reconnect it and try again.");
+    const real = targets.filter((t) => /^[0-9a-f]{64}$/.test(t.machine));
+    if (real.length === 0) return targets.map((t) => ({ machine: t.machine }));
+    await this.authorize(
+      "clause",
+      detail ??
+        (real.length === 1
+          ? real[0].label
+            ? `Disconnect ${real[0].label} — it stops following your rules`
+            : `Release device ${shortNpub(real[0].machine)}`
+          : `Disconnect ${real.map((t) => t.label ?? shortNpub(t.machine)).join(", ")} — they stop following your rules`),
+    );
+    const out: ReleaseResult[] = [];
+    for (const t of targets) {
+      if (!real.includes(t)) {
+        out.push({ machine: t.machine });
+        continue;
+      }
+      try {
+        const wrap = await giftWrapRelease(t.machine, guardian, this.deps.now());
+        await this.deps.publish(t.relays, wrap);
+        out.push({ machine: t.machine });
+      } catch (err) {
+        out.push({ machine: t.machine, error: err instanceof Error ? err.message : "Couldn't send it." });
+      }
+    }
+    return out;
   }
 
   /**

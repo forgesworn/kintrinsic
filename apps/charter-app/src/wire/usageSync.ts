@@ -53,6 +53,9 @@ export interface UsageSyncPayload {
   spentElsewhereWeekSecs?: number;
   /** Union of the OTHER devices' active minutes (MinuteSet b64url). */
   elsewhereMinutesToday?: string;
+  /** Union of the OTHER devices' chargeable minutes (learning excluded),
+   *  same encoding. */
+  elsewhereChargeableMinutesToday?: string;
 }
 
 /** One device's contribution to a child's day, as Kintrinsic knows it. */
@@ -60,6 +63,8 @@ export interface DeviceDayUsage {
   machine: string;
   secs: number;
   minutesB64?: string;
+  /** Its chargeable minutes that day (STATUS `chargeableMinutesToday`). */
+  chargeableB64?: string;
 }
 
 /**
@@ -85,17 +90,20 @@ export function buildUsageSyncForDevice(opts: {
   );
 
   const contributing = others.filter((d) => d.secs > 0);
-  let elsewhereMinutesToday: string | undefined;
-  if (contributing.length > 0) {
-    const journals = contributing.map((d) => (d.minutesB64 ? decodeMinutes(d.minutesB64) : null));
-    if (journals.every((j) => j !== null)) {
-      const union = (journals as Uint8Array[]).reduce(
-        (acc, j) => unionMinutes(acc, j),
-        emptyMinutes(),
-      );
-      elsewhereMinutesToday = encodeMinutes(union);
-    }
-  }
+  // Each union only when EVERY other device with usage that day reported its
+  // journal: a partial union would undercount the one that did not, so the
+  // field is left out and the warden falls back (contract §USAGE_SYNC).
+  const unionOf = (pick: (d: DeviceDayUsage) => string | undefined): string | undefined => {
+    if (contributing.length === 0) return undefined;
+    const journals = contributing.map((d) => {
+      const b64 = pick(d);
+      return b64 ? decodeMinutes(b64) : null;
+    });
+    if (!journals.every((j) => j !== null)) return undefined;
+    return encodeMinutes((journals as Uint8Array[]).reduce((acc, j) => unionMinutes(acc, j), emptyMinutes()));
+  };
+  const elsewhereMinutesToday = unionOf((d) => d.minutesB64);
+  const elsewhereChargeableMinutesToday = unionOf((d) => d.chargeableB64);
 
   const payload: UsageSyncPayload = {
     v: 1,
@@ -105,5 +113,6 @@ export function buildUsageSyncForDevice(opts: {
     spentElsewhereTodaySecs,
   };
   if (elsewhereMinutesToday) payload.elsewhereMinutesToday = elsewhereMinutesToday;
+  if (elsewhereChargeableMinutesToday) payload.elsewhereChargeableMinutesToday = elsewhereChargeableMinutesToday;
   return payload;
 }

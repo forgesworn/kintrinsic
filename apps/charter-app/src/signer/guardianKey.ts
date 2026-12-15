@@ -267,14 +267,51 @@ export function clearGuardianKey(): void {
  * pairings revive with no re-pairing.
  */
 export function importGuardianKey(secret: Uint8Array): void {
+  stageGuardianKey(secret).commit();
+}
+
+/** A restored key written and read back, but not sealed yet: `rollback` puts
+ *  the previous key back exactly as it was, `commit` seals the new one. */
+export interface StagedGuardianKey {
+  commit(): void;
+  rollback(): void;
+}
+
+/**
+ * Write a restored key and check it landed, keeping everything needed to undo
+ * it: a restore that fails after this step must leave the old key in place.
+ * Throws, with the old key restored, when the write did not land. Sealing
+ * waits for `commit`, so nothing can rewrite storage after a rollback.
+ */
+export function stageGuardianKey(secret: Uint8Array): StagedGuardianKey {
   if (secret.length !== 32) throw new Error("guardian secret must be 32 bytes");
+  const before = { v1: getItem(KEY_V1), v2: getItem(KEY_V2), cached, unreadable, initialised };
+  const rollback = () => {
+    cached = before.cached;
+    unreadable = before.unreadable;
+    initialised = before.initialised;
+    restoreItem(KEY_V1, before.v1);
+    restoreItem(KEY_V2, before.v2);
+  };
+  const encoded = nip19.nsecEncode(secret);
+  try {
+    // Same order and same reason as minting: land it durably, then seal.
+    localStorage.setItem(KEY_V1, encoded);
+    localStorage.removeItem(KEY_V2);
+    if (localStorage.getItem(KEY_V1) !== encoded) throw new Error("read back differs");
+  } catch {
+    rollback();
+    throw new Error("Couldn't save the restored key on this device. Nothing was changed.");
+  }
   cached = secret;
   unreadable = false;
   initialised = true;
-  // Same order and same reason as minting: land it durably, then seal.
-  setItem(KEY_V1, nip19.nsecEncode(secret));
-  removeItem(KEY_V2);
-  void sealAndRetireV1(secret);
+  return { commit: () => void sealAndRetireV1(secret), rollback };
+}
+
+function restoreItem(key: string, value: string | null): void {
+  if (value === null) removeItem(key);
+  else setItem(key, value);
 }
 
 /** Test seam — forget what this module cached, as a page reload would. */

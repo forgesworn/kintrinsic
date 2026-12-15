@@ -4,20 +4,19 @@ import { Button } from "../components/ui";
  * How a parent turns on parent approval.
  *
  * "Set up on this phone" is the plain, recommended choice: the key is made and
- * kept right here, with no other app. Signet and Heartwood are for the few
- * people who already run one of them, so they sit under a collapsed
- * "Other ways" section instead of competing for the same attention.
+ * kept right here, with no other app. Signet is for the few people who
+ * already run it, so it sits under a collapsed "Other ways" section instead
+ * of competing for the same attention. Heartwood is not offered: there is no
+ * transport for it yet, so choosing it could only pretend to sign.
  */
 export default function ApprovalSetupChoices({
   busy,
   onLocal,
   onSignet,
-  onHeartwood,
 }: {
   busy: boolean;
   onLocal: () => void;
   onSignet: () => void;
-  onHeartwood: () => void;
 }) {
   return (
     <div className="stack">
@@ -26,7 +25,7 @@ export default function ApprovalSetupChoices({
       </Button>
       <details>
         <summary style={{ cursor: "pointer", fontWeight: 600 }}>
-          Other ways (for people who already use Signet or Heartwood)
+          Other ways (for people who already use Signet)
         </summary>
         <div className="stack" style={{ marginTop: 12 }}>
           <p className="card-sub" style={{ margin: 0 }}>
@@ -35,13 +34,6 @@ export default function ApprovalSetupChoices({
           </p>
           <Button variant="secondary" block disabled={busy} onClick={onSignet}>
             Set up with Signet
-          </Button>
-          <p className="card-sub" style={{ margin: 0 }}>
-            Heartwood is another key-keeping app. Pick it only if you
-            already have it set up.
-          </p>
-          <Button variant="secondary" block disabled={busy} onClick={onHeartwood}>
-            Set up with Heartwood
           </Button>
         </div>
       </details>

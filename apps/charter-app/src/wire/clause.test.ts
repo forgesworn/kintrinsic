@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AppsPolicy, Policy, Schedule, Budget, WebPolicy } from "../domain/types";
+import type { AppsPolicy, Policy, Schedule, Budget, WebPolicy, Lifeline } from "../domain/types";
 import type { GrantBudget, GrantSchedule } from "./types";
 import {
   appRulesToGrant,
@@ -244,6 +244,7 @@ describe("lifelineToGrant / policyToClauses lifeline (spec D9)", () => {
       v: 1,
       numbers: [{ label: "Mum", number: "+44 7700 900123" }],
       issuedAt: AT,
+      emergencyServices: true,
     });
   });
 
@@ -259,21 +260,18 @@ describe("lifelineToGrant / policyToClauses lifeline (spec D9)", () => {
   });
 
   // v2 (2026-07-24): 5 numbers, the platform emergency entry, break-glass.
-  it("keeps a v1 payload byte-identical when the v2 options are untouched", () => {
-    const p = devicePolicy({
-      lifeline: {
-        numbers: [{ label: "Mum", number: "+44 7700 900123" }],
-        emergencyServices: false,
-      },
-    });
-    const body = policyToClauses(SUBJECT, p, AT).find((c) => c.kind === "lifeline")!.body;
-    // Untouched means ABSENT on the wire — an older device must see exactly
-    // what it saw before.
-    expect(body).toEqual({
-      v: 1,
-      numbers: [{ label: "Mum", number: "+44 7700 900123" }],
-      issuedAt: AT,
-    });
+  // The device shows the emergency call button unless told false, so the
+  // app always says which, and a family that never chose has it on.
+  it("always sends the emergency call button, on unless turned off here", () => {
+    const numbers = [{ label: "Mum", number: "+44 7700 900123" }];
+    const sent = (lifeline: Lifeline) =>
+      (policyToClauses(SUBJECT, devicePolicy({ lifeline }), AT).find((c) => c.kind === "lifeline")!
+        .body as { emergencyServices?: boolean }).emergencyServices;
+    expect(sent({ numbers })).toBe(true);
+    // An earlier version stored false as its default and never sent it.
+    expect(sent({ numbers, emergencyServices: false })).toBe(true);
+    expect(sent({ numbers, emergencyServices: true, emergencyServicesChosen: true })).toBe(true);
+    expect(sent({ numbers, emergencyServices: false, emergencyServicesChosen: true })).toBe(false);
   });
 
   it("says break-glass OFF out loud — the device reads an absent field as ON", () => {

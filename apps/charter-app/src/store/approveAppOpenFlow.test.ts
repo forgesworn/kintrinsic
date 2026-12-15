@@ -96,3 +96,46 @@ describe("runApproveAppOpenFlow: a hold queued for a device that isn't home", ()
     expect(result).toEqual({ outcome: "decision-cancelled" });
   });
 });
+
+describe("runApproveAppOpenFlow: the hold and the answer are recorded apart", () => {
+  it("records the landed hold before the answer is tried, and reports a thrown answer without refusing", async () => {
+    const calls: string[] = [];
+    const result = await runApproveAppOpenFlow({
+      saveHold: async () => {
+        calls.push("saveHold");
+        return { outcome: "sent" as const, wraps: ["w1"] };
+      },
+      recordHold: (d) => calls.push(`recordHold:${d.outcome}`),
+      sendDecision: async () => {
+        calls.push("sendDecision");
+        throw new Error("relays unreachable");
+      },
+    });
+    expect(calls).toEqual(["saveHold", "recordHold:sent", "sendDecision"]);
+    expect(result).toEqual({ outcome: "answer-failed", message: "relays unreachable" });
+  });
+
+  it("a retry after the hold landed sends only the answer, never a second hold", async () => {
+    const saveHold = vi.fn(async () => ({ outcome: "sent" as const }));
+    const recordHold = vi.fn();
+    const result = await runApproveAppOpenFlow({
+      holdLanded: true,
+      saveHold,
+      recordHold,
+      sendDecision: async () => true,
+    });
+    expect(result).toEqual({ outcome: "approved" });
+    expect(saveHold).not.toHaveBeenCalled();
+    expect(recordHold).not.toHaveBeenCalled();
+  });
+
+  it("a refused hold records nothing", async () => {
+    const recordHold = vi.fn();
+    await runApproveAppOpenFlow({
+      saveHold: async () => ({ outcome: "cancelled" as const }),
+      recordHold,
+      sendDecision: async () => true,
+    });
+    expect(recordHold).not.toHaveBeenCalled();
+  });
+});

@@ -26,12 +26,12 @@ export default function GuardianRecovery({ onResolved }: { onResolved: () => voi
       // so a v1-only decrypt here refused every real backup and left "start
       // fresh" — orphaning every pairing — as the only way off this screen.
       const { recoverGuardianBackup } = await import("../signer/keyBackup");
-      const { exportPersistedState, importPersistedState } = await import("../store/store");
+      const { exportPersistedState } = await import("../store/store");
       const backup = await recoverGuardianBackup(blob, pass, exportPersistedState());
-      await restoreGuardianKey(backup.secret); // overwrites the corrupt value
+      // Overwrites the corrupt key; with no household on this phone, the
+      // backup's is staged first. Nothing changes if either does not land.
+      await restoreGuardianKey(backup.secret, backup.stateJson ?? undefined);
       if (backup.stateJson) {
-        // No household on this phone — install the backup's and boot from it.
-        importPersistedState(backup.stateJson);
         window.location.reload();
         return;
       }

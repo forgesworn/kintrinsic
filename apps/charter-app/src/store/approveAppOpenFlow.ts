@@ -15,8 +15,14 @@
 import type { ClauseDelivery } from "./clauseDelivery";
 
 export interface ApproveAppOpenFlowDeps {
+  /** Set when an earlier attempt already landed the hold: only the answer is
+   *  sent this time, never a second hold. */
+  holdLanded?: boolean;
   /** Sign + save the `apps` clause carrying the `AppHold`. */
   saveHold: () => Promise<ClauseDelivery>;
+  /** Record that the hold landed, before the answer is tried, so a failed or
+   *  declined answer can be retried on its own. */
+  recordHold?: (delivery: Extract<ClauseDelivery, { outcome: "sent" | "queued" }>) => void;
   /** Sign + publish the plain Decision echo. Resolves `false` only when the
    *  confirm was declined (never claim minutes travelled when nothing was
    *  signed). */
@@ -32,6 +38,9 @@ export type ApproveAppOpenOutcome =
    *  app opens), only the courtesy "closes the loop" signal didn't send. Not
    *  an error: nothing to refuse, nothing false was claimed either. */
   | { outcome: "decision-cancelled" }
+  /** The hold landed but the answer failed to send. The app can open; only
+   *  the answer is left to retry. */
+  | { outcome: "answer-failed"; message: string }
   /** The clause never reached the wire — refuse the WHOLE approval. Neither
    *  step is allowed to proceed past this. */
   | { outcome: "refused"; message: string };
@@ -56,6 +65,7 @@ function refusalMessage(
 export async function runApproveAppOpenFlow(
   deps: ApproveAppOpenFlowDeps,
 ): Promise<ApproveAppOpenOutcome> {
+  if (deps.holdLanded) return answer(deps, undefined);
   const delivery = await deps.saveHold();
   // A hold the carrier is keeping for the home network IS signed and WILL
   // reach the device and open the app. Calling that "nothing was changed"
@@ -64,9 +74,20 @@ export async function runApproveAppOpenFlow(
   if (delivery.outcome !== "sent" && delivery.outcome !== "queued") {
     return { outcome: "refused", message: refusalMessage(delivery) };
   }
-  const ok = await deps.sendDecision();
+  deps.recordHold?.(delivery);
+  return answer(deps, delivery.outcome === "queued" ? delivery : undefined);
+}
+
+async function answer(
+  deps: ApproveAppOpenFlowDeps,
+  holdQueued: Extract<ClauseDelivery, { outcome: "queued" }> | undefined,
+): Promise<ApproveAppOpenOutcome> {
+  let ok: boolean;
+  try {
+    ok = await deps.sendDecision();
+  } catch (e) {
+    return { outcome: "answer-failed", message: e instanceof Error ? e.message : String(e) };
+  }
   if (!ok) return { outcome: "decision-cancelled" };
-  return delivery.outcome === "queued"
-    ? { outcome: "approved", holdQueued: delivery }
-    : { outcome: "approved" };
+  return holdQueued ? { outcome: "approved", holdQueued } : { outcome: "approved" };
 }

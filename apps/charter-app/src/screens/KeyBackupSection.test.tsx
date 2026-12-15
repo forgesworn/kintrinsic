@@ -62,17 +62,81 @@ describe("key backup section records an export", () => {
     expect(isKeyBackedUp(PK)).toBe(false);
   });
 
-  it("counts a copy", () => {
-    Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn() }, configurable: true });
-    act(() => button("Copy")!.click());
+  afterEach(() => {
+    delete window.CharterCarrier;
+  });
+
+  it("counts a copy the clipboard took", async () => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn(async () => {}) }, configurable: true });
+    await act(async () => button("Copy")!.click());
     expect(isKeyBackedUp(PK)).toBe(true);
   });
 
-  it("counts a download", () => {
+  it("does not count a copy the clipboard refused, or with no clipboard", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: vi.fn(async () => Promise.reject(new Error("denied"))) },
+      configurable: true,
+    });
+    await act(async () => button("Copy")!.click());
+    expect(isKeyBackedUp(PK)).toBe(false);
+    expect(container.textContent).toContain("Couldn't copy it here");
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    await act(async () => button("Copy")!.click());
+    expect(isKeyBackedUp(PK)).toBe(false);
+  });
+
+  it("counts a browser download only once the guardian says it saved", () => {
     URL.createObjectURL = vi.fn(() => "blob:x");
     URL.revokeObjectURL = vi.fn();
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     act(() => button("Download .txt")!.click());
+    expect(isKeyBackedUp(PK)).toBe(false);
+    act(() => button("Yes, the file is saved")!.click());
     expect(isKeyBackedUp(PK)).toBe(true);
+  });
+
+  it("in the Android shell, counts a file only when the shell says it was written", async () => {
+    let phase = "picking";
+    const saveBackup = vi.fn(() => "started");
+    window.CharterCarrier = {
+      provision: vi.fn(),
+      isCarrier: () => true,
+      saveBackup,
+      saveBackupState: () => JSON.stringify({ phase, error: null }),
+    };
+    act(() => root.render(<KeyBackupSection busy={false} />));
+    await act(async () => button("Download .txt")!.click());
+    expect(saveBackup).toHaveBeenCalledWith("CHARTER-KEYBAK.test", "kintrinsic-guardian-backup.txt");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 350));
+    });
+    expect(isKeyBackedUp(PK)).toBe(false);
+    phase = "saved";
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 350));
+    });
+    expect(isKeyBackedUp(PK)).toBe(true);
+  });
+
+  it("in the Android shell, a cancelled save does not count", async () => {
+    window.CharterCarrier = {
+      provision: vi.fn(),
+      isCarrier: () => true,
+      saveBackup: () => "started",
+      saveBackupState: () => JSON.stringify({ phase: "cancelled", error: null }),
+    };
+    act(() => root.render(<KeyBackupSection busy={false} />));
+    await act(async () => button("Download .txt")!.click());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 350));
+    });
+    expect(isKeyBackedUp(PK)).toBe(false);
+  });
+
+  it("hides Download in an older Android shell that cannot save a file", () => {
+    window.CharterCarrier = { provision: vi.fn(), isCarrier: () => true };
+    act(() => root.render(<KeyBackupSection busy={false} />));
+    expect(button("Download .txt")).toBeUndefined();
+    expect(button("Copy")).toBeDefined();
   });
 });

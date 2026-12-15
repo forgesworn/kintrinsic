@@ -3,6 +3,9 @@
 // an instruction ("save their rules again") — this closes the loop by
 // resending the child's standing charter automatically once the claim lands.
 //
+// The same holds for `confirmPairing` (a code or QR pairing) and
+// `reconnectDevice` (a released device has dropped every clause).
+//
 // The one subtlety is timing: `claimDevice` dispatches, but the claimed device
 // only exists in COMMITTED state a render later — resolving the child target
 // any earlier misses the very phone the resend is for (the same trap
@@ -15,6 +18,8 @@ import type { Child } from "../domain/types";
 export interface PendingResend {
   childId: string;
   machine: string;
+  /** The device's name, for the confirm sheet and the log. */
+  label?: string;
 }
 
 /** The pending resends whose claimed device is now committed — safe to send. */

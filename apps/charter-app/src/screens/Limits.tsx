@@ -8,6 +8,7 @@ import {
   type AppSection,
 } from "../domain/deviceApps";
 import { deviceSetLimits } from "../domain/standing";
+import { emergencyCallOn } from "../domain/emergencyCall";
 import { devicesWithoutScreenLock, NO_SCREEN_LOCK_WARNING } from "../domain/screenLock";
 import { LEARNING_CATALOGUE } from "../data/learning_catalogue";
 import { normalizeWebDomain } from "../domain/webDomain";
@@ -29,7 +30,9 @@ import {
 import { AppHoldSheet, useNowUnix } from "../components/AppHoldSheet";
 import {
   isControlSplit,
+  mergeOverrides,
   pickOverrides,
+  SPLITTABLE_CONTROLS,
   setControlShared,
   setControlSplit,
   splitDeviceIds,
@@ -265,7 +268,10 @@ export function webSummary(w: WebPolicy): string {
 export function buildLifeline(src?: Lifeline): Lifeline {
   return {
     numbers: (src?.numbers ?? []).map((n) => ({ label: n.label, number: n.number })),
-    emergencyServices: src?.emergencyServices ?? false,
+    // ON unless a guardian has turned it off, matching the device, which
+    // shows the emergency call button whenever the flag is absent.
+    emergencyServices: emergencyCallOn(src),
+    emergencyServicesChosen: true,
     torch: src?.torch ?? false,
     // ON unless a guardian has explicitly turned it off — matching the device,
     // which treats an absent break-glass config as the safety net being up
@@ -465,7 +471,7 @@ export function lifelineSummary(l: Lifeline): string {
   const bits: string[] = [
     n === 0 ? "No numbers set" : `${n} number${n === 1 ? "" : "s"}`,
   ];
-  if (l.emergencyServices) bits.push("emergency services");
+  if (emergencyCallOn(l)) bits.push("emergency services");
   // Absent means ON, matching the device (`BreakGlassCfg::safety_net`) — a
   // summary that read "off" for a ward who has never opened this section would
   // be the screen lying about the one thing that gets them out of a lock.
@@ -2004,13 +2010,16 @@ function ParityNote({ note }: { note: string | null }) {
   );
 }
 
-function LifelineEditor({
+export function LifelineEditor({
   lifeline,
   onChange,
   v2Ready,
+  wardName,
 }: {
   lifeline: Lifeline;
   onChange: (l: Lifeline) => void;
+  /** Named in the warning before the emergency call button is turned off. */
+  wardName: string;
   /** Every paired phone accepts the v2 lifeline (5 numbers, emergency entry,
    *  break-glass). Until then the editor stays on the v1 shape — sending v2
    *  to an older phone would leave the ward with NO lifeline at all. */
@@ -2018,6 +2027,9 @@ function LifelineEditor({
 }) {
   const rows = lifeline.numbers;
   const maxRows = v2Ready ? MAX_LIFELINE_NUMBERS : 3;
+  // Turning the emergency call button off waits for its own confirmation.
+  const [confirmNoEmergency, setConfirmNoEmergency] = useState(false);
+  const emergencyOn = emergencyCallOn(lifeline);
   const bg = lifeline.breakGlass ?? { enabled: false, scope: "full" as const, durationMinutes: 10 };
   const set = (i: number, patch: Partial<{ label: string; number: string }>) => {
     const next = rows.map((r, j) => (j === i ? { ...r, ...patch } : r));
@@ -2076,15 +2088,44 @@ function LifelineEditor({
               Show the emergency number
               <span className="row-sub" style={{ display: "block" }}>
                 The phone fills in its own country's number (999, 911, 112…),
-                so it's right at home and abroad.
+                so it's right at home and abroad. On unless you turn it off.
               </span>
             </span>
             <input
               type="checkbox"
-              checked={lifeline.emergencyServices ?? false}
-              onChange={(e) => onChange({ ...lifeline, emergencyServices: e.target.checked })}
+              checked={emergencyOn && !confirmNoEmergency}
+              onChange={(e) => {
+                if (e.target.checked) {
+                  setConfirmNoEmergency(false);
+                  onChange({ ...lifeline, emergencyServices: true });
+                } else {
+                  setConfirmNoEmergency(true);
+                }
+              }}
             />
           </label>
+          {confirmNoEmergency && (
+            <Banner tone="warn">
+              <div>
+                Turn off the emergency number? {wardName} will have no emergency
+                call button on the lock screen.
+              </div>
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setConfirmNoEmergency(false);
+                    onChange({ ...lifeline, emergencyServices: false });
+                  }}
+                >
+                  Turn it off
+                </Button>
+                <Button variant="ghost" onClick={() => setConfirmNoEmergency(false)}>
+                  Keep it on
+                </Button>
+              </div>
+            </Banner>
+          )}
 
           <label className="row-between" style={{ gap: 8, marginTop: 12 }}>
             <span>
@@ -3088,6 +3129,23 @@ export function DeviceLimits({
   const [draftOverrides, setDraftOverrides] = useState<Record<string, PolicyOverride>>(
     () => policy.deviceOverrides ?? {},
   );
+  // The overrides as they were when the page opened: a control whose
+  // per-device copies the guardian has not touched takes the LATEST ones
+  // (an app-open hold approved meanwhile), never this page's old copy.
+  const [openedOverrides] = useState<Record<string, PolicyOverride>>(() => policy.deviceOverrides ?? {});
+  const liveOverrides = useMemo(
+    () =>
+      mergeOverrides(
+        policy.deviceOverrides,
+        draftOverrides,
+        SPLITTABLE_CONTROLS.filter(
+          (c) =>
+            JSON.stringify(pickOverrides(draftOverrides, [c])) !==
+            JSON.stringify(pickOverrides(openedOverrides, [c])),
+        ),
+      ) ?? {},
+    [policy.deviceOverrides, draftOverrides, openedOverrides],
+  );
   const canSplit = pairedDevices.length > 1;
   const splitIds = pairedDevices.map((d) => d.id);
 
@@ -3291,7 +3349,7 @@ export function DeviceLimits({
   const effectiveOverrides = useMemo(() => {
     let changed = false;
     const out: Record<string, PolicyOverride> = {};
-    for (const [deviceId, ov] of Object.entries(draftOverrides)) {
+    for (const [deviceId, ov] of Object.entries(liveOverrides)) {
       if (ov.apps !== undefined) {
         const nextApps = applyAppsFragment(ov.apps, compiled.apps);
         out[deviceId] = { ...ov, apps: nextApps };
@@ -3300,8 +3358,8 @@ export function DeviceLimits({
         out[deviceId] = ov;
       }
     }
-    return changed ? out : draftOverrides;
-  }, [draftOverrides, compiled.apps]);
+    return changed ? out : liveOverrides;
+  }, [liveOverrides, compiled.apps]);
   const overridesDirty =
     JSON.stringify(effectiveOverrides) !== JSON.stringify(policy.deviceOverrides ?? {});
   const overrideDirty = (c: SplittableControl) =>
@@ -3880,6 +3938,7 @@ export function DeviceLimits({
             lifeline={draftLifeline}
             onChange={setDraftLifeline}
             v2Ready={lifelineV2Ready}
+            wardName={child.name}
           />
           {lifelineError && (
             <div style={{ marginTop: 8 }}>
@@ -4036,7 +4095,9 @@ function SingledOutApps({
                   {p.scope.kind === "app" ? p.scope.label : "App"}
                 </span>
                 <br />
-                <span className="row-sub">{appRuleSummary(p)}</span>
+                <span className="row-sub" style={p.removalPending ? { color: "var(--warn, #9a6516)" } : undefined}>
+                  {p.removalPending ? "Removal not sent yet: their device still has these rules" : appRuleSummary(p)}
+                </span>
               </span>
               <span className="row-chevron" aria-hidden="true">
                 ›
@@ -4148,6 +4209,27 @@ export function AppRuleEditor({
     }
   }
 
+  // Removing tells the device too (the remaining set is sent): stay here,
+  // with the reason, unless it went or was saved to send later.
+  async function remove() {
+    setSaveError(null);
+    setQueuedNote(null);
+    setSaving(true);
+    try {
+      const delivery = await removePolicy(child.id, policy.id);
+      if (delivery && delivery.outcome === "cancelled") return;
+      if (mounted.current) leave();
+    } catch (e) {
+      setSaveError(
+        e instanceof Error && e.message
+          ? `Couldn’t remove ${label}: ${e.message}`
+          : `Couldn’t remove ${label}. Please try again.`,
+      );
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  }
+
   const willConfirm =
     state.signer.connected && !state.signer.autoSign && dirty;
 
@@ -4232,25 +4314,31 @@ export function AppRuleEditor({
         </div>
       )}
 
+      {policy.removalPending && !saveError && (
+        <div style={{ marginTop: 14 }}>
+          <Banner tone="warn">
+            Removal not sent yet: their device still has these rules.{" "}
+            {policy.removalPending.error}
+          </Banner>
+        </div>
+      )}
+
       <div style={{ marginTop: 20 }}>
         <Button
           variant="danger"
           block
           className="rule-remove"
           disabled={saving}
-          onClick={() => {
-            removePolicy(child.id, policy.id);
-            leave();
-          }}
+          onClick={() => void remove()}
         >
-          Remove {label}
+          {policy.removalPending ? `Try again to remove ${label}` : `Remove ${label}`}
         </Button>
       </div>
 
       <RuleSaveBar
         dirty={dirty}
         saving={saving}
-        blocked={scheduleError != null}
+        blocked={scheduleError != null || !!policy.removalPending}
         onSave={() => void save()}
         onCancel={leave}
         note={

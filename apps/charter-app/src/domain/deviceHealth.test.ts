@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   appLockNote,
   deviceHealthNotes,
+  deviceReportLines,
+  unreadableRulesPhrase,
   humaniseDuration,
   statusAgeLabel,
   HEALTH_STALE_SECS,
@@ -173,5 +175,34 @@ describe("appLockNote", () => {
     expect(note?.tone).toBe("warn");
     expect(note?.text).toBe("App lock: off");
     expect(note?.hint).toMatch(/sudo charter-setup --arm-app-lock/);
+  });
+});
+
+describe("Android problem reports", () => {
+  it("says what is wrong and what to do for each, and nothing for an older ward", () => {
+    expect(deviceHealthNotes({}).notes).toEqual([]);
+    const { notes } = deviceHealthNotes({
+      usageAccessOff: true,
+      unreadableClauses: ["lifeline", "other"],
+      ledgerUnreadable: true,
+    });
+    const text = Object.fromEntries(notes.map((n) => [n.key, n.text]));
+    expect(text.usageAccessOff).toContain("turn it on for Kintrinsic");
+    expect(text.unreadableClauses).toContain("your lock-screen call rules and some others");
+    expect(text.unreadableClauses).toContain("Send rules again to this device");
+    expect(text.ledgerUnreadable).toContain("locks after 2 minutes");
+    expect(text.ledgerUnreadable).toContain("after 10 minutes it starts a fresh record");
+  });
+
+  it("names only kinds it knows", () => {
+    expect(unreadableRulesPhrase(["other"])).toBe("rules");
+    expect(unreadableRulesPhrase(["schedule", "content"])).toBe("hours and website rules");
+  });
+
+  it("gives the child's summary a short line for each", () => {
+    expect(deviceReportLines(undefined)).toEqual([]);
+    expect(
+      deviceReportLines({ usageAccessOff: true, updateHealth: { terminal: true } }),
+    ).toEqual(["usage access is off, so screen time isn't counted", "refused an update"]);
   });
 });

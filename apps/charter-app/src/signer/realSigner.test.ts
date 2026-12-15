@@ -252,6 +252,34 @@ function makeAppSigner(
   });
 }
 
+describe("RealSigner.signAppRulesWithout (removing an app rule)", () => {
+  const target = { subject: SUBJECT, devices: [{ id: "dev1", pubkey: DPK1 }, { id: "dev2", pubkey: DPK2 }], relays: RELAYS };
+
+  it("sends the remaining set, without the removed rule, to every device", async () => {
+    const published: { relays: string[]; event: NostrEvent }[] = [];
+    const signer = makeAppSigner(target, [appPolicy(), chatPolicy, devicePolicy], published);
+    await signer.connect("signet");
+    await signer.signAppRulesWithout("child_sam", "pa1", "Game");
+    expect(published).toHaveLength(2);
+    for (const [i, sk] of [DEV1, DEV2].entries()) {
+      const u = unwrapClause(published[i].event, sk, GUARDIAN);
+      expect(u.valid).toBe(true);
+      expect(u.payload.kind).toBe("apprules");
+      expect((u.payload.body as GrantAppRules).rules.map((r) => r.pkg)).toEqual(["com.example.chat"]);
+    }
+  });
+
+  it("sends an empty set when the last rule is removed", async () => {
+    const published: { relays: string[]; event: NostrEvent }[] = [];
+    const signer = makeAppSigner(target, [appPolicy()], published);
+    await signer.connect("signet");
+    await signer.signAppRulesWithout("child_sam", "pa1", "Game");
+    const u = unwrapClause(published[0].event, DEV1, GUARDIAN);
+    expect(u.payload.kind).toBe("apprules");
+    expect((u.payload.body as GrantAppRules).rules).toEqual([]);
+  });
+});
+
 describe("RealSigner.signClause app-scope (appRules aggregation)", () => {
   it("emits ONE appRules clause aggregating every app policy, merging the saved one", async () => {
     const published: { relays: string[]; event: NostrEvent }[] = [];

@@ -28,6 +28,7 @@ import {
 import { startOfDayUnix, startOfWeekUnix } from "../wire/grant";
 import { wardPath } from "../domain/wardRoute";
 import { dailyCap } from "./childGlance";
+import { deviceReportLines } from "../domain/deviceHealth";
 
 // A child's status right now, and the two levers over today.
 //
@@ -129,6 +130,37 @@ function DeviceSummary({ child }: { child: Child }) {
         );
       })}
     </p>
+  );
+}
+
+/** What a paired device reports is wrong with it, one line each, linking to
+ *  the device's page, which says what to do. */
+function DeviceReports({ child }: { child: Child }) {
+  const { deviceStatus } = useCharter();
+  const lines = child.devices.flatMap((d) =>
+    d.pairing === "paired" && d.devicePubkey
+      ? deviceReportLines(deviceStatus[d.devicePubkey]).map((text) => ({ d, text }))
+      : [],
+  );
+  if (lines.length === 0) return null;
+  return (
+    <>
+      {lines.map(({ d, text }) => (
+        <p key={`${d.id}:${text}`} className="card-sub" style={{ marginTop: 6, color: "var(--warn, #8a5a00)" }}>
+          {d.label}: {text}.{" "}
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ minHeight: 32, padding: "0 2px" }}
+            onClick={() => {
+              window.location.hash = `/${wardPath(child.id)}/device/${encodeURIComponent(d.id)}`;
+            }}
+          >
+            What to do
+          </button>
+        </p>
+      ))}
+    </>
   );
 }
 
@@ -358,6 +390,7 @@ export function ChildStatus({
       )}
 
       <DeviceSummary child={child} />
+      <DeviceReports child={child} />
 
       {/* The two levers over today, equal and full width: add time, or call it.
           No ask required for either — and both work after a "no". */}

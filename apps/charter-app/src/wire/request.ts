@@ -10,6 +10,7 @@
 import { nip44, verifyEvent, type NostrEvent } from "nostr-tools";
 import { MAX_EXTEND_MINUTES } from "./grant";
 import { isValidTimeId } from "./times";
+import { cleanWardText } from "../domain/wardText";
 import type { AppOpenRequestParams, TimeExtendLimitHit, TimeExtendRequestParams } from "./types";
 
 export const CHARTER_DEVICE_REQUEST = 31111;
@@ -126,7 +127,7 @@ export function parseRequest(json: string): DeviceRequest | null {
       ts: o.ts,
       params: {
         packageName: p.packageName,
-        label: typeof p.label === "string" ? p.label : undefined,
+        label: typeof p.label === "string" ? cleanWardText(p.label) : undefined,
         source: "staged",
       },
     };
@@ -157,9 +158,9 @@ export function parseRequest(json: string): DeviceRequest | null {
       ts: o.ts,
       params: {
         pkg: p.pkg,
-        label: typeof p.label === "string" ? p.label : undefined,
+        label: typeof p.label === "string" ? cleanWardText(p.label) : undefined,
         minutesRequested: typeof p.minutesRequested === "number" ? p.minutesRequested : undefined,
-        reason: typeof p.reason === "string" ? p.reason : undefined,
+        reason: typeof p.reason === "string" ? cleanWardText(p.reason) : undefined,
       },
     };
   }
@@ -190,7 +191,7 @@ export function parseRequest(json: string): DeviceRequest | null {
     ts: o.ts,
     params: {
       minutesRequested: p.minutesRequested,
-      reason: typeof p.reason === "string" ? p.reason : undefined,
+      reason: typeof p.reason === "string" ? cleanWardText(p.reason) : undefined,
       limitHit: p.limitHit as TimeExtendLimitHit,
       bucketId: typeof p.bucketId === "string" ? p.bucketId : undefined,
       time: typeof p.time === "string" ? p.time : undefined,

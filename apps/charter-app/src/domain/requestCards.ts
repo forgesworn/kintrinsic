@@ -47,7 +47,8 @@ export function timeExtendRequestToCard(
  *  when the device sent none — resolved through `identityDisplayLabel` so a
  *  `cmdline:` identity (which should never itself be device-reported, but
  *  could ride back on an `askFirst` echo of an already-saved policy) never
- *  becomes this card's title/label verbatim. */
+ *  becomes this card's title/label verbatim. The label is the WARD's own
+ *  words: it is kept only to be shown quoted (see domain/askedApp). */
 export function appOpenRequestToCard(
   r: AppOpenDeviceRequest,
   device: Device,
@@ -56,6 +57,8 @@ export function appOpenRequestToCard(
   nowMs: number,
 ): ChildRequest {
   const label = identityDisplayLabel(r.params.label, r.params.pkg) ?? r.params.pkg;
+  // The title never carries the ward's label: it names the pkg the hold is for.
+  const named = identityDisplayLabel(undefined, r.params.pkg) ?? r.params.pkg;
   return {
     id,
     childId,
@@ -63,7 +66,7 @@ export function appOpenRequestToCard(
     deviceId: device.id,
     kind: "app.open",
     createdAt: Math.min(r.ts * 1000, nowMs),
-    title: `${device.label} asks to open ${label}`,
+    title: `${device.label} asks to open ${named}`,
     reason: r.params.reason,
     minutesRequested: r.params.minutesRequested,
     appLabel: label,

@@ -134,9 +134,9 @@ export interface GiftOptions {
  *     Signet") and the returned promise only resolves once the parent confirms.
  *   - true  → the signer signs immediately, no extra prompt.
  *
- * This interface is deliberately transport-agnostic. The demo `mockSigner`
- * fulfills it locally; a real NIP-46 / Signet / Heartwood remote signer plugs
- * in behind this exact same surface later with no screen changes.
+ * This interface is deliberately transport-agnostic: the local key and the
+ * Signet bunker both sit behind it. The `mockSigner` signs nothing and is for
+ * tests and an explicit dev demo only (see selectSigner).
  */
 /**
  * What a clause send resolves with. `wraps` are the ids of the wraps the
@@ -152,6 +152,19 @@ export interface SignOutcome {
 /** A `SignOutcome` that also reports the `issuedAt` (unix seconds) the clause was signed with. */
 export interface SignOutcomeAt extends SignOutcome {
   issuedAt: number;
+}
+
+/** One device a batch RELEASE goes to. */
+export interface ReleaseTarget {
+  machine: string;
+  relays: string[];
+  label?: string;
+}
+
+/** What became of one device's RELEASE: `error` set means it was not sent. */
+export interface ReleaseResult {
+  machine: string;
+  error?: string;
 }
 
 /** The device a screen-lock reset is for. */
@@ -198,6 +211,25 @@ export interface Signer {
 
   /** Sign a rule change (a new/updated policy) for a child. */
   signClause(childId: string, policy: Policy): Promise<SignOutcome>;
+
+  /**
+   * Remove one app rule: sign and send the child's app rules WITHOUT it (an
+   * empty set when it was the last), since the clause replaces the whole set.
+   */
+  signAppRulesWithout(childId: string, policyId: string, label: string): Promise<SignOutcome>;
+
+  /**
+   * Send several of a child's policies under ONE confirmation to the one
+   * device `machine` only, each reported on its own (`error` when that one
+   * did not go), app rules as one whole set, empty when there are none.
+   * Throws `SignerCancelled` when the guardian cancels.
+   */
+  signClauses(
+    childId: string,
+    policies: Policy[],
+    detail: string,
+    machine: string,
+  ): Promise<Array<SignOutcome | { error: unknown }>>;
 
   /**
    * Publish each device its consolidated cross-device usage view
@@ -300,6 +332,14 @@ export interface Signer {
     relays: string[],
     label?: string,
   ): Promise<{ ok: true }>;
+
+  /**
+   * RELEASE several devices under ONE confirmation (removing a child asks
+   * once for the batch, not once per device). Resolves per device: `error`
+   * set means that one was not sent. Throws `SignerCancelled` when the
+   * guardian cancels, and before signing anything when not connected.
+   */
+  releaseDevices(targets: ReleaseTarget[], detail?: string): Promise<ReleaseResult[]>;
 
   /**
    * Reset ONE device's screen lock to `newPin` (4 to 16 digits), or remove it

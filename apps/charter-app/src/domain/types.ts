@@ -317,6 +317,9 @@ export interface Lifeline {
   /** Show the platform's region-correct emergency number (999/911/112/…).
    *  The DEVICE resolves the digits — we never carry them. */
   emergencyServices?: boolean;
+  /** Set once the value above was chosen in a version that sends it; an
+   *  older stored `false` was only a default (see domain/emergencyCall). */
+  emergencyServicesChosen?: boolean;
   /** Offer a torch on the lock screen. A locked phone is still a light — a
    *  child walking home in the dark shouldn't have to break the glass to see. */
   torch?: boolean;
@@ -327,6 +330,12 @@ export interface Lifeline {
 export interface Policy {
   id: string;
   scope: Scope;
+  /**
+   * App scope only: the guardian removed this rule but the device has not
+   * taken the set without it yet. The row stays, with a retry, and no set
+   * this phone signs includes it any more.
+   */
+  removalPending?: { error: string; at: number };
   schedule?: Schedule;
   budget?: Budget;
   web?: WebPolicy;
@@ -432,6 +441,12 @@ export interface Device {
    * whether it sets or removes the lock. Dropped on a re-pair.
    */
   screenLockReset?: DeviceScreenLockReset;
+  /**
+   * A disconnect or removal whose RELEASE was not sent (the relays failed or
+   * the signer was away). The device, and its key, stay until it is: `action`
+   * says what to finish once a retry gets through.
+   */
+  releasePending?: { action: "unpair" | "remove" | "remove-child"; error: string; at: number };
 }
 
 /** The last screen-lock reset sent to a device — see `Device.screenLockReset`. */
@@ -487,6 +502,18 @@ export type Requester = "device" | "persona";
  *  `wire/grant.ts`'s `buildAppOpenGrant` and `domain/appHolds.ts`. */
 export type RequestKind = "time.extend" | "install.app" | "run.program" | "app.open";
 
+/** An app-open hold that landed while its answer has not yet been sent. */
+export interface AppOpenGranted {
+  untilUnix: number;
+  window: "30m" | "1h" | "restOfDay";
+  /** The hold's wraps, tied to the ask once the answer goes too. */
+  wraps?: string[];
+  /** Devices the carrier is still holding the hold for. */
+  waiting?: string[];
+  /** Devices the hold could not reach, as the delivery reported them. */
+  failed?: string[];
+}
+
 export interface ChildRequest {
   id: string;
   childId: string;
@@ -511,6 +538,13 @@ export interface ChildRequest {
    * still defaulting to `minutesRequested`.
    */
   chosenMinutes?: number;
+  /**
+   * app.open only: the hold that opens the app was signed and sent (or held
+   * for the home network), but the answer to the ask was not. Recorded apart
+   * from `status` so a retry sends only the answer, the same window again,
+   * never a second hold.
+   */
+  appOpenGranted?: AppOpenGranted;
   limitHit?: "schedule" | "budget" | "bucket";
   /** Present only when `limitHit === 'bucket'` — the specific named-times
    *  group asked about. Echoed verbatim into the grant. */
@@ -612,9 +646,15 @@ export interface SignerState {
   /**
    * When set, the signer is the REAL Signet bunker reachable at this
    * `bunker://…` URI (persisted, so a paired session survives reload). Absent =
-   * the local mock signer (the demo default).
+   * no external signer.
    */
   bunkerUri?: string;
+  /**
+   * A saved Signet or Heartwood choice that could not be brought back on this
+   * load (no link kept, or no transport): approval is off until the guardian
+   * connects again, and Settings says so.
+   */
+  reconnect?: "signet" | "heartwood";
 }
 
 export type SignerKind = SignerState["kind"];

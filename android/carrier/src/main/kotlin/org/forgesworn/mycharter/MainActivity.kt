@@ -16,9 +16,11 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import org.forgesworn.mycharter.carrier.CarrierStore
 import org.forgesworn.mycharter.service.CarrierService
 import org.forgesworn.mycharter.update.SelfUpdater
+import org.forgesworn.mycharter.web.BackupSaver
 import org.forgesworn.mycharter.web.BundledConsole
 import org.forgesworn.mycharter.web.CarrierBridge
 import org.forgesworn.mycharter.web.UrlGate
@@ -35,9 +37,21 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private var pendingCameraRequest: PermissionRequest? = null
 
+    // The page's key backup "Download": a WebView saves nothing for an
+    // `<a download>`, so the file goes through the system picker, and the page
+    // hears "saved" only once the bytes are written.
+    private val createBackupDoc: androidx.activity.result.ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+            backupSaver.onPicked(uri)
+        }
+    // One saver for the process: the picker's answer can reach a recreated
+    // activity (a rotation), and must still find the text it is for.
+    private val backupSaver: BackupSaver<Uri> by lazy { sharedBackupSaver(applicationContext) }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        live = java.lang.ref.WeakReference(this)
         webView = WebView(this)
         setContentView(webView)
 
@@ -61,6 +75,7 @@ class MainActivity : ComponentActivity() {
                 versionCode = pkg?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: 0L,
                 selfUpdater = SelfUpdater(applicationContext),
                 context = applicationContext,
+                backupSaver = backupSaver,
             ) { CarrierService.start(this) },
             CarrierBridge.JS_NAME,
         )
@@ -223,7 +238,33 @@ class MainActivity : ComponentActivity() {
             else -> ""
         }
 
+    override fun onDestroy() {
+        if (live?.get() === this) live = null
+        super.onDestroy()
+    }
+
     companion object {
+        /** The activity on screen, which launches the backup picker. */
+        @Volatile private var live: java.lang.ref.WeakReference<MainActivity>? = null
+        private var backupSaverInstance: BackupSaver<Uri>? = null
+
+        @Synchronized
+        private fun sharedBackupSaver(app: android.content.Context): BackupSaver<Uri> =
+            backupSaverInstance ?: BackupSaver<Uri>(
+                launch = { name ->
+                    val a = live?.get() ?: error("no activity")
+                    a.runOnUiThread { a.createBackupDoc.launch(name) }
+                },
+                write = { uri, bytes ->
+                    val out = app.contentResolver.openOutputStream(uri, "wt") ?: error("no output stream")
+                    out.use {
+                        it.write(bytes)
+                        it.flush()
+                    }
+                },
+                discard = { uri -> android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri) },
+            ).also { backupSaverInstance = it }
+
         const val EXTRA_ROUTE = "route"
         const val ROUTE_APPROVALS = "approvals"
         /** The Activity feed — where an emergency-unlock alert lands. */

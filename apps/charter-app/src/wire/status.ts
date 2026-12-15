@@ -11,10 +11,12 @@
 // why the seal signature must be verified. The payload is numbers + enums
 // only — never any child PII.
 
+import { cleanWardText } from "../domain/wardText";
 import { nip44, verifyEvent, type NostrEvent } from "nostr-tools";
 import { decodeMinutes } from "../insights/minuteSet";
 import { MAX_WRAP_JITTER_SECS } from "./request";
 import { isValidTimeId } from "./times";
+import type { ClauseKind } from "./types";
 
 export const CHARTER_DEVICE_STATUS = 31114;
 const SEAL = 13;
@@ -45,6 +47,10 @@ export interface DeviceStatus {
    *  chars), the union-rule input (contract §USAGE_SYNC extension). Only ever
    *  set when it strictly decodes; malformed bitmaps are dropped at parse. */
   activeMinutesToday?: string;
+  /** The minutes that drained this device's own budget today (learning
+   *  excluded), same encoding: the pooled budget's union input (contract
+   *  §USAGE_SYNC, chargeable minutes). Absent on an older device. */
+  chargeableMinutesToday?: string;
   usedWeekSecs?: number;
   /** The limits actually in force on that device, so we can SHOW them rather
    *  than a blank. Limits set on the machine itself were invisible here, which
@@ -85,6 +91,11 @@ export interface DeviceStatus {
     attempts: number;
     sinceUnix: number;
     lastError?: string;
+    /** The phone refused this update for good (Android): it is not retried
+     *  before `retryAtUnix`. */
+    terminal?: boolean;
+    /** Unix seconds: the earliest the phone tries a terminal update again. */
+    retryAtUnix?: number;
   };
   /**
    * An account of the last install window the guardian opened: when the phone
@@ -196,6 +207,16 @@ export interface DeviceStatus {
    *  fills this in (default `false`), same posture as `pausedByAdmin` and
    *  `transportUnavailable` above. */
   usageUnsaved?: boolean;
+  /** Android: true while the platform denies the app usage access, so it
+   *  cannot count screen time. Absent on an older ward: no problem reported. */
+  usageAccessOff?: boolean;
+  /** Android: stored clause kinds the phone could not read. Only kinds this
+   *  app knows are kept by name; anything else is "other", so a ward-sent
+   *  string is never shown. */
+  unreadableClauses?: (ClauseKind | "other")[];
+  /** Android: the phone cannot read its record of screen time and is
+   *  metering into a fresh one. */
+  ledgerUnreadable?: boolean;
   /**
    * Present ONLY on the first STATUS a ward emits after its own wall clock
    * went below its previous emitted status's `ts` — and equal to that
@@ -357,7 +378,7 @@ function parseApps(v: unknown): AppRef[] | undefined {
         const hidden = (e as Record<string, unknown>).hidden;
         out.push({
           pkg,
-          label: label || pkg,
+          label: cleanWardText(label) || pkg,
           ...(userInstalled === true ? { userInstalled: true as const } : {}),
           ...(hidden === true ? { hidden: true as const } : {}),
         });
@@ -448,6 +469,10 @@ export function parseStatus(json: string): DeviceStatus | null {
       typeof o.activeMinutesToday === "string" && decodeMinutes(o.activeMinutesToday)
         ? o.activeMinutesToday
         : undefined,
+    chargeableMinutesToday:
+      typeof o.chargeableMinutesToday === "string" && decodeMinutes(o.chargeableMinutesToday)
+        ? o.chargeableMinutesToday
+        : undefined,
     usedWeekSecs: isNonNegInt(o.usedWeekSecs) ? o.usedWeekSecs : undefined,
     dailyMinutes: isNonNegInt(o.dailyMinutes) ? o.dailyMinutes : undefined,
     weeklyMinutes: isNonNegInt(o.weeklyMinutes) ? o.weeklyMinutes : undefined,
@@ -475,6 +500,9 @@ export function parseStatus(json: string): DeviceStatus | null {
     relayUnreachablePolls: isNonNegInt(o.relayUnreachablePolls) ? o.relayUnreachablePolls : 0,
     transportUnavailable: o.transportUnavailable === true,
     usageUnsaved: o.usageUnsaved === true,
+    usageAccessOff: o.usageAccessOff === true ? true : undefined,
+    unreadableClauses: parseUnreadableClauses(o.unreadableClauses),
+    ledgerUnreadable: o.ledgerUnreadable === true ? true : undefined,
     // Tolerant: absent (an older ward, or any ordinary heartbeat) parses as
     // undefined, never coerced to 0 — 0 would itself be a valid `ts` to have
     // stepped back from and must not be confused with "not reported".
@@ -588,7 +616,7 @@ function parseInstallWindow(o: unknown): DeviceStatus["installWindow"] {
       if (!isNonNegInt(e.at)) return null;
       const label =
         typeof e.label === "string" && e.label.length > 0 && e.label.length <= 100
-          ? e.label
+          ? cleanWardText(e.label) || e.pkg
           : e.pkg;
       const kind: "installed" | "updated" = e.kind;
       return { pkg: e.pkg, label, kind, at: e.at };
@@ -614,7 +642,25 @@ function parseUpdateHealth(o: unknown): DeviceStatus["updateHealth"] {
     sinceUnix: m.sinceUnix,
     lastError:
       typeof m.lastError === "string" && m.lastError.length > 0 && m.lastError.length <= 200
-        ? m.lastError
+        ? cleanWardText(m.lastError)
         : undefined,
+    ...(m.terminal === true
+      ? { terminal: true, ...(isNonNegInt(m.retryAtUnix) ? { retryAtUnix: m.retryAtUnix } : {}) }
+      : {}),
   };
+}
+
+const CLAUSE_KINDS: readonly ClauseKind[] = [
+  "schedule", "budget", "content", "apps", "learning", "apprules", "tethering", "debugging", "update",
+  "lifeline", "buckets", "maintenance", "gift", "standdown", "listening", "alwaysavailable", "times",
+  "connections",
+];
+
+/** Known kinds by name, anything else (a newer kind, a number, junk) as "other". */
+function parseUnreadableClauses(v: unknown): (ClauseKind | "other")[] | undefined {
+  if (!Array.isArray(v) || v.length === 0) return undefined;
+  const out = v
+    .slice(0, 64)
+    .map((k) => (CLAUSE_KINDS.includes(k as ClauseKind) ? (k as ClauseKind) : ("other" as const)));
+  return [...new Set(out)];
 }

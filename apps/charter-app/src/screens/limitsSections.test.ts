@@ -73,7 +73,7 @@ describe("what a collapsed row says", () => {
    */
   it("reports emergency unlock as on when it has never been configured", () => {
     expect(lifelineSummary(buildLifeline(undefined))).toBe(
-      "No numbers set · emergency unlock",
+      "No numbers set · emergency services · emergency unlock",
     );
     expect(
       lifelineSummary({
@@ -89,7 +89,16 @@ describe("what a collapsed row says", () => {
         numbers: [],
         breakGlass: { enabled: false, scope: "full", durationMinutes: 10 },
       }),
-    ).toBe("No numbers set");
+    ).toBe("No numbers set · emergency services");
+  });
+
+  it("reports the emergency call button off only once it was turned off here", () => {
+    const numbers = [{ label: "Mum", number: "07700900000" }];
+    // An earlier version's stored false was a default, never sent.
+    expect(buildLifeline({ numbers, emergencyServices: false }).emergencyServices).toBe(true);
+    const off = buildLifeline({ numbers, emergencyServices: false, emergencyServicesChosen: true });
+    expect(off.emergencyServices).toBe(false);
+    expect(lifelineSummary(off)).toBe("1 number · emergency unlock");
   });
 
   /** Half-filled rows are dropped before the wire, so they must not be counted. */
@@ -102,7 +111,7 @@ describe("what a collapsed row says", () => {
         ],
         breakGlass: { enabled: false, scope: "full", durationMinutes: 10 },
       }),
-    ).toBe("1 number");
+    ).toBe("1 number · emergency services");
   });
 });
 

@@ -43,6 +43,12 @@ declare global {
       /** Opens the Emergencies channel's system settings (or the app's
        *  notification settings when notifications are off altogether). */
       openEmergencyAlertSettings?: () => void;
+      /** Save a key backup through the system document picker. Returns
+       *  "started" | "busy". OPTIONAL: absent on an older shell. Prefer
+       *  `./backupFile`. */
+      saveBackup?: (text: string, fileName: string) => string;
+      /** `{"phase":"idle|picking|saved|cancelled|failed","error":string|null}` */
+      saveBackupState?: () => string;
     };
   }
 }

@@ -15,6 +15,7 @@ import type {
   Budget,
   Child,
   ChildRequest,
+  AppOpenGranted,
   Device,
   DeviceDebugging,
   DeviceScreenLockReset,
@@ -38,6 +39,7 @@ import type {
 import {
   SPLITTABLE_CONTROLS,
   pickOverrides,
+  mergeOverrides,
   type PolicyOverride,
 } from "../domain/effectivePolicy";
 import type { FreeGroupRecord } from "../domain/namedTimes";
@@ -46,7 +48,7 @@ import { resolveChildTz } from "../domain/childTz";
 import { composeDeviceHold } from "../domain/appHolds";
 import { raceRefresh, REFRESH_OFFLINE_NOTICE } from "../domain/refreshDeadline";
 import { appOpenRequestToCard, timeExtendRequestToCard } from "../domain/requestCards";
-import { identityDisplayLabel } from "../domain/launchSignatures";
+import { askedApp, askedAppText, wardLabelNote } from "../domain/askedApp";
 import { decisionTiming } from "./decisionTiming";
 import { devicesToRelease } from "./releaseOnRemove";
 import { runApproveAppOpenFlow } from "./approveAppOpenFlow";
@@ -60,12 +62,13 @@ import {
   type ReleaseManifest,
 } from "../release/releaseEvent";
 import { SignerCancelled, type ConfirmGate } from "../signer/mockSigner";
-import type { DecisionContext, GiftOptions, InstallDecision, Signer } from "../signer/Signer";
+import { NOT_CONNECTED_MESSAGE } from "../signer/disconnectedSigner";
+import type { DecisionContext, GiftOptions, InstallDecision, SignOutcome, Signer } from "../signer/Signer";
 import { catalogLookup } from "../data/appCatalog";
 import {
   guardianPubkeyHex,
-  importGuardianKey,
   loadOrCreateGuardianKey,
+  stageGuardianKey,
 } from "../signer/guardianKey";
 import { resolveChildTarget } from "../signer/resolveChild";
 import {
@@ -86,6 +89,7 @@ import { allPairingRelays, deviceRelays } from "../signer/pairingRelays";
 import { backfillLegacyRelays } from "./pairingMigration";
 import { standingFor, standingNote } from "../domain/standing";
 import { selectSigner } from "../signer/selectSigner";
+import { bootSignerState } from "../signer/signerMode";
 import { mintPairToken } from "../signer/guardianPairing";
 import { parseDevicePairingCode } from "../wire/deviceCode";
 import type { AppOpenWindow } from "../wire/grant";
@@ -277,12 +281,47 @@ let persistenceFrozen = false;
  *  freezes further persistence — the caller reloads the app so the store
  *  boots from the restored state. */
 export function importPersistedState(json: string): void {
-  const parsed: unknown = JSON.parse(json);
-  if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { children?: unknown }).children)) {
+  stageRestoredHousehold(json);
+}
+
+/**
+ * Write a restored household and read it back, with persistence frozen so the
+ * live state cannot write over it. Returns the undo, which puts the previous
+ * household back and the freeze as it was: one set on purpose while loading,
+ * or by an earlier restore still waiting for its reload, stays set. Throws,
+ * having undone everything,
+ * when the backup's household is unusable or did not land.
+ */
+function stageRestoredHousehold(json: string): () => void {
+  if (reviveState(json, makeEmpty() as CharterState).kind !== "ok") {
     throw new Error("that backup's family data is not usable");
   }
+  let previous: string | null = null;
+  try {
+    previous = localStorage.getItem(STORAGE_KEY);
+  } catch {
+    // Unreadable storage: the write below will fail too and be reported.
+  }
+  const wasFrozen = persistenceFrozen;
+  const undo = () => {
+    try {
+      if (previous === null) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, previous);
+    } catch {
+      // Nothing more to do: the old household is still in memory, and
+      // persistence, unless it was frozen before, writes it at the next change.
+    }
+    persistenceFrozen = wasFrozen;
+  };
   persistenceFrozen = true;
-  localStorage.setItem(STORAGE_KEY, json);
+  try {
+    localStorage.setItem(STORAGE_KEY, json);
+    if (localStorage.getItem(STORAGE_KEY) !== json) throw new Error("read back differs");
+  } catch {
+    undo();
+    throw new Error("Couldn't save the restored family on this device (storage may be full). Nothing was changed.");
+  }
+  return undo;
 }
 
 /** True when the state really reached storage. The home-network inbox is only
@@ -323,14 +362,20 @@ type Action =
     }
   | { type: "REMOVE_DEVICE"; childId: string; deviceId: string }
   | { type: "SET_DEVICE_LAST_SEEN"; machine: string; lastSeenAt: number }
+  | { type: "SET_DEVICE_RELEASE_PENDING"; childId: string; deviceId: string; pending: Device["releasePending"] }
   | { type: "SET_DEVICE_DEBUGGING"; childId: string; deviceId: string; debugging: DeviceDebugging }
   | { type: "SET_DEVICE_SCREEN_LOCK_RESET"; childId: string; deviceId: string; reset: DeviceScreenLockReset }
   | { type: "SET_POLICY"; childId: string; policy: Policy }
+  /** Lay `patch` over the policy as it is NOW (created with `scope` if it is
+   *  gone), so a save never writes back a stale copy of what it didn't touch. */
+  | { type: "PATCH_POLICY"; childId: string; policyId: string; scope: Policy["scope"]; patch: Partial<Policy> }
   | { type: "ADD_POLICY"; childId: string; policy: Policy }
   | { type: "REMOVE_POLICY"; childId: string; policyId: string }
+  | { type: "SET_POLICY_REMOVAL_PENDING"; childId: string; policyId: string; pending: Policy["removalPending"] }
   | { type: "ADD_REQUEST"; request: ChildRequest }
   | { type: "SET_REQUEST_STATUS"; id: string; status: ChildRequest["status"] }
   | { type: "SET_REQUEST_CHOSEN_MINUTES"; id: string; minutes: number }
+  | { type: "SET_REQUEST_APP_OPEN_GRANTED"; id: string; granted: AppOpenGranted }
   | { type: "ADD_ACTIVITY"; event: ActivityEvent }
   | { type: "RECORD_LOCAL_WRAP"; record: LocalWrapRecord }
   | { type: "APPLY_LOCAL_DELIVERY"; states: Parameters<typeof applyStates>[1] }
@@ -491,6 +536,19 @@ export function reducer(state: CharterState, action: Action): CharterState {
     }
     // Keyed by machine pubkey (the STATUS feed's identity), not deviceId — a
     // heartbeat arrives attributed only to the emitting device's key.
+    case "SET_DEVICE_RELEASE_PENDING":
+      return {
+        ...state,
+        children: state.children.map((c) =>
+          c.id === action.childId
+            ? mapDevice(c, action.deviceId, (d) => {
+                const { releasePending: _old, ...rest } = d;
+                void _old;
+                return action.pending ? { ...rest, releasePending: action.pending } : rest;
+              })
+            : c,
+        ),
+      };
     case "SET_DEVICE_LAST_SEEN":
       // Monotonic: "last seen" only ever moves forward. Relay/poll delivery is
       // not guaranteed chronological (the loop re-queries a rolling window every
@@ -525,6 +583,32 @@ export function reducer(state: CharterState, action: Action): CharterState {
           c.id === action.childId ? upsertPolicy(c, action.policy) : c,
         ),
       };
+    case "PATCH_POLICY":
+      return {
+        ...state,
+        children: state.children.map((c) => {
+          if (c.id !== action.childId) return c;
+          const cur = c.policies.find((p) => p.id === action.policyId);
+          return upsertPolicy(c, { ...(cur ?? { id: action.policyId, scope: action.scope }), ...action.patch });
+        }),
+      };
+    case "SET_POLICY_REMOVAL_PENDING":
+      return {
+        ...state,
+        children: state.children.map((c) =>
+          c.id === action.childId
+            ? {
+                ...c,
+                policies: c.policies.map((p) => {
+                  if (p.id !== action.policyId) return p;
+                  const { removalPending: _old, ...rest } = p;
+                  void _old;
+                  return action.pending ? { ...rest, removalPending: action.pending } : rest;
+                }),
+              }
+            : c,
+        ),
+      };
     case "REMOVE_POLICY":
       return {
         ...state,
@@ -551,6 +635,13 @@ export function reducer(state: CharterState, action: Action): CharterState {
         ...state,
         requests: state.requests.map((r) =>
           r.id === action.id ? { ...r, chosenMinutes: action.minutes } : r,
+        ),
+      };
+    case "SET_REQUEST_APP_OPEN_GRANTED":
+      return {
+        ...state,
+        requests: state.requests.map((r) =>
+          r.id === action.id ? { ...r, appOpenGranted: action.granted } : r,
         ),
       };
     case "ADD_ACTIVITY":
@@ -581,7 +672,52 @@ export function reducer(state: CharterState, action: Action): CharterState {
 // Context surface
 // ---------------------------------------------------------------------------
 
+/** What became of a disconnect or removal. `failed` keeps every device
+ *  whose RELEASE did not go, marked release pending. */
+export type ReleaseOutcome =
+  | { outcome: "released" }
+  | { outcome: "cancelled" }
+  | { outcome: "failed"; message: string };
+
+function failedOutcome(failed: Map<string, string>): ReleaseOutcome {
+  return { outcome: "failed", message: [...new Set(failed.values())].join(" ") };
+}
+
+/** The dimensions one `savePolicy` call sets; undefined = not touched. */
+export type PolicyDims = {
+  schedule?: Schedule;
+  budget?: Budget;
+  web?: WebPolicy;
+  apps?: AppsPolicy;
+  learning?: LearningPolicy;
+  tethering?: Tethering;
+  connections?: Connections;
+  lifeline?: Lifeline;
+  buckets?: BucketsPolicy;
+  listening?: ListeningPolicy;
+  /** Apps open at any hour, standing or expiring (2026-08-03). */
+  alwaysAvailable?: AlwaysAvailablePolicy;
+  /** Per-device divergence (Half A). Absent = one charter for every device. */
+  deviceOverrides?: Record<string, PolicyOverride>;
+  /** Named-times Free-group membership — guardian-side only, never wire
+   *  (see `domain/namedTimes.ts` and `Policy.freeGroups`). */
+  freeGroups?: FreeGroupRecord[];
+  /** The child's times (Learning time and friends): the REPLACE-THE-SET
+   *  `times` clause. Undefined = leave the clause alone (nothing signed);
+   *  `[]` signs a real empty clause. Whenever tagged windows change, the
+   *  schedule (and any per-device schedules) must be passed in the same
+   *  call so the definition and its windows land together. */
+  times?: NamedTime[];
+};
+
+/** What became of "send their rules again". */
+export type ResendOutcome =
+  | { outcome: "nothing" }
+  | { outcome: "sent" | "queued" | "not-sent" | "cancelled"; message: string };
+
 export interface PendingSignature {
+  /** This prompt's own id: an answer is only ever for the prompt it names. */
+  id: string;
   action: "clause" | "decision";
   /** Present iff `action === "decision"` — which way the guardian's request
    *  decision went, so the sheet's CTA never says "Approve" for a no. */
@@ -615,7 +751,10 @@ export interface CharterContextValue {
   /** Move a child one place earlier (-1) or later (1) in the family's order,
    *  which is the order of the bottom bar's buttons. A no-op at either end. */
   moveChild: (childId: string, direction: -1 | 1) => void;
-  removeChild: (childId: string) => void;
+  /** Releases every device under one confirmation, then removes the child.
+   *  A device whose release did not go is kept (release pending), and so is
+   *  the child, until a retry gets through. */
+  removeChild: (childId: string) => Promise<ReleaseOutcome>;
 
   // Devices (parent-governed pairing)
   addDevice: (
@@ -635,6 +774,10 @@ export interface CharterContextValue {
   ) => Device | undefined;
   /** Re-pair using the stored real key; undefined = no real key to reuse. */
   reconnectDevice: (childId: string, deviceId: string) => Device | undefined;
+  /** Send every standing rule of the child again, under one confirmation,
+   *  to the one device `machine` only; `to` names it for the sheet and the
+   *  log. */
+  resendRules: (childId: string, machine: string, to: string) => Promise<ResendOutcome>;
   /**
    * Adopt a phone we have heard from but never recorded — the far side of a
    * split-brain pairing. Undefined if the key is malformed or already claimed.
@@ -721,12 +864,24 @@ export interface CharterContextValue {
   cancelPhonePairing: () => void;
   /** Demo/seed only: add a device and mock-pair it (non-deliverable target). */
   enrollDevice: (childId: string, label: string) => Device;
-  unpairDevice: (childId: string, deviceId: string) => void;
+  /** Disconnect: changes nothing until the RELEASE is signed and sent. */
+  unpairDevice: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
   /** Scan-to-pair: offer to be pinned by a freshly-scanned ward. */
   sendPairOffer: (machine: string, token: string) => Promise<void>;
   createRelayCode: (childId: string, deviceId: string, relays: string[], battery?: import("../domain/battery").BatterySettings) => Promise<string>;
   recordDeviceRelays: (childId: string, deviceId: string, relays: string[], issuedAt: number) => void;
-  removeDevice: (childId: string, deviceId: string) => void;
+  removeDevice: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
+  /** Try a device's pending release again, finishing what it was for. */
+  retryRelease: (childId: string, deviceId: string) => Promise<ReleaseOutcome>;
+  /**
+   * The guardian's explicit "Remove anyway", after its own confirmation, for
+   * a device whose release can never go (lost, wiped, no signer, held for a
+   * home network that will not come back): finish what the release was for
+   * without it. With no `deviceId`, the child whose removal is waiting on
+   * unreleased devices goes, with them. Refuses unless every device it
+   * forgets has a release pending: never a way round a release that could go.
+   */
+  removeAnyway: (childId: string, deviceId?: string) => void;
 
   // Stage 1 intake — mock a device-originated ask (demo + seed parity)
   simulateDeviceRequest: (
@@ -751,31 +906,9 @@ export interface CharterContextValue {
   savePolicy: (
     childId: string,
     scopeId: string,
-    next: {
-      schedule?: Schedule;
-      budget?: Budget;
-      web?: WebPolicy;
-      apps?: AppsPolicy;
-      learning?: LearningPolicy;
-      tethering?: Tethering;
-      connections?: Connections;
-      lifeline?: Lifeline;
-      buckets?: BucketsPolicy;
-      listening?: ListeningPolicy;
-      /** Apps open at any hour, standing or expiring (2026-08-03). */
-      alwaysAvailable?: AlwaysAvailablePolicy;
-      /** Per-device divergence (Half A). Absent = one charter for every device. */
-      deviceOverrides?: Record<string, PolicyOverride>;
-      /** Named-times Free-group membership — guardian-side only, never wire
-       *  (see `domain/namedTimes.ts` and `Policy.freeGroups`). */
-      freeGroups?: FreeGroupRecord[];
-      /** The child's times (Learning time and friends): the REPLACE-THE-SET
-       *  `times` clause. Undefined = leave the clause alone (nothing signed);
-       *  `[]` signs a real empty clause. Whenever tagged windows change, the
-       *  schedule (and any per-device schedules) must be passed in the same
-       *  call so the definition and its windows land together. */
-      times?: NamedTime[];
-    },
+    /** The dimensions to save, or a function composing them from the policy
+     *  as it is when this save's turn comes (saves for a child queue). */
+    next: PolicyDims | ((existing: Policy | undefined) => PolicyDims),
   ) => Promise<ClauseDelivery>;
   setBlocked: (childId: string, policyId: string, blocked: boolean) => Promise<ClauseDelivery | void>;
   /** App-scope: save an app's block + allowed-hours as ONE signed change. The
@@ -788,7 +921,9 @@ export interface CharterContextValue {
     next: { blocked: boolean; schedule?: Schedule },
   ) => Promise<ClauseDelivery | void>;
   addAppLimit: (childId: string, app: { appId: string; label: string }) => Policy;
-  removePolicy: (childId: string, policyId: string) => void;
+  /** Removing an app rule signs and sends the remaining set first; resolves
+   *  with what became of it (`cancelled`: nothing changed). */
+  removePolicy: (childId: string, policyId: string) => Promise<ClauseDelivery | void>;
 
   // Approvals (parent decisions — signed when a signer is connected)
   approveRequest: (id: string, minutesGranted?: number) => Promise<void>;
@@ -820,8 +955,10 @@ export interface CharterContextValue {
   connectSigner: (kind: SignerKind) => Promise<void>;
   /** Turn on the local-key signer (this phone holds the guardian key). */
   enableLocalSigner: () => Promise<void>;
-  /** Recovery: install a restored guardian secret; returns its pubkey (hex). */
-  restoreGuardianKey: (secret: Uint8Array) => Promise<string>;
+  /** Recovery: install a restored guardian secret, and the backup's household
+   *  when given (the caller then reloads); returns the pubkey (hex). On any
+   *  failure the previous key and household stay, and it throws. */
+  restoreGuardianKey: (secret: Uint8Array, stateJson?: string) => Promise<string>;
   /** Pair the real Signet bunker from a `bunker://…` URI. */
   pairSignet: (bunkerUri: string) => Promise<void>;
   disconnectSigner: () => Promise<void>;
@@ -829,7 +966,8 @@ export interface CharterContextValue {
 
   // Manual-signing confirm flow (surfaced as an "Approve in Signet" sheet)
   pendingSignature: PendingSignature | null;
-  resolveSignature: (ok: boolean) => void;
+  /** Answer the prompt `id`; an answer for any other prompt is ignored. */
+  resolveSignature: (id: string, ok: boolean) => void;
 }
 
 const CharterContext = createContext<CharterContextValue | null>(null);
@@ -871,16 +1009,46 @@ function attributeAudit(
 const CHILD_COLORS = ["#3B6FB2", "#2E7D5B", "#C4860F", "#7A4FB5", "#B23B30"];
 
 export function CharterProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadState);
+  const [state, dispatch] = useReducer(reducer, undefined, () => {
+    const loaded = loadState();
+    return { ...loaded, signer: bootSignerState(loaded.signer) };
+  });
   const [pendingSignature, setPendingSignature] =
     useState<PendingSignature | null>(null);
-  const resolverRef = useRef<((ok: boolean) => void) | null>(null);
+  // Every confirm request waits its turn with its own resolver: one slot
+  // let a second request (another device's release, a resend) replace the
+  // first, whose caller then hung and whose sheet changed under the tap.
+  const gateQueue = useRef<{ prompt: PendingSignature; resolve: (ok: boolean) => void }[]>([]);
 
   // Keep a ref to the latest state so async (post-await) actions read fresh data.
   const stateRef = useRef(state);
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+  // A rule save's result is in the ref at once, not a render later, so the
+  // next queued save for that child (below) composes from it.
+  const dispatchNow = useCallback((action: Action) => {
+    stateRef.current = reducer(stateRef.current, action);
+    dispatch(action);
+  }, []);
+
+  // One clause queue per child: a save starts only once the one before it for
+  // the same child has finished, so it composes from that save's result
+  // rather than from a snapshot taken while it was still in flight.
+  const clauseQueues = useRef(new Map<string, Promise<void>>());
+  const inChildQueue = useCallback(<T,>(childId: string, task: () => Promise<T>): Promise<T> => {
+    const prev = clauseQueues.current.get(childId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    clauseQueues.current.set(childId, tail);
+    void tail.then(() => {
+      if (clauseQueues.current.get(childId) === tail) clauseQueues.current.delete(childId);
+    });
+    return run;
+  }, []);
 
   // When a release's short link grace ends, push the roster again so the
   // carrier lets the machine go. Nothing else need re-render at that moment,
@@ -922,14 +1090,16 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // (the mock signer). Stable so the signer can be rebuilt on (un)pair.
   const confirmGate = useRef<ConfirmGate>((ctx) =>
     new Promise<boolean>((resolve) => {
-      resolverRef.current = resolve;
-      setPendingSignature({
+      const prompt: PendingSignature = {
+        id: uid("sig"),
         action: ctx.action,
         decision: ctx.decision,
         signerLabel: ctx.signerLabel,
         signerKind: ctx.signerKind,
         detail: ctx.detail,
-      });
+      };
+      gateQueue.current.push({ prompt, resolve });
+      if (gateQueue.current.length === 1) setPendingSignature(prompt);
     }),
   ).current;
 
@@ -1008,8 +1178,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   );
 
   // Pick the signer from persisted state: kind "local" → the local-key
-  // self-signer; a paired `bunkerUri` → the REAL Signet signer; otherwise the
-  // local mock (the demo default). Rebuilt on (un)pair.
+  // self-signer; a paired `bunkerUri` → the REAL Signet signer; otherwise one
+  // that refuses every send (see selectSigner). Rebuilt on (un)pair.
   const buildSigner = useCallback(
     (signerState: SignerState): Signer =>
       selectSigner(signerState, { resolveChild, childPolicies, confirmGate, localRoute }),
@@ -1036,15 +1206,26 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const resolveSignature = useCallback((ok: boolean) => {
-    const resolve = resolverRef.current;
-    resolverRef.current = null;
-    setPendingSignature(null);
-    resolve?.(ok);
+  // Only the prompt on screen can be answered, and only by its own id: a
+  // late or repeated tap meant for one prompt never answers the next.
+  const resolveSignature = useCallback((id: string, ok: boolean) => {
+    if (gateQueue.current[0]?.prompt.id !== id) return;
+    const head = gateQueue.current.shift();
+    setPendingSignature(gateQueue.current[0]?.prompt ?? null);
+    head?.resolve(ok);
   }, []);
 
+  // status() never carries the store-only bunkerUri or reconnect prompt; keep
+  // them, or a reload after (say) an auto-sign change forgets the pairing.
   const syncSigner = useCallback(() => {
-    dispatch({ type: "SET_SIGNER", signer: signer.current!.status() });
+    const next = signer.current!.status();
+    const cur = stateRef.current.signer;
+    const bunkerUri = next.kind === "local" ? undefined : cur.bunkerUri;
+    const reconnect = next.connected ? undefined : cur.reconnect;
+    dispatch({
+      type: "SET_SIGNER",
+      signer: { ...next, ...(bunkerUri ? { bunkerUri } : {}), ...(reconnect ? { reconnect } : {}) },
+    });
   }, []);
 
   const addActivity = useCallback(
@@ -1189,7 +1370,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // The phone has received NOTHING yet — park a resend of the child's
       // standing charter, released once the claim is committed (the device
       // is not in state until the next render; see ./resendOnClaim).
-      pendingResends.current.push({ childId, machine });
+      pendingResends.current.push({ childId, machine, label: device.label });
       return { ...device, pairing: "paired", pairedAt, devicePubkey: machine, relays: DEFAULT_RELAYS };
     },
     [addDevice, addActivity],
@@ -1221,6 +1402,9 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // and make a real pairing look like a failure (and invite a duplicate on
       // retry). Success is determined solely by the code parsing above.
       addActivity(childId, "enacted", `You connected ${device.label}`);
+      // It has received nothing yet: send the standing rules once it is in
+      // state (see ./resendOnClaim).
+      pendingResends.current.push({ childId, machine: devicePubkey, label: device.label });
       return { ...device, pairing: "paired", pairedAt, devicePubkey, relays: DEFAULT_RELAYS };
     },
     [addActivity],
@@ -1246,6 +1430,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         devicePubkey: key,
       });
       addActivity(childId, "enacted", `You reconnected ${device.label}`);
+      // A released device dropped every clause: send them again.
+      pendingResends.current.push({ childId, machine: key, label: device.label });
       return { ...device, pairing: "paired", pairedAt };
     },
     [addActivity],
@@ -1272,46 +1458,100 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [addDevice],
   );
 
-  // Publish a signed RELEASE to a device (best-effort) so the phone actually
+  // Sign and publish a RELEASE to each device so the phone actually
   // un-governs itself — drops its pairing, forgets its clauses, lifts every
-  // restriction. Parent-gated by construction (only the guardian key signs it).
-  const releaseDeviceOverWire = useCallback((childId: string, deviceId: string) => {
-    const child = stateRef.current.children.find((c) => c.id === childId);
-    const device = child?.devices.find((d) => d.id === deviceId);
-    const pk = device?.devicePubkey;
-    if (pk && /^[0-9a-f]{64}$/.test(pk)) {
-      // Fire-and-forget: the UI updates immediately; the relay carries the
-      // release, and the phone honors it on its next poll.
-      // Pass the device's own name so the confirm sheet can say what is being
-      // disconnected rather than showing a key prefix (S9). Target THIS
-      // device's own relays (plus the defaults) — not just the current
-      // defaults, so a device paired under an older default still hears it.
-      const relays = [...new Set([...deviceRelays(device!, DEFAULT_RELAYS), ...DEFAULT_RELAYS])];
-      const sent = signer.current?.releaseDevice(pk, relays, device?.label);
-      if (sent) {
-        // Keep the ward's home-network link while the release goes out and for
-        // a few seconds after, so its acknowledgement and held audits can come
-        // back (see ./releaseGrace). Started before the caller's dispatch, so
-        // the push that follows it already carries the deadline.
-        const token = startReleaseGrace(pk);
-        // Whether the send resolves or fails, the answer gets its 10 seconds.
-        const settled = () => settleReleaseGrace(pk, token);
-        void sent.then(settled, settled);
+  // restriction. ONE confirmation covers the batch. Nothing is forgotten here:
+  // the caller drops a device only once its release went.
+  const releaseOverWire = useCallback(
+    async (
+      childId: string,
+      deviceIds: string[],
+      detail?: string,
+    ): Promise<{ cancelled: true } | { cancelled?: false; failed: Map<string, string> }> => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      const targets: { deviceId: string; machine: string; relays: string[]; label: string }[] = [];
+      for (const id of deviceIds) {
+        const device = child?.devices.find((d) => d.id === id);
+        const pk = device?.devicePubkey;
+        if (!device || !pk || !/^[0-9a-f]{64}$/.test(pk)) continue; // nothing to release
+        // Target THIS device's own relays (plus the defaults), so a device
+        // paired under an older default still hears it.
+        const relays = [...new Set([...deviceRelays(device, DEFAULT_RELAYS), ...DEFAULT_RELAYS])];
+        targets.push({ deviceId: id, machine: pk, relays, label: device.label });
       }
-    }
-  }, []);
+      const failed = new Map<string, string>();
+      if (targets.length === 0) return { failed };
+      const s = signer.current;
+      if (!s || !s.status().connected) {
+        for (const t of targets) failed.set(t.deviceId, NOT_CONNECTED_MESSAGE);
+        return { failed };
+      }
+      // Keep each ward's home-network link while its release goes out and for
+      // a few seconds after, so its acknowledgement and held audits can come
+      // back (see ./releaseGrace).
+      const tokens = targets.map((t) => startReleaseGrace(t.machine));
+      try {
+        const results = await s.releaseDevices(
+          targets.map((t) => ({ machine: t.machine, relays: t.relays, label: t.label })),
+          detail,
+        );
+        for (const t of targets) {
+          const r = results.find((x) => x.machine === t.machine);
+          if (!r) failed.set(t.deviceId, "Couldn't send it.");
+          else if (r.error) failed.set(t.deviceId, r.error);
+        }
+        return { failed };
+      } catch (err) {
+        if (err instanceof SignerCancelled) return { cancelled: true };
+        const message = err instanceof Error ? err.message : "Couldn't send it.";
+        for (const t of targets) failed.set(t.deviceId, message);
+        return { failed };
+      } finally {
+        targets.forEach((t, i) => settleReleaseGrace(t.machine, tokens[i]));
+      }
+    },
+    [],
+  );
 
-  const removeChild = useCallback((childId: string) => {
-    // RELEASE every paired device FIRST. Removing the child deletes the only
-    // record of each `devicePubkey` — and with it any ability to ever sign a
-    // release, a grant or a new clause to that device. A Device-Owner phone
-    // left behind keeps enforcing its last charter forever.
-    const child = stateRef.current.children.find((c) => c.id === childId);
-    for (const deviceId of devicesToRelease(child)) {
-      releaseDeviceOverWire(childId, deviceId);
-    }
-    dispatch({ type: "REMOVE_CHILD", childId });
-  }, [releaseDeviceOverWire]);
+  const markReleasePending = useCallback(
+    (childId: string, failed: Map<string, string>, action: "unpair" | "remove" | "remove-child") => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      for (const [deviceId, error] of failed) {
+        dispatch({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: { action, error, at: Date.now() } });
+        const label = child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
+        addActivity(childId, "rule-changed", `${label} was not released: ${error} It stays connected until you try again.`);
+      }
+    },
+    [addActivity],
+  );
+
+  const removeChild = useCallback(
+    async (childId: string): Promise<ReleaseOutcome> => {
+      // RELEASE every device with a key FIRST. Removing the child deletes the
+      // only record of each `devicePubkey` — and with it any ability to ever
+      // sign a release, a grant or a new clause to that device. A Device-Owner
+      // phone left behind keeps enforcing its last charter forever.
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      if (!child) return { outcome: "released" };
+      const ids = devicesToRelease(child);
+      const r = await releaseOverWire(
+        childId,
+        ids,
+        ids.length > 1 ? `Remove ${child.name} — ${ids.length} devices stop following your rules` : undefined,
+      );
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size === 0) {
+        dispatch({ type: "REMOVE_CHILD", childId });
+        return { outcome: "released" };
+      }
+      // Those that went are released and forgotten; the rest, and the child,
+      // stay until a retry reaches them.
+      for (const id of ids) if (!r.failed.has(id)) dispatch({ type: "REMOVE_DEVICE", childId, deviceId: id });
+      markReleasePending(childId, r.failed, "remove-child");
+      return failedOutcome(r.failed);
+    },
+    [releaseOverWire, markReleasePending],
+  );
 
   // Scan-to-pair: after the camera reads a ward's QR, tell that ward who we
   // are. It has no other way to learn our key — scanning teaches this phone
@@ -1332,8 +1572,16 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const unpairDevice = useCallback(
-    (childId: string, deviceId: string) => {
-      releaseDeviceOverWire(childId, deviceId);
+    async (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const r = await releaseOverWire(childId, [deviceId]);
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size > 0) {
+        markReleasePending(childId, r.failed, "unpair");
+        return failedOutcome(r.failed);
+      }
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      const label = child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
+      dispatch({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
       dispatch({
         type: "SET_DEVICE_PAIRING",
         childId,
@@ -1341,20 +1589,74 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         pairing: "unpaired",
         devicePubkey: null,
       });
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const label =
-        child?.devices.find((d) => d.id === deviceId)?.label ?? "the device";
       addActivity(childId, "rule-changed", `You disconnected ${label}`);
+      return { outcome: "released" };
     },
-    [addActivity, releaseDeviceOverWire],
+    [addActivity, releaseOverWire, markReleasePending],
   );
 
   const removeDevice = useCallback(
-    (childId: string, deviceId: string) => {
-      releaseDeviceOverWire(childId, deviceId);
+    async (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const r = await releaseOverWire(childId, [deviceId]);
+      if (r.cancelled) return { outcome: "cancelled" };
+      if (r.failed.size > 0) {
+        markReleasePending(childId, r.failed, "remove");
+        return failedOutcome(r.failed);
+      }
       dispatch({ type: "REMOVE_DEVICE", childId, deviceId });
+      return { outcome: "released" };
     },
-    [releaseDeviceOverWire],
+    [releaseOverWire, markReleasePending],
+  );
+
+  const retryRelease = useCallback(
+    (childId: string, deviceId: string): Promise<ReleaseOutcome> => {
+      const device = stateRef.current.children.find((c) => c.id === childId)?.devices.find((d) => d.id === deviceId);
+      switch (device?.releasePending?.action) {
+        case "remove":
+          return removeDevice(childId, deviceId);
+        case "remove-child":
+          return removeChild(childId);
+        default:
+          return unpairDevice(childId, deviceId);
+      }
+    },
+    [removeDevice, removeChild, unpairDevice],
+  );
+
+  const removeAnyway = useCallback(
+    (childId: string, deviceId?: string) => {
+      const child = stateRef.current.children.find((c) => c.id === childId);
+      if (!child) return;
+      const keyed = child.devices.filter((d) => !!d.devicePubkey);
+      const targets = deviceId ? keyed.filter((d) => d.id === deviceId) : keyed;
+      if (targets.length === 0 || targets.some((d) => !d.releasePending)) {
+        throw new Error("Only a device whose release did not go can be removed without it.");
+      }
+      const note = "It stays locked to the last rules you sent and can no longer be changed from this app.";
+      if (!deviceId) {
+        dispatchNow({ type: "REMOVE_CHILD", childId });
+        return;
+      }
+      const device = targets[0];
+      const pending = device.releasePending!;
+      if (pending.action === "unpair") {
+        dispatchNow({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
+        dispatchNow({ type: "SET_DEVICE_PAIRING", childId, deviceId, pairing: "unpaired", devicePubkey: null });
+        addActivity(childId, "rule-changed", `You disconnected ${device.label} without releasing it. ${note}`);
+        return;
+      }
+      dispatchNow({ type: "REMOVE_DEVICE", childId, deviceId });
+      addActivity(childId, "rule-changed", `You removed ${device.label} without releasing it. ${note}`);
+      // The child's own removal was waiting only on devices like this one.
+      if (pending.action === "remove-child") {
+        const left = stateRef.current.children.find((c) => c.id === childId);
+        if (left && !left.devices.some((d) => d.releasePending?.action === "remove-child")) {
+          dispatchNow({ type: "REMOVE_CHILD", childId });
+        }
+      }
+    },
+    [addActivity, dispatchNow],
   );
 
   // --- Stage 1 intake (mock a device-originated ask) -------------------
@@ -1556,7 +1858,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         deviceId: device.id,
         kind: "install.app",
         createdAt: Math.min(r.ts * 1000, Date.now()),
-        title: `${device.label} asks to install ${label}`,
+        title: `${device.label} asks to install ${catalogLookup(r.params.packageName)?.label ?? r.params.packageName}`,
         appLabel: label,
         appId: r.params.packageName,
         status: "pending",
@@ -1676,6 +1978,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
               machine: m,
               secs: usageHistory.byMachine[m]?.[dayKey] ?? 0,
               minutesB64: usageHistory.minutesByMachine?.[m]?.[dayKey],
+              chargeableB64: usageHistory.chargeableByMachine?.[m]?.[dayKey],
             };
           }),
         });
@@ -2109,7 +2412,14 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     // journal (B3 union rule). recordUsage keeps the max seen / unions the
     // journal and returns the same ref on a no-op, so repeat polls don't churn.
     setUsageHistory((h) =>
-      recordUsage(h, status.machine, status.dayKey, status.usedTodaySecs, status.activeMinutesToday),
+      recordUsage(
+        h,
+        status.machine,
+        status.dayKey,
+        status.usedTodaySecs,
+        status.activeMinutesToday,
+        status.chargeableMinutesToday,
+      ),
     );
     // Keep the freshest live report per machine — screens prefer the device's
     // REAL state over the local guess while it's fresh (liveStatusFor).
@@ -2445,15 +2755,15 @@ export function CharterProvider({ children }: { children: ReactNode }) {
    * Undeliverable is decided BEFORE signing, so nobody is asked to approve a
    * clause that has nowhere to go.
    */
-  const signClauseIfConnected = useCallback(
-    async (childId: string, policy: Policy): Promise<ClauseDelivery> => {
+  const deliverIfConnected = useCallback(
+    async (childId: string, send: (s: Signer) => Promise<SignOutcome>): Promise<ClauseDelivery> => {
       const blocked = clauseDeliveryPrecheck(
         signer.current!.status().connected,
         resolveChild(childId)?.devices.length ?? 0,
       );
       if (blocked) return blocked;
       try {
-        const signed = await signer.current!.signClause(childId, policy);
+        const signed = await send(signer.current!);
         return signed.wraps && signed.wraps.length > 0 ? { outcome: "sent", wraps: signed.wraps } : { outcome: "sent" };
       } catch (err) {
         if (err instanceof SignerCancelled) return { outcome: "cancelled" };
@@ -2466,86 +2776,127 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     },
     [resolveChild, queuedDelivery],
   );
+  const signClauseIfConnected = useCallback(
+    (childId: string, policy: Policy) => deliverIfConnected(childId, (s) => s.signClause(childId, policy)),
+    [deliverIfConnected],
+  );
 
-  // Close the claim loop: a just-claimed phone has never been a target of any
-  // rule save, so the guardian's standing charter goes to it by itself the
-  // moment the claim is committed — instead of an instruction to re-save.
+  // Send a child's standing rules again, every policy under ONE
+  // confirmation, to the one device asked for. A newly paired device was
+  // never a target of any earlier save, so it has no clause until this runs;
+  // the child's other devices are left alone, since they may hold rules newer
+  // than this phone's copy. Logged either way.
+  const resendRules = useCallback(
+    (childId: string, machine: string, to: string): Promise<ResendOutcome> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const policies = child?.policies ?? [];
+        if (!child || policies.length === 0) return { outcome: "nothing" };
+        const blocked = clauseDeliveryPrecheck(
+          signer.current!.status().connected,
+          resolveChild(childId)?.devices.some((d) => d.pubkey === machine) ? 1 : 0,
+        );
+        const retry = `use “Send rules again” on ${to} to retry`;
+        if (blocked) {
+          const message = `Their rules have not reached ${to}${undeliveredNote(blocked)}`;
+          addActivity(childId, "rule-changed", message);
+          return { outcome: "not-sent", message };
+        }
+        let results: Array<{ ok: true; wraps?: string[] } | { error: unknown }>;
+        try {
+          results = await signer.current!.signClauses(
+            childId,
+            policies,
+            `Send ${child.name}'s rules to ${to} only`,
+            machine,
+          );
+        } catch (err) {
+          if (err instanceof SignerCancelled) {
+            const message = `Their rules were not sent to ${to} — ${retry}`;
+            addActivity(childId, "rule-changed", message);
+            return { outcome: "cancelled", message };
+          }
+          results = policies.map(() => ({ error: err }));
+        }
+        const failed = results.filter((r): r is { error: unknown } => "error" in r);
+        if (failed.length === 0) {
+          const message = `Their rules went to ${to}`;
+          addActivity(childId, "rule-changed", message);
+          return { outcome: "sent", message };
+        }
+        const queued = failed.every((f) => f.error instanceof QueuedForHomeNetworkError);
+        const first = failed[0].error;
+        const why = queued
+          ? queuedDelivery(first as QueuedForHomeNetworkError).message
+          : first instanceof Error
+            ? first.message
+            : "Couldn't send them.";
+        const message = `Their rules have not all reached ${to}: ${why} If this lasts, ${retry}.`;
+        addActivity(childId, "rule-changed", message);
+        return { outcome: queued ? "queued" : "not-sent", message };
+      }),
+    [resolveChild, addActivity, queuedDelivery, inChildQueue],
+  );
+
+  // Close the pairing loop: a just-paired device has never been a target of
+  // any rule save, so the standing charter goes to it by itself the moment
+  // the device is committed — instead of an instruction to re-save.
   const pendingResends = useRef<PendingResend[]>([]);
   useEffect(() => {
     const ready = readyResends(pendingResends.current, state.children);
     if (ready.length === 0) return;
     pendingResends.current = pendingResends.current.filter((p) => !ready.includes(p));
-    for (const p of ready) {
-      const policies =
-        state.children.find((c) => c.id === p.childId)?.policies ?? [];
-      if (policies.length === 0) continue; // nothing to send is not a failure
-      void (async () => {
-        let allSent = true;
-        for (const policy of policies) {
-          try {
-            const d = await signClauseIfConnected(p.childId, policy);
-            if (d.outcome !== "sent") allSent = false;
-          } catch {
-            allSent = false;
-          }
-        }
-        addActivity(
-          p.childId,
-          "rule-changed",
-          allSent
-            ? "Their rules went to the new phone"
-            : "Their rules could not all reach the new phone — save them again to retry",
-        );
-      })();
-    }
-  }, [state.children, signClauseIfConnected, addActivity]);
+    for (const p of ready) void resendRules(p.childId, p.machine, p.label ?? "the new phone");
+  }, [state.children, resendRules]);
 
   const setSchedule = useCallback(
-    async (childId: string, scopeId: string, schedule: Schedule) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const policy: Policy = {
-        id: scopeId,
-        scope: existing?.scope ?? { kind: "device" },
-        schedule,
-        budget: existing?.budget,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        "You updated the daily schedule" + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, scopeId: string, schedule: Schedule) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const policy: Policy = {
+          id: scopeId,
+          scope: existing?.scope ?? { kind: "device" },
+          schedule,
+          budget: existing?.budget,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope: policy.scope, patch: { schedule } });
+        addActivity(
+          childId,
+          "rule-changed",
+          "You updated the daily schedule" + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   const setBudget = useCallback(
-    async (childId: string, scopeId: string, budget: Budget) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const policy: Policy = {
-        id: scopeId,
-        scope: existing?.scope ?? { kind: "device" },
-        schedule: existing?.schedule,
-        budget,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        "You updated the daily time limit" + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, scopeId: string, budget: Budget) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const policy: Policy = {
+          id: scopeId,
+          scope: existing?.scope ?? { kind: "device" },
+          schedule: existing?.schedule,
+          budget,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope: policy.scope, patch: { budget } });
+        addActivity(
+          childId,
+          "rule-changed",
+          "You updated the daily time limit" + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // Save schedule and/or budget for one scope as a SINGLE signed change. Only the
@@ -2554,161 +2905,145 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // a fresh issuedAt would then make supersede the just-saved one on the device:
   // the dual-dimension save-revert bug). Local state keeps both dimensions.
   const savePolicy = useCallback(
-    async (
+    (
       childId: string,
       scopeId: string,
-      next: {
-        schedule?: Schedule;
-        budget?: Budget;
-        web?: WebPolicy;
-        apps?: AppsPolicy;
-        learning?: LearningPolicy;
-        tethering?: Tethering;
-        connections?: Connections;
-        lifeline?: Lifeline;
-        buckets?: BucketsPolicy;
-        listening?: ListeningPolicy;
-        alwaysAvailable?: AlwaysAvailablePolicy;
-        deviceOverrides?: Record<string, PolicyOverride>;
-        freeGroups?: FreeGroupRecord[];
-        times?: NamedTime[];
-      },
-    ): Promise<ClauseDelivery> => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === scopeId);
-      const scope = existing?.scope ?? { kind: "device" as const };
-      // Sign ONLY the changed dimension(s) — undefined ones emit no clause.
-      const toSign: Policy = {
-        id: scopeId,
-        scope,
-        schedule: next.schedule,
-        budget: next.budget,
-        web: next.web,
-        apps: next.apps,
-        learning: next.learning,
-        tethering: next.tethering,
-        connections: next.connections,
-        lifeline: next.lifeline,
-        buckets: next.buckets,
-        listening: next.listening,
-        alwaysAvailable: next.alwaysAvailable,
-        // ONLY the overrides for dimensions actually being signed. The full map
-        // would graft an unchanged control back on and emit a stale clause for
-        // it (see pickOverrides). "learning" stays IN this list even though no
-        // editor creates a new per-device learning split any more (named times
-        // owns the whole dimension and is never split): a REVIEW ROUND ONE fix
-        // tried excluding it to avoid a needless re-sign of a legacy override,
-        // but `signClause` sends each device `effectivePolicyForDevice(toSign,
-        // device.id)` — with "learning" missing from `toSign.deviceOverrides`,
-        // a device that legitimately splits learning stopped receiving its OWN
-        // rule and silently received the BASE clause instead (a real learning
-        // rule replaced by whatever the shared value happened to be, the
-        // moment `next.learning` was set — which is nearly every named-times
-        // save). A cosmetic fresh-issuedAt re-sign of an untouched override is
-        // an acceptable cost; silently overwriting a split device's actual
-        // rule is not. See `effectivePolicy.test.ts` for the composition proof.
-        deviceOverrides: pickOverrides(
-          next.deviceOverrides,
-          SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
-        ),
-        // Guardian-side only (see `Policy.freeGroups`) — carried along for
-        // the same reason `deviceOverrides` is: `policyToClauses` never reads
-        // it, so it rides the sign call inertly and never reaches the wire.
-        freeGroups: next.freeGroups,
-        // The `times` clause rides first on the wire (policyToClauses); left
-        // undefined it signs nothing, so a save that never touched times
-        // stays byte-identical to before.
-        times: next.times,
-      };
-      const delivery = await signClauseIfConnected(childId, toSign);
-      if (delivery.outcome === "cancelled") return delivery;
-      // Local state carries ALL dimensions (unchanged ones from the existing policy).
-      const merged: Policy = {
-        id: scopeId,
-        scope,
-        schedule: next.schedule ?? existing?.schedule,
-        budget: next.budget ?? existing?.budget,
-        web: next.web ?? existing?.web,
-        apps: next.apps ?? existing?.apps,
-        learning: next.learning ?? existing?.learning,
-        tethering: next.tethering ?? existing?.tethering,
-        connections: next.connections ?? existing?.connections,
-        lifeline: next.lifeline ?? existing?.lifeline,
-        buckets: next.buckets ?? existing?.buckets,
-        listening: next.listening ?? existing?.listening,
-        alwaysAvailable: next.alwaysAvailable ?? existing?.alwaysAvailable,
-        // Local state keeps the WHOLE map — it is the parent's editing truth,
-        // not a wire artifact, and unsigned controls stay split.
-        deviceOverrides: next.deviceOverrides ?? existing?.deviceOverrides,
-        freeGroups: next.freeGroups ?? existing?.freeGroups,
-        // `[]` is a real value (every time deleted), so `??` — not `||` — is
-        // what keeps "no times" distinct from "times never used".
-        times: next.times ?? existing?.times,
-      };
-      dispatch({ type: "SET_POLICY", childId, policy: merged });
-      const onlyApps =
-        next.apps && !next.schedule && !next.budget && !next.web && !next.learning;
-      const onlyWeb =
-        next.web && !next.schedule && !next.budget && !next.apps && !next.learning;
-      const onlyLearning =
-        next.learning && !next.schedule && !next.budget && !next.web && !next.apps;
-      // A save of the times alone (a definition changed or renamed, hours
-      // untouched) is about times, not "screen-time limits".
-      const onlyTimes =
-        next.times &&
-        !next.schedule &&
-        !next.budget &&
-        !next.web &&
-        !next.apps &&
-        !next.learning &&
-        !next.buckets &&
-        !next.deviceOverrides;
-      addActivity(
-        childId,
-        "rule-changed",
-        (onlyApps
-          ? "You updated the app rules"
-          : onlyWeb
-            ? "You updated the website rules"
-            : onlyLearning
-              ? "You updated the learning apps"
-              : onlyTimes
-                ? "You updated their times"
-                : next.times && next.schedule
-                  ? "You updated their times and hours"
-                  : "You updated the screen-time limits") + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+      nextOrCompose: PolicyDims | ((existing: Policy | undefined) => PolicyDims),
+    ): Promise<ClauseDelivery> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === scopeId);
+        const next = typeof nextOrCompose === "function" ? nextOrCompose(existing) : nextOrCompose;
+        const scope = existing?.scope ?? { kind: "device" as const };
+        // Sign ONLY the changed dimension(s) — undefined ones emit no clause.
+        const toSign: Policy = {
+          id: scopeId,
+          scope,
+          schedule: next.schedule,
+          budget: next.budget,
+          web: next.web,
+          apps: next.apps,
+          learning: next.learning,
+          tethering: next.tethering,
+          connections: next.connections,
+          lifeline: next.lifeline,
+          buckets: next.buckets,
+          listening: next.listening,
+          alwaysAvailable: next.alwaysAvailable,
+          // ONLY the overrides for dimensions actually being signed. The full map
+          // would graft an unchanged control back on and emit a stale clause for
+          // it (see pickOverrides). "learning" stays IN this list even though no
+          // editor creates a new per-device learning split any more (named times
+          // owns the whole dimension and is never split): a REVIEW ROUND ONE fix
+          // tried excluding it to avoid a needless re-sign of a legacy override,
+          // but `signClause` sends each device `effectivePolicyForDevice(toSign,
+          // device.id)` — with "learning" missing from `toSign.deviceOverrides`,
+          // a device that legitimately splits learning stopped receiving its OWN
+          // rule and silently received the BASE clause instead (a real learning
+          // rule replaced by whatever the shared value happened to be, the
+          // moment `next.learning` was set — which is nearly every named-times
+          // save). A cosmetic fresh-issuedAt re-sign of an untouched override is
+          // an acceptable cost; silently overwriting a split device's actual
+          // rule is not. See `effectivePolicy.test.ts` for the composition proof.
+          deviceOverrides: pickOverrides(
+            next.deviceOverrides,
+            SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
+          ),
+          // Guardian-side only (see `Policy.freeGroups`) — carried along for
+          // the same reason `deviceOverrides` is: `policyToClauses` never reads
+          // it, so it rides the sign call inertly and never reaches the wire.
+          freeGroups: next.freeGroups,
+          // The `times` clause rides first on the wire (policyToClauses); left
+          // undefined it signs nothing, so a save that never touched times
+          // stays byte-identical to before.
+          times: next.times,
+        };
+        const delivery = await signClauseIfConnected(childId, toSign);
+        if (delivery.outcome === "cancelled") return delivery;
+        // Local state gets ONLY what this save set, laid over the policy as it
+        // is now, never over the snapshot taken before signing. `[]` is a real
+        // value (every time deleted); only undefined means "not touched".
+        const patch = Object.fromEntries(
+          Object.entries(next).filter(([, v]) => v !== undefined),
+        ) as Partial<Policy>;
+        // Per-device overrides likewise: only the controls this save signed
+        // change; the rest keep their latest value, so an override written
+        // since the caller took its copy (an app-open hold) survives.
+        if ("deviceOverrides" in patch) {
+          const latest = stateRef.current.children
+            .find((c) => c.id === childId)
+            ?.policies.find((p) => p.id === scopeId)?.deviceOverrides;
+          patch.deviceOverrides = mergeOverrides(
+            latest,
+            next.deviceOverrides,
+            SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
+          );
+        }
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope, patch });
+        const onlyApps =
+          next.apps && !next.schedule && !next.budget && !next.web && !next.learning;
+        const onlyWeb =
+          next.web && !next.schedule && !next.budget && !next.apps && !next.learning;
+        const onlyLearning =
+          next.learning && !next.schedule && !next.budget && !next.web && !next.apps;
+        // A save of the times alone (a definition changed or renamed, hours
+        // untouched) is about times, not "screen-time limits".
+        const onlyTimes =
+          next.times &&
+          !next.schedule &&
+          !next.budget &&
+          !next.web &&
+          !next.apps &&
+          !next.learning &&
+          !next.buckets &&
+          !next.deviceOverrides;
+        addActivity(
+          childId,
+          "rule-changed",
+          (onlyApps
+            ? "You updated the app rules"
+            : onlyWeb
+              ? "You updated the website rules"
+              : onlyLearning
+                ? "You updated the learning apps"
+                : onlyTimes
+                  ? "You updated their times"
+                  : next.times && next.schedule
+                    ? "You updated their times and hours"
+                    : "You updated the screen-time limits") + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // Block / un-block an app or game (revoke its launch on the device). A
   // parental rule change, so it is signed when a signer is connected.
   const setBlocked = useCallback(
-    async (childId: string, policyId: string, blocked: boolean) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === policyId);
-      if (!existing) return;
-      const policy: Policy = { ...existing, blocked };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      const label =
-        existing.scope.kind === "app" ? existing.scope.label : "the device";
-      addActivity(
-        childId,
-        "rule-changed",
-        (blocked ? `You blocked ${label}` : `You unblocked ${label}`) +
-          undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+    (childId: string, policyId: string, blocked: boolean) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === policyId);
+        if (!existing) return;
+        const policy: Policy = { ...existing, blocked };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({ type: "PATCH_POLICY", childId, policyId, scope: existing.scope, patch: { blocked } });
+        const label =
+          existing.scope.kind === "app" ? existing.scope.label : "the device";
+        addActivity(
+          childId,
+          "rule-changed",
+          (blocked ? `You blocked ${label}` : `You unblocked ${label}`) +
+            undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   // App-scope save: block + allowed-hours together. Unlike a device policy
@@ -2718,32 +3053,39 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // `schedule` undefined lifts any per-app time limit. Signed when connected;
   // otherwise an offline draft (no throw), mirroring the device path.
   const saveAppRule = useCallback(
-    async (
+    (
       childId: string,
       policyId: string,
       next: { blocked: boolean; schedule?: Schedule },
-    ) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const existing = child?.policies.find((p) => p.id === policyId);
-      if (!existing || existing.scope.kind !== "app") return;
-      const policy: Policy = {
-        ...existing,
-        blocked: next.blocked,
-        schedule: next.schedule,
-      };
-      const delivery = await signClauseIfConnected(childId, policy);
-      if (delivery.outcome === "cancelled") return;
-      dispatch({ type: "SET_POLICY", childId, policy });
-      addActivity(
-        childId,
-        "rule-changed",
-        `You updated the rules for ${existing.scope.label}` + undeliveredNote(delivery),
-        undefined,
-        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
-      );
-      return delivery;
-    },
-    [signClauseIfConnected, addActivity],
+    ) =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const existing = child?.policies.find((p) => p.id === policyId);
+        if (!existing || existing.scope.kind !== "app") return;
+        const policy: Policy = {
+          ...existing,
+          blocked: next.blocked,
+          schedule: next.schedule,
+        };
+        const delivery = await signClauseIfConnected(childId, policy);
+        if (delivery.outcome === "cancelled") return;
+        dispatchNow({
+          type: "PATCH_POLICY",
+          childId,
+          policyId,
+          scope: existing.scope,
+          patch: { blocked: next.blocked, schedule: next.schedule },
+        });
+        addActivity(
+          childId,
+          "rule-changed",
+          `You updated the rules for ${existing.scope.label}` + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
   );
 
   const addAppLimit = useCallback(
@@ -2759,19 +3101,67 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [addActivity],
   );
 
+  // Removing an app rule tells the device: the remaining set (empty when
+  // this was the last) is signed and sent first, and only then is the row
+  // dropped. Cancelled changes nothing. Like a release, a removal that did
+  // not reach every device keeps the row, marked removal pending with a
+  // retry, and throws so the editor says why.
   const removePolicy = useCallback(
-    (childId: string, policyId: string) => {
-      const child = stateRef.current.children.find((c) => c.id === childId);
-      const policy = child?.policies.find((p) => p.id === policyId);
-      const label =
-        policy && policy.scope.kind === "app" ? policy.scope.label : "an app";
-      dispatch({ type: "REMOVE_POLICY", childId, policyId });
-      addActivity(childId, "rule-changed", `You removed controls for ${label}`);
-    },
-    [addActivity],
+    (childId: string, policyId: string): Promise<ClauseDelivery | void> =>
+      inChildQueue(childId, async () => {
+        const child = stateRef.current.children.find((c) => c.id === childId);
+        const policy = child?.policies.find((p) => p.id === policyId);
+        if (!policy) return;
+        // Only an app rule is a row of its own; a device's rules are changed
+        // by saving them, which sends.
+        if (policy.scope.kind !== "app") throw new Error("Only app rules can be removed here.");
+        const label = policy.scope.label;
+        const notSent = (error: string) => {
+          dispatchNow({ type: "SET_POLICY_REMOVAL_PENDING", childId, policyId, pending: { error, at: Date.now() } });
+          addActivity(childId, "rule-changed", `Removing controls for ${label} has not reached their device: ${error}`);
+          return new Error(`Their device still has these rules. ${error}`);
+        };
+        let delivery: ClauseDelivery;
+        try {
+          delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
+        } catch (e) {
+          throw notSent(e instanceof Error && e.message ? e.message : "Couldn't send it.");
+        }
+        if (delivery.outcome === "cancelled") return delivery;
+        // No signer while devices are paired: nothing told them.
+        if (
+          delivery.outcome === "undelivered" &&
+          delivery.why === "no-signer" &&
+          (resolveChild(childId)?.devices.length ?? 0) > 0
+        ) {
+          throw notSent("Turn on parent approval, then try again.");
+        }
+        // Held for the home network is on its way; a device it did not get
+        // to keeps enforcing the rule.
+        if (delivery.outcome === "queued" && (delivery.failed?.length ?? 0) > 0) {
+          throw notSent(delivery.failed!.join(" "));
+        }
+        dispatchNow({ type: "REMOVE_POLICY", childId, policyId });
+        addActivity(
+          childId,
+          "rule-changed",
+          `You removed controls for ${label}` + undeliveredNote(delivery),
+          undefined,
+          delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+        );
+        return delivery;
+      }),
+    [addActivity, deliverIfConnected, inChildQueue, dispatchNow, resolveChild],
   );
 
   // --- Signed parent decisions -----------------------------------------
+
+  // The app an ask is about, named from this app's own records (latest state).
+  const askedAppFor = useCallback(
+    (req: ChildRequest) =>
+      askedApp(req, stateRef.current.children.find((c) => c.id === req.childId), deviceStatusRef.current),
+    [],
+  );
 
   // Assemble the signer's context for a decision on `req`: which child (for
   // the delivery relays), the granted minutes, the schedule tz the grant's
@@ -2897,7 +3287,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // rather than fake success (the device would get no grant anyway).
       if (req.kind === "install.app" && req.reqId && req.appId && !catalogLookup(req.appId)) {
         throw new Error(
-          `${req.appLabel ?? req.appId} isn't in your trusted app list yet, so it can't be verified. Add it to the catalog first.`,
+          `${req.appId} isn't in your trusted app list yet, so it can't be verified. Add it to the catalog first.`,
         );
       }
       const sent = await signDecisionIfConnected(
@@ -2912,12 +3302,12 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // grants this one app, just this once — it never creates or mutates a
       // Policy (no standing "can install anything").
       if (req.kind === "install.app" || req.kind === "run.program") {
-        const label = req.appLabel ?? "that app";
+        const app = askedAppFor(req);
         const verb = req.kind === "install.app" ? "install" : "run";
         addActivity(
           req.childId,
           "enacted",
-          `You approved ${label} to ${verb} — just this once${waiting}`,
+          `You approved ${app ? askedAppText(app) : "that app"} to ${verb} — just this once${app ? wardLabelNote(app) : ""}${waiting}`,
         );
         return;
       }
@@ -2935,7 +3325,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           : undefined,
       );
     },
-    [signDecisionIfConnected, decisionContext, addActivity],
+    [signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   const answerRequestWithOtherTime = useCallback(
@@ -2997,6 +3387,11 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       const req = stateRef.current.requests.find((r) => r.id === id);
       if (!req) return;
       if (req.status === "approved" || req.status === "denied") return; // see approveRequest
+      // The hold already opened the app: "not now" would be untrue, and would
+      // not close it. Only the answer is left to send.
+      if (req.appOpenGranted) {
+        throw new Error("They can already open it, so this can't be a no now. Send your answer again instead.");
+      }
       // A deny still travels as a signed GRANT (decision "deny", 0 minutes) —
       // the device tells the child "not now" instead of leaving them hanging.
       // For app.open this is the WHOLE answer (no clause change at all — the
@@ -3005,21 +3400,19 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       if (sent.status === "cancelled") return;
       const waiting = sent.status === "queued" ? waitingAnswerNote(sent.devices) : "";
       dispatch({ type: "SET_REQUEST_STATUS", id, status: "denied" });
-      // `req.title` is built once at ingestion (`requestCards.ts`) and could
-      // in principle carry an already-saved app.open card's raw pkg mid-
-      // sentence if it predates that file's own `identityDisplayLabel` fix —
-      // belt and braces (F1 review): rebuild the app.open case from the
-      // (now-resolved) identity fields directly rather than trust the
-      // stored sentence, instead of only every OTHER kind's generic title.
+      // An app ask is named from the guardian's own records, never from the
+      // stored title or the ward's label (see domain/askedApp).
+      const app = req.kind === "time.extend" ? undefined : askedAppFor(req);
+      const verb = req.kind === "install.app" ? "Install" : req.kind === "run.program" ? "Run" : "Open";
       addActivity(
         req.childId,
         "denied",
-        req.kind === "app.open"
-          ? `You said not now: Open ${identityDisplayLabel(req.appLabel, req.appId) ?? "this app"}?${waiting}`
+        app
+          ? `You said not now: ${verb} ${askedAppText(app)}?${wardLabelNote(app)}${waiting}`
           : `You said not now: ${req.title}${waiting}`,
       );
     },
-    [signDecisionIfConnected, decisionContext, addActivity],
+    [signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   /**
@@ -3096,27 +3489,43 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           `Can't find ${child?.name ?? "their"} app rules yet — open their Limits once, then try again.`,
         );
       }
+      // An earlier attempt already landed the hold: retry only the answer,
+      // for the window that hold carries, never a second hold.
+      const landed = req.appOpenGranted;
+      const holdUntil = landed?.untilUnix ?? untilUnix;
+      const holdWindow = landed?.window ?? window;
       const nowUnix = Math.floor(Date.now() / 1000);
-      const minutesGranted = Math.max(0, Math.round((untilUnix - nowUnix) / 60));
+      const minutesGranted = Math.max(0, Math.round((holdUntil - nowUnix) / 60));
 
-      const composed = composeDeviceHold(
-        { apps: currentApps, deviceOverrides: devicePolicy.deviceOverrides },
-        req.deviceId,
-        req.appId,
-        "allowed",
-        untilUnix,
-        nowUnix,
-      );
+      // Composed when the save's turn comes, from the policy as it is then,
+      // so a rule save still in flight is not undone by this hold.
+      const appId = req.appId;
+      const compose = (latest: Policy | undefined) =>
+        composeDeviceHold(
+          { apps: latest?.apps ?? currentApps, deviceOverrides: latest ? latest.deviceOverrides : devicePolicy.deviceOverrides },
+          req.deviceId,
+          appId,
+          "allowed",
+          holdUntil,
+          nowUnix,
+        );
       // The ordering itself is the load-bearing part (N2) — run it through
       // the separately-tested orchestrator rather than reimplementing the
       // sequencing inline here.
-      let holdWraps: string[] = [];
+      let hold: AppOpenGranted | undefined = landed;
       let decisionWaiting: string[] = [];
       const result = await runApproveAppOpenFlow({
-        saveHold: async () => {
-          const delivery = await savePolicy(req.childId, devicePolicy.id, composed);
-          if (delivery.outcome === "sent" || delivery.outcome === "queued") holdWraps = delivery.wraps ?? [];
-          return delivery;
+        holdLanded: !!landed,
+        saveHold: () => savePolicy(req.childId, devicePolicy.id, compose),
+        recordHold: (delivery) => {
+          hold = {
+            untilUnix: holdUntil,
+            window: holdWindow,
+            wraps: delivery.wraps,
+            waiting: delivery.outcome === "queued" ? delivery.devices : undefined,
+            failed: delivery.outcome === "queued" ? delivery.failed : undefined,
+          };
+          dispatch({ type: "SET_REQUEST_APP_OPEN_GRANTED", id, granted: hold });
         },
         sendDecision: async () => {
           const sent = await signDecisionIfConnected(id, "approved", decisionContext(req, minutesGranted));
@@ -3125,34 +3534,41 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         },
       });
       if (result.outcome === "refused") throw new Error(result.message);
-      // The clause landed (the app can open); only the courtesy echo's own
-      // confirm was declined. Nothing false to claim, nothing to refuse —
-      // just don't mark this ask "answered" when the loop didn't fully close.
+      // The hold landed (the app can open) and is recorded; only the answer
+      // is outstanding. The card offers to send just that again.
+      if (result.outcome === "answer-failed") {
+        throw new Error(
+          `They can open it now, but your answer to their ask didn't send (${result.message}). Send the answer again.`,
+        );
+      }
       if (result.outcome === "decision-cancelled") return;
+      const landedHold: AppOpenGranted | undefined = hold;
 
       // Tie the apps clause to this ask: "applied" is only claimed once the
       // grant AND this device's clause both are (see ./localDelivery).
+      const holdWraps = landedHold?.wraps ?? [];
       if (req.reqId && holdWraps.length > 0) {
         dispatch({ type: "LINK_LOCAL_WRAPS", wraps: holdWraps, reqId: req.reqId });
       }
       // Held clause and/or held grant: the approval stands, and the log says
       // who it is still waiting for.
-      const waitingDevices = [...new Set([...(result.holdQueued?.devices ?? []), ...decisionWaiting])];
+      const waitingDevices = [...new Set([...(landedHold?.waiting ?? []), ...decisionWaiting])];
       // A hold that did not get to some device says so, as a plain warning.
-      const holdFailed = result.holdQueued?.failed ?? [];
+      const holdFailed = landedHold?.failed ?? [];
       const waiting =
         (waitingDevices.length > 0 ? waitingAnswerNote(waitingDevices) : "") +
         (holdFailed.length > 0 ? ` — ${holdFailed.join(" ")}` : "");
       dispatch({ type: "SET_REQUEST_STATUS", id, status: "approved" });
-      // Belt and braces (F1 review): resolve through `identityDisplayLabel`
-      // rather than trust `req.appLabel`/`req.appId` verbatim.
+      // Named from the guardian's own records, with the pkg the hold is for;
+      // the ward's label only ever quoted (see domain/askedApp).
+      const app = askedAppFor(req);
       addActivity(
         req.childId,
         "enacted",
-        `You let them open ${identityDisplayLabel(req.appLabel, req.appId) ?? "that app"} ${APP_OPEN_WINDOW_PHRASE[window]}${waiting}`,
+        `You let them open ${app ? askedAppText(app) : "that app"} ${APP_OPEN_WINDOW_PHRASE[holdWindow]}${app ? wardLabelNote(app) : ""}${waiting}`,
       );
     },
-    [savePolicy, signDecisionIfConnected, decisionContext, addActivity],
+    [savePolicy, signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   // M-1 (hardware round, 2026-08-03): the guardian's stepped-down grant
@@ -3192,16 +3608,36 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // switch to the local signer over it. The restored pubkey matches every
   // device this guardian already paired, so those pairings revive untouched —
   // no re-pairing. Returns the restored guardian pubkey (hex).
+  //
+  // Order matters: the household is staged and read back first, then the key
+  // is switched, then the signer opened over it. A failure at any step puts
+  // back the old key and household and unfreezes persistence.
   const restoreGuardianKey = useCallback(
-    async (secret: Uint8Array): Promise<string> => {
-      importGuardianKey(secret);
-      const next: SignerState = {
-        ...stateRef.current.signer,
-        kind: "local",
-        bunkerUri: undefined,
-      };
-      signer.current = buildSigner(next);
-      await signer.current.connect("local");
+    async (secret: Uint8Array, stateJson?: string): Promise<string> => {
+      const undoHousehold = stateJson !== undefined ? stageRestoredHousehold(stateJson) : () => {};
+      let key: ReturnType<typeof stageGuardianKey>;
+      try {
+        key = stageGuardianKey(secret);
+      } catch (e) {
+        undoHousehold();
+        throw e;
+      }
+      const previous = signer.current;
+      try {
+        const next: SignerState = {
+          ...stateRef.current.signer,
+          kind: "local",
+          bunkerUri: undefined,
+        };
+        signer.current = buildSigner(next);
+        await signer.current.connect("local");
+      } catch (e) {
+        signer.current = previous;
+        key.rollback();
+        undoHousehold();
+        throw e;
+      }
+      key.commit();
       dispatch({ type: "SET_SIGNER", signer: signer.current.status() });
       return guardianPubkeyHex();
     },
@@ -3229,7 +3665,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
 
   const disconnectSigner = useCallback(async () => {
     await signer.current!.disconnect();
-    // Drop the pairing + fall back to the mock (clears bunkerUri).
+    // Drop the pairing (clears bunkerUri); nothing signs until set up again.
     const cleared: SignerState = { connected: false, kind: "none", autoSign: stateRef.current.signer.autoSign };
     signer.current = buildSigner(cleared);
     dispatch({ type: "SET_SIGNER", signer: cleared });
@@ -3262,6 +3698,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       claimDevice,
       unclaimed,
       reconnectDevice,
+      resendRules,
       deviceStatus,
       usageHistory,
       updateManifest,
@@ -3286,6 +3723,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       createRelayCode,
       recordDeviceRelays,
       removeDevice,
+      retryRelease,
+      removeAnyway,
       simulateDeviceRequest,
       setSchedule,
       setBudget,
@@ -3322,6 +3761,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       claimDevice,
       unclaimed,
       reconnectDevice,
+      resendRules,
       deviceStatus,
       usageHistory,
       updateManifest,
@@ -3346,6 +3786,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       createRelayCode,
       recordDeviceRelays,
       removeDevice,
+      retryRelease,
+      removeAnyway,
       simulateDeviceRequest,
       setSchedule,
       setBudget,

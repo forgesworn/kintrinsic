@@ -59,14 +59,17 @@ function makeStore(children: Child[], extra: Record<string, unknown> = {}) {
     updateManifest: null,
     debManifest: null,
     phonePairing: null,
-    unpairDevice: vi.fn(),
-    removeDevice: vi.fn(),
+    unpairDevice: vi.fn(async () => ({ outcome: "released" })),
+    removeDevice: vi.fn(async () => ({ outcome: "released" })),
+    retryRelease: vi.fn(async () => ({ outcome: "released" })),
+    removeAnyway: vi.fn(),
+    resendRules: vi.fn(async () => ({ outcome: "sent", message: "Their rules went to Sam's laptop" })),
     reconnectDevice: vi.fn(),
     sendLinuxUpdate: vi.fn(async () => true),
     sendCharterUpdate: vi.fn(async () => true),
     openMaintenanceWindow: vi.fn(async () => true),
     editChild: vi.fn(),
-    removeChild: vi.fn(),
+    removeChild: vi.fn(async () => ({ outcome: "released" })),
     createRelayCode: vi.fn(),
     recordDeviceRelays: vi.fn(),
     setDeviceDebugging: vi.fn(),
@@ -92,6 +95,8 @@ describe("child administration", () => {
     return b as HTMLButtonElement;
   };
   const click = (label: string) => act(() => button(label).click());
+  // A release settles after the press: let it.
+  const clickAndSettle = (label: string) => act(async () => button(label).click());
 
   beforeEach(() => {
     window.location.hash = "";
@@ -157,7 +162,7 @@ describe("child administration", () => {
       expect(window.location.hash).toBe("");
     });
 
-    it("Disconnect asks first, then goes back to the child's settings", () => {
+    it("Disconnect asks first, then goes back to the child's settings", async () => {
       const s = makeStore([sam([laptop()])]);
       render(<DevicePage childId="c1" deviceId="d1" />, s);
       click("Disconnect Sam's laptop");
@@ -166,35 +171,116 @@ describe("child administration", () => {
       click("Keep");
       expect(button("Disconnect Sam's laptop")).toBeTruthy();
       click("Disconnect Sam's laptop");
-      click("Disconnect Sam's laptop");
+      await clickAndSettle("Disconnect Sam's laptop");
       expect(s.unpairDevice).toHaveBeenCalledWith("c1", "d1");
       expect(window.location.hash).toBe("#/ward/c1/settings");
     });
 
-    it("leaving after Disconnect or Remove replaces the page, so Back doesn't return to it", () => {
+    it("stays on the page when the disconnect is cancelled or does not go", async () => {
+      for (const outcome of [{ outcome: "cancelled" }, { outcome: "failed", message: "No relay." }]) {
+        window.location.hash = "/ward/c1/device/d1";
+        const s = makeStore([sam([laptop()])], { unpairDevice: vi.fn(async () => outcome) });
+        render(<DevicePage childId="c1" deviceId="d1" />, s);
+        click("Disconnect Sam's laptop");
+        await clickAndSettle("Disconnect Sam's laptop");
+        expect(s.unpairDevice).toHaveBeenCalledWith("c1", "d1");
+        expect(window.location.hash).toBe("#/ward/c1/device/d1");
+      }
+    });
+
+    it("says so when a paired device reports no rules while the child has some, and resends on demand", async () => {
+      const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
+      const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "unconstrained" } } });
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      expect(container.textContent).toContain("says it has no rules from you");
+      await clickAndSettle("Send rules again to Sam's laptop");
+      expect(s.resendRules).toHaveBeenCalledWith("c1", KEY, "Sam's laptop");
+      expect(container.textContent).toContain("Send rules again to this device");
+      expect(container.textContent).toContain("Their rules went to Sam's laptop");
+    });
+
+    it("shows the phone's problem reports and a refused update, each with what to do", () => {
+      const s = makeStore([sam([phone()])], {
+        deviceStatus: {
+          [KEY2]: {
+            ts: Math.floor(Date.now() / 1000),
+            source: "guardian",
+            usageAccessOff: true,
+            ledgerUnreadable: true,
+            unreadableClauses: ["lifeline"],
+            updateHealth: { packageName: "org.forgesworn.charter", attempts: 1, sinceUnix: 1, terminal: true, retryAtUnix: 2_000_000_000, lastError: "the app isn't compatible" },
+          },
+        },
+      });
+      render(<DevicePage childId="c1" deviceId="d2" />, s);
+      const t = container.textContent ?? "";
+      expect(t).toContain("Usage access is off for Kintrinsic");
+      expect(t).toContain("can't read its copy of your lock-screen call rules");
+      expect(t).toContain("can't read its record of screen time");
+      expect(t).toContain("This phone refused the update for good (the app isn't compatible) and won't try it again before");
+      expect(t).not.toContain("Update isn’t completing");
+    });
+
+    it("has no such note for a device that holds the rules", () => {
+      const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
+      const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "guardian" } } });
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      expect(container.textContent).not.toContain("says it has no rules from you");
+    });
+
+    it("shows a pending release with a way to try again", async () => {
+      const pending = laptop({ releasePending: { action: "unpair", error: "Couldn't reach any relay.", at: 1 } });
+      const s = makeStore([sam([pending])]);
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      expect(container.textContent).toContain("Release pending");
+      expect(container.textContent).toContain("Couldn't reach any relay.");
+      await clickAndSettle("Try releasing Sam's laptop again");
+      expect(s.retryRelease).toHaveBeenCalledWith("c1", "d1");
+    });
+
+    it("offers Remove anyway after Try again, only behind a confirmation that names the device", async () => {
+      const pending = laptop({ releasePending: { action: "remove", error: "Couldn't reach any relay.", at: 1 } });
+      const s = makeStore([sam([pending])]);
+      render(<DevicePage childId="c1" deviceId="d1" />, s);
+      const order = labels();
+      expect(order.indexOf("Try releasing Sam's laptop again")).toBeLessThan(order.indexOf("Remove anyway"));
+      click("Remove anyway");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(
+        "Remove Sam's laptop without releasing it? Sam's laptop will stay locked to the last rules you sent, and can no longer be changed from this app.",
+      );
+      click("Keep it");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      click("Remove anyway");
+      const confirm = [...container.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Remove anyway");
+      act(() => confirm[confirm.length - 1].click());
+      expect(s.removeAnyway).toHaveBeenCalledWith("c1", "d1");
+    });
+
+    it("leaving after Disconnect or Remove replaces the page, so Back doesn't return to it", async () => {
       const before = window.history.length;
       const s = makeStore([sam([laptop()])]);
       render(<DevicePage childId="c1" deviceId="d1" />, s);
       click("Disconnect Sam's laptop");
-      click("Disconnect Sam's laptop");
+      await clickAndSettle("Disconnect Sam's laptop");
       expect(window.location.hash).toBe("#/ward/c1/settings");
       expect(window.history.length).toBe(before);
 
       window.location.replace("#/ward/c1/device/d1");
       const gone = makeStore([sam([laptop({ pairing: "unpaired" })])]);
       render(<DevicePage childId="c1" deviceId="d1" />, gone);
-      click("Remove Sam's laptop");
+      await clickAndSettle("Remove Sam's laptop");
       expect(window.location.hash).toBe("#/ward/c1/settings");
       expect(window.history.length).toBe(before);
     });
 
-    it("hands the exit to the shell when it provides one, instead of replacing the address", () => {
+    it("hands the exit to the shell when it provides one, instead of replacing the address", async () => {
       const done = vi.fn();
       const s = makeStore([sam([laptop()])]);
       window.location.hash = "/ward/c1/device/d1";
       render(<DevicePage childId="c1" deviceId="d1" onDone={done} />, s);
       click("Disconnect Sam's laptop");
-      click("Disconnect Sam's laptop");
+      await clickAndSettle("Disconnect Sam's laptop");
       expect(done).toHaveBeenCalledTimes(1);
       expect(window.location.hash).toBe("#/ward/c1/device/d1");
     });
@@ -247,10 +333,10 @@ describe("child administration", () => {
       expect(container.textContent).not.toContain("Updated ✓");
     });
 
-    it("Remove goes back to the child's settings", () => {
+    it("Remove goes back to the child's settings", async () => {
       const s = makeStore([sam([laptop({ pairing: "unpaired" })])]);
       render(<DevicePage childId="c1" deviceId="d1" />, s);
-      click("Remove Sam's laptop");
+      await clickAndSettle("Remove Sam's laptop");
       expect(s.removeDevice).toHaveBeenCalledWith("c1", "d1");
       expect(window.location.hash).toBe("#/ward/c1/settings");
     });
@@ -358,15 +444,46 @@ describe("child administration", () => {
   });
 
   describe("managing the child", () => {
-    it("Remove asks first, then removes the child and goes Home", () => {
+    it("Remove asks first, then removes the child and goes Home", async () => {
       const c = sam([laptop()]);
       const s = makeStore([c]);
       render(<ChildManage child={c} />, s);
       click("Remove Sam");
       expect(s.removeChild).not.toHaveBeenCalled();
-      click("Remove Sam");
+      await clickAndSettle("Remove Sam");
       expect(s.removeChild).toHaveBeenCalledWith("c1");
       expect(window.location.hash).toBe("#/home");
+    });
+
+    it("keeps the child, and says why, when a release does not go", async () => {
+      const c = sam([laptop()]);
+      const s = makeStore([c], {
+        removeChild: vi.fn(async () => ({ outcome: "failed", message: "Couldn't reach any relay." })),
+      });
+      render(<ChildManage child={c} />, s);
+      click("Remove Sam");
+      await clickAndSettle("Remove Sam");
+      expect(window.location.hash).not.toBe("#/home");
+      expect(container.textContent).toContain("Couldn't reach any relay.");
+      expect(button("Try again")).toBeTruthy();
+    });
+
+    it("after a failed removal, Remove anyway asks first, naming the unreleased devices", async () => {
+      const c = sam([laptop({ releasePending: { action: "remove-child", error: "x", at: 1 } })]);
+      const s = makeStore([c], {
+        removeChild: vi.fn(async () => ({ outcome: "failed", message: "Couldn't reach any relay." })),
+      });
+      render(<ChildManage child={c} />, s);
+      click("Remove Sam");
+      await clickAndSettle("Remove Sam");
+      click("Remove anyway");
+      expect(s.removeAnyway).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(
+        "Remove Sam without releasing Sam's laptop? It will stay locked to the last rules you sent, and can no longer be changed from this app.",
+      );
+      const confirm = [...container.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Remove anyway");
+      act(() => confirm[confirm.length - 1].click());
+      expect(s.removeAnyway).toHaveBeenCalledWith("c1");
     });
 
     it("Rename saves the new name and colour", () => {

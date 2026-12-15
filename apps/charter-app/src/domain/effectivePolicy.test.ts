@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Policy } from "./types";
 import {
+  mergeOverrides,
   SPLITTABLE_CONTROLS,
   effectivePolicyForDevice,
   isControlSplit,
@@ -191,5 +192,21 @@ describe("splitting and re-sharing a control", () => {
     expect(effective.learning).not.toEqual(learningBase);
     // An unsplit device correctly gets the new base value.
     expect(effectivePolicyForDevice(toSign, "laptop").learning).toEqual(learningBase);
+  });
+});
+
+describe("mergeOverrides", () => {
+  const hold = { enabled: true, posture: "blocklist" as const, blocked: ["x"], allowed: [] };
+  const budget = { tz: "UTC", dailyMinutes: 30 };
+  it("changes only the controls the save signed and keeps the rest from the latest", () => {
+    const latest = { d1: { apps: hold }, d2: { budget } };
+    // A save of budget composed before d1's apps override landed.
+    expect(mergeOverrides(latest, { d2: { budget: { ...budget, dailyMinutes: 45 } } }, ["budget"])).toEqual({
+      d1: { apps: hold },
+      d2: { budget: { ...budget, dailyMinutes: 45 } },
+    });
+  });
+  it("un-splits a signed control that the save no longer carries, and drops emptied devices", () => {
+    expect(mergeOverrides({ d2: { budget } }, {}, ["budget"])).toBeUndefined();
   });
 });
