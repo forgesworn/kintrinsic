@@ -35,7 +35,8 @@ use warden::{Warden, WARDEN};
 /// 7: the guardian screen-lock reset — `charterTakeScreenLockReset`,
 ///    `charterReportScreenLockReset` and `charterSetScreenLockState`.
 /// 8: the emergency-call report — `charterEmergencyCallUsed`.
-pub const ABI_VERSION: jint = 8;
+/// 9: the usage-access report — `charterSetUsageAccess`.
+pub const ABI_VERSION: jint = 9;
 
 // ---- the debugging answer --------------------------------------------------
 //
@@ -671,6 +672,21 @@ pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterS
     let pkg = opt_jstr(&mut env, pkg).unwrap_or_default();
     with_warden_mut(&env, |w| {
         w.set_default_browser(&pkg);
+        "{\"ok\":true}".to_string()
+    })
+}
+
+/// Report, every tick, whether the platform grants this app usage access
+/// (`held`). Without it the meter is blind: see `Warden::set_usage_access`.
+/// `{"ok":true}`.
+#[no_mangle]
+pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetUsageAccess(
+    env: JNIEnv,
+    _class: JClass,
+    held: jboolean,
+) -> jstring {
+    with_warden_mut(&env, |w| {
+        w.set_usage_access(held != JNI_FALSE);
         "{\"ok\":true}".to_string()
     })
 }

@@ -249,6 +249,26 @@ fn any_enforceable(stored: &[u16]) -> bool {
         .any(|k| stored.contains(&k.store_key()))
 }
 
+/// The lock reason while usage access is off on a metered ward.
+pub(crate) const USAGE_ACCESS_REASON: &str = "usage-access";
+/// How long usage access may be off on a metered ward before the lock stands
+/// in for the meter it stopped.
+const USAGE_ACCESS_GRACE_SECS: i64 = 120;
+
+/// The STATUS JSON as published: the payload, plus `usageAccessOff: true` while
+/// the platform denies this app usage access (absent otherwise, additive).
+/// The ordinary state serialises exactly as before.
+fn status_json(status: &StatusPayload, usage_access_off: bool) -> serde_json::Result<String> {
+    if !usage_access_off {
+        return serde_json::to_string(status);
+    }
+    let mut v = serde_json::to_value(status)?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("usageAccessOff".into(), serde_json::Value::Bool(true));
+    }
+    serde_json::to_string(&v)
+}
+
 /// The marker that persists `ever_configured` across restarts.
 fn ever_configured_path(base: &std::path::Path) -> PathBuf {
     base.join("ever_configured")
@@ -493,6 +513,15 @@ pub struct Warden {
     ever_configured: bool,
     /// Whether the latch has reached the disk; retried each tick until it has.
     ever_configured_saved: bool,
+    /// Kotlin's report, each tick, that the platform denies this app usage
+    /// access: the foreground cannot be read, so nothing would be metered.
+    usage_access_off: bool,
+    /// When this spell of `usage_access_off` was first seen by a tick.
+    usage_access_lost_at: Option<i64>,
+    /// The last decision was the usage-access stand-in lock (no meter runs).
+    usage_access_locked: bool,
+    /// What the last delivered STATUS said about usage access.
+    last_status_usage_access_off: bool,
     /// Denied asks the ward has already been told about, so the answer is
     /// announced ONCE however many ticks read the same terminal record.
     /// Seeded from the store on first use: a request denied before this
@@ -651,6 +680,10 @@ impl Warden {
             last_tick_unix: None,
             ever_configured: load_ever_configured(Path::new(base_dir)),
             ever_configured_saved: true,
+            usage_access_off: false,
+            usage_access_lost_at: None,
+            usage_access_locked: false,
+            last_status_usage_access_off: false,
             announced_denials: None,
             screen_lock_store,
             screen_lock,
@@ -2431,6 +2464,14 @@ impl Warden {
         wrap_plan(&plan)
     }
 
+    /// Kotlin reports, every tick, whether the platform grants this app usage
+    /// access. Without it the foreground cannot be read: the tick then charges
+    /// all screen-on time to the budget, and after a short grace locks a ward
+    /// with a budget or groups until it is back. STATUS says so.
+    pub fn set_usage_access(&mut self, held: bool) {
+        self.usage_access_off = !held;
+    }
+
     /// Kotlin reports the device's default browser package (resolved from the
     /// platform's `http` handler) each slow tick. `None`/blank clears it. It is
     /// only ever ADDED to an `onlyThese` time's allowed apps when that time
@@ -3117,6 +3158,8 @@ impl Warden {
                     // A screen-lock reset's outcome, or the lock's own state,
                     // is what a guardian standing over "Reset screen lock"
                     // is waiting to see; each changes only on an event.
+                    || (self.last_status.is_some()
+                        && self.last_status_usage_access_off != self.usage_access_off)
                     || self.last_status.as_ref().is_some_and(|last| {
                         last.screen_lock_secure != status.screen_lock_secure
                             || last.screen_lock_reset_ready != status.screen_lock_reset_ready
@@ -3493,6 +3536,11 @@ impl Warden {
             Some(s) => s,
         };
         let subject_hex = subject.to_hex();
+        if self.usage_access_off {
+            self.usage_access_lost_at.get_or_insert(now);
+        } else {
+            self.usage_access_lost_at = None;
+        }
 
         let clauses = match self.child_clauses.clauses_for_strict(&subject_hex) {
             Ok(c) => c,
@@ -3574,9 +3622,13 @@ impl Warden {
 
         // Credit the interval on the PRIOR lock state, then decide.
         let elapsed = self.elapsed_since(now);
-        let activity = if self.enforcer.is_locked() {
+        // Without usage access the foreground cannot be read, so every lit
+        // second counts as use: the meter must not stop because it was blinded.
+        let activity = if self.enforcer.is_locked() || self.usage_access_locked {
             Activity::FrozenByCharter
-        } else if active_subject_hex == Some(subject_hex.as_str()) && screen_interactive {
+        } else if screen_interactive
+            && (active_subject_hex == Some(subject_hex.as_str()) || self.usage_access_off)
+        {
             Activity::Active
         } else {
             Activity::Idle
@@ -3819,9 +3871,25 @@ impl Warden {
         // the guardian already knows (audit spooled at activation). When it
         // expires the very next tick re-locks: nothing is forgiven, only
         // deferred.
+        // Usage access off for the grace on a ward with a budget or groups:
+        // the meter is blind, so the lock stands in for it until it is back.
+        // Beneath the break-glass override below, which outranks it.
+        let metered = budget.is_some() || buckets.is_some();
+        let blind = self.usage_access_off
+            && metered
+            && self
+                .usage_access_lost_at
+                .is_some_and(|t| now - t >= USAGE_ACCESS_GRACE_SECS);
+        self.usage_access_locked = false;
+        if blind && !decision.locked {
+            decision.locked = true;
+            decision.reason = USAGE_ACCESS_REASON.into();
+            self.usage_access_locked = true;
+        }
         if self.break_glass_open(now as u64) {
             decision.locked = false;
             decision.reason = "breakglass".into();
+            self.usage_access_locked = false;
         }
 
         // Out-of-hours (spec 2026-08-03): the device is locked, the
@@ -5112,7 +5180,7 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
                 // Level-triggered: a freshly absorbed (or long-stored) update
                 // clause parks its install directive within this same poll.
                 w.check_self_update(now);
-                due
+                due.map(|status| (status, w.usage_access_off))
             }
         }
     };
@@ -5155,14 +5223,15 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
     }
 
     // Phase 4 (unlocked): publish the STATUS heartbeat.
-    if let Some(status) = status_due {
-        match serde_json::to_string(&status) {
+    if let Some((status, usage_access_off)) = status_due {
+        match status_json(&status, usage_access_off) {
             Ok(json) => match relay.emit_status(&json, now) {
                 Ok(accepted) if accepted > 0 => {
                     out.status_emitted = true;
                     // Phase 5 (locked): record it for the throttle.
                     if let Some(w) = guard(lock).as_mut() {
                         w.mark_status_emitted(status);
+                        w.last_status_usage_access_off = usage_access_off;
                     }
                 }
                 Ok(_) => {
@@ -10727,6 +10796,92 @@ mod parity_port_tests {
             assert!(!w.ever_configured);
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    /// Usage access switched off: every lit second is charged to the budget
+    /// at once, and after two minutes the lock stands in for the blind meter.
+    /// Break-glass still outranks it, and access coming back lifts it.
+    #[test]
+    fn usage_access_off_charges_the_budget_then_locks_a_metered_ward() {
+        let (mut w, subj, base, _) = paired("usage-access-off");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        assert!(!w.tick(Some(&subj), true, NOW, Some("app.example.game"))[0].locked);
+        w.set_usage_access(false);
+        // No foreground (it cannot be read), screen on: charged regardless.
+        let d = w.tick(None, true, NOW + 60, None);
+        assert!(!d[0].locked, "inside the grace");
+        assert_eq!(w.usage.as_ref().unwrap().used_today(NOW + 60), 60);
+        let d = w.tick(None, true, NOW + 179, None);
+        assert!(
+            !d[0].locked,
+            "the grace runs from the first tick that saw it off"
+        );
+        let d = w.tick(None, true, NOW + 181, None);
+        assert!(d[0].locked, "the lock stands in for the blind meter");
+        assert_eq!(d[0].reason, USAGE_ACCESS_REASON);
+        // The stand-in lock charges nothing.
+        let used = w.usage.as_ref().unwrap().used_today(NOW + 181);
+        let d = w.tick(None, true, NOW + 241, None);
+        assert!(d[0].locked);
+        assert_eq!(w.usage.as_ref().unwrap().used_today(NOW + 241), used);
+        // The emergency unlock outranks it.
+        let bg: serde_json::Value = serde_json::from_str(&w.break_glass(NOW as u64 + 250)).unwrap();
+        assert_eq!(bg["allowed"], json!(true));
+        let d = w.tick(None, true, NOW + 260, None);
+        assert!(!d[0].locked);
+        assert_eq!(d[0].reason, "breakglass");
+        // Access back: no stand-in lock.
+        w.set_usage_access(true);
+        let d = w.tick(Some(&subj), true, NOW + 2_000, Some("app.example.game"));
+        assert!(!d[0].locked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ward with nothing metered has no meter to stand in for.
+    #[test]
+    fn usage_access_off_does_not_lock_an_unmetered_ward() {
+        let (mut w, subj, base, _) = paired("usage-access-unmetered");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+        );
+        w.set_usage_access(false);
+        for t in [0, 60, 300, 900] {
+            assert!(!w.tick(None, true, NOW + t, None)[0].locked);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// STATUS says so while it lasts, and only then.
+    #[test]
+    fn status_carries_usage_access_off_only_while_it_is() {
+        let (mut w, subj, base, _) = paired("usage-access-status");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let status = w.build_status(NOW as u64).expect("status");
+        let on: serde_json::Value =
+            serde_json::from_str(&status_json(&status, true).unwrap()).unwrap();
+        assert_eq!(on["usageAccessOff"], json!(true));
+        let off: serde_json::Value =
+            serde_json::from_str(&status_json(&status, false).unwrap()).unwrap();
+        assert!(off.get("usageAccessOff").is_none());
+        assert_eq!(
+            status_json(&status, false).unwrap(),
+            serde_json::to_string(&status).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The latch survives a restart, so a store fault after a reboot still

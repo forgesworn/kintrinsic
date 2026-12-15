@@ -362,11 +362,10 @@ class LockActivity : Activity() {
         askWorker.post {
             val tl = runCatching { CharterCore.timeLeft(null, System.currentTimeMillis() / 1000) }
                 .getOrNull()
-            // A lock standing in for a failed app gate is not the core's lock,
-            // so the core's "unlocked" does not dismiss it; the warden's
-            // HideLock does, once the app gate recovers.
-            val standIn = intent?.getStringExtra("reason") ==
-                org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON
+            // A lock standing in for a failed app gate or a blind meter is not
+            // the core's schedule lock, so the core's "unlocked" does not
+            // dismiss it; the warden's HideLock does, once it recovers.
+            val standIn = standInReason(intent?.getStringExtra("reason"))
             runOnUiThread {
                 if (!standIn && tl != null && tl.known && !tl.locked) {
                     runCatching { stopLockTask() }
@@ -913,12 +912,13 @@ class LockActivity : Activity() {
         // The lock copy + pairing flag come from the Rust core (JNI); read them
         // on the worker — never the main thread (port-spec §2.3/§3.2) — then
         // build the views back on the UI thread.
-        val standIn = intent?.getStringExtra("reason") ==
-            org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON
+        val reason = intent?.getStringExtra("reason")
+        val standIn = standInReason(reason)
+        val usageAccess = reason == CharterCore.USAGE_ACCESS_REASON
         askWorker.post {
             val info = runCatching { CharterCore.lockInfo(null, System.currentTimeMillis() / 1000) }
                 .getOrNull()
-                .let { shadeInfo(it, standIn) }
+                .let { shadeInfo(it, standIn, usageAccess) }
             val paired = runCatching { CharterCore.pairingState().paired }.getOrDefault(false)
             val lifeline = runCatching { CharterCore.lifelineView() }
                 .getOrDefault(CharterCore.LifelineView())
@@ -1058,6 +1058,28 @@ class LockActivity : Activity() {
      * over the SAME warden state `applyDecision` reads — the same seam
      * `CharterCore.alwaysAvailable` above already uses.
      */
+    /** The way out of the usage-access lock: the setting itself, behind the
+     *  phone's own lock if it has one. The lock lifts on the next tick that
+     *  finds access back. */
+    private fun paintUsageAccessRow(root: LinearLayout) {
+        val page = Connections.systemPage(this, Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        val status = text("", CharterTheme.FS_SMALL, CharterTheme.INK_TEXT_2, 6)
+        if (page == null) {
+            status.text = "Ask your guardian to turn usage access back on for Kintrinsic."
+        } else {
+            root.addView(
+                CharterTheme.secondaryButton(this, "Turn usage access on", onInk = true).apply {
+                    setOnClickListener {
+                        openBehindLock("usage access settings", Intent(page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) { ok ->
+                            status.text = if (ok) "" else "Couldn’t open the setting — tell your guardian."
+                        }
+                    }
+                },
+            )
+        }
+        root.addView(status)
+    }
+
     private fun paintOpenRow(root: LinearLayout, info: CharterCore.LockInfo?) {
         val open = runCatching {
             val now = System.currentTimeMillis() / 1000
@@ -1265,6 +1287,7 @@ class LockActivity : Activity() {
         if (!info?.usedLine.isNullOrEmpty()) {
             root.addView(text(info!!.usedLine, CharterTheme.FS_SMALL, CharterTheme.INK_TEXT_2, 20))
         }
+        if (intent?.getStringExtra("reason") == CharterCore.USAGE_ACCESS_REASON) paintUsageAccessRow(root)
         // The guardian reset this phone's screen lock: the child sees why their
         // old PIN is refused, here as on the lock screen's notification.
         screenLockLine = text("", CharterTheme.FS_SMALL, CharterTheme.WARN_ON_INK, 20).also {
@@ -1793,9 +1816,26 @@ internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. T
  *  that lock is up: with none, or once unlocked, there is nothing to enter. */
 internal fun unlockOffered(secure: Boolean, keyguardLocked: Boolean): Boolean = secure && keyguardLocked
 
-internal fun shadeInfo(info: CharterCore.LockInfo?, standIn: Boolean): CharterCore.LockInfo? {
+/** A lock the warden puts up in place of something that failed, not the core's
+ *  own: a failing app gate, or usage access switched off on a metered ward. */
+internal fun standInReason(reason: String?): Boolean =
+    reason == org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON ||
+        reason == CharterCore.USAGE_ACCESS_REASON
+
+internal fun shadeInfo(
+    info: CharterCore.LockInfo?,
+    standIn: Boolean,
+    usageAccess: Boolean = false,
+): CharterCore.LockInfo? {
     if (info == null || info.locked) return info
-    return if (standIn) {
+    return if (usageAccess) {
+        info.copy(
+            locked = true,
+            title = "Locked for now",
+            comeBack = "Usage access is off, so this phone can't count screen time. Turn it back on to carry on.",
+            dormant = false,
+        )
+    } else if (standIn) {
         info.copy(
             locked = true,
             title = "Locked for now",

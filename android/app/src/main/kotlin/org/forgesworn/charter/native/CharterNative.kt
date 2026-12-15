@@ -138,6 +138,11 @@ object CharterNative {
      */
     external fun charterSetDefaultBrowser(pkg: String): String
 
+    /** Report, every tick, whether the platform grants this app usage access.
+     *  Without it the warden charges all screen-on time to the budget and, on
+     *  a ward with a budget or groups, locks after a short grace (ABI 9). */
+    external fun charterSetUsageAccess(held: Boolean): String
+
     /** The ward's lifeline numbers (`[{"label","number"}]` JSON), or "" when
      *  none. One lock-screen call button per entry (spec D9). */
     external fun charterLifeline(): String

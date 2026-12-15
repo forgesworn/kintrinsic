@@ -2,6 +2,7 @@ package org.forgesworn.charter.ui
 
 import org.forgesworn.charter.native.CharterCore
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -36,5 +37,18 @@ class LockShadeCopyTest {
 
     @Test fun an_unreadable_core_keeps_the_shades_own_fallback() {
         assertNull(shadeInfo(null, standIn = true))
+    }
+
+    /** Usage access switched off on a metered ward: the shade says why, and
+     *  does not dismiss itself for the core's "unlocked". */
+    @Test fun the_usage_access_lock_says_why_and_is_a_stand_in() {
+        val shade = shadeInfo(info(false, "none", "Unlocked"), standIn = true, usageAccess = true)!!
+        assertTrue(shade.locked)
+        assertEquals("Locked for now", shade.title)
+        assertTrue(shade.comeBack.contains("Usage access is off"))
+        assertTrue(standInReason(CharterCore.USAGE_ACCESS_REASON))
+        assertTrue(standInReason("degraded"))
+        assertFalse(standInReason("schedule"))
+        assertFalse(standInReason(null))
     }
 }

@@ -75,8 +75,9 @@ class WardenController(
      *  one reconciling start/stop either way (both are idempotent). */
     private var hotspotServiceRunning: Boolean? = null
     private var appliedDnsRevision: String? = null
-    /** Latched true once the usage-access app-op is VERIFIED allowed. */
-    private var usageAccessOk = false
+    /** The usage-access app-op at the last check, null before the first; kept
+     *  only to log when it changes. Never a latch: it is read every tick. */
+    private var usageAccessHeld: Boolean? = null
     /** The per-app inputs last read successfully, so a read error keeps them
      *  rather than lifting every block for the tick (F1). */
     private val appGateMemory = org.forgesworn.charter.enforce.AppGateMemory()
@@ -200,36 +201,56 @@ class WardenController(
      * the foreground read rejected, the budget silently never accrues, and
      * the daily limit is dead (fail-safe, but dead). Caught on-metal twice:
      * spike T6, then again on GrapheneOS/bramble (2026-07-21, issue #42).
-     * Level-triggered from every tick until it holds; logs loudly meanwhile.
-     * Manual fallback:
+     * Checked every tick, with no latch: the ward can switch it off in
+     * Settings at any time, so a check that once passed proves nothing. When
+     * it is missing a Device Owner re-grants it, and the core is told either
+     * way (it charges all screen-on time to the budget and, after a short
+     * grace, locks a ward with a budget or groups until it is back). Manual
+     * fallback:
      * `adb shell appops set org.forgesworn.charter android:get_usage_stats allow`.
+     * Whether it is held now.
      */
-    private fun ensureUsageAccess() {
-        if (usageAccessOk || !Provisioning.isDeviceOwner(context)) return
-        val granted = runCatching {
-            dpm.setPermissionGrantState(
-                admin,
-                context.packageName,
-                android.Manifest.permission.PACKAGE_USAGE_STATS,
-                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
-            )
-        }.getOrDefault(false)
+    private fun ensureUsageAccess(): Boolean {
+        var held = usageAccessAllowed()
+        var granted: Boolean? = null
+        if (!held && Provisioning.isDeviceOwner(context)) {
+            granted = runCatching {
+                dpm.setPermissionGrantState(
+                    admin,
+                    context.packageName,
+                    android.Manifest.permission.PACKAGE_USAGE_STATS,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
+                )
+            }.getOrDefault(false)
+            held = usageAccessAllowed()
+        }
+        if (held != usageAccessHeld) {
+            if (held) {
+                Log.i(TAG, "usage access held")
+            } else {
+                Log.e(
+                    TAG,
+                    "usage access NOT held (grant=$granted) — the meter cannot read the " +
+                        "foreground; charging screen-on time instead and retrying each tick. " +
+                        "Manual fallback: adb shell appops set ${context.packageName} " +
+                        "android:get_usage_stats allow",
+                )
+            }
+            usageAccessHeld = held
+        }
+        return held
+    }
+
+    /** The usage-access app-op, read from the platform. A read that throws is
+     *  read as not held: the strict direction, since it only charges time. */
+    private fun usageAccessAllowed(): Boolean = runCatching {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
-        val mode = appOps.unsafeCheckOpNoThrow(
+        appOps.unsafeCheckOpNoThrow(
             android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
             android.os.Process.myUid(),
             context.packageName,
-        )
-        usageAccessOk = mode == android.app.AppOpsManager.MODE_ALLOWED
-        if (!usageAccessOk) {
-            Log.e(
-                TAG,
-                "usage access NOT held (grant=$granted opMode=$mode) — the daily-limit " +
-                    "meter cannot accrue; retrying each tick. Manual fallback: adb shell " +
-                    "appops set ${context.packageName} android:get_usage_stats allow",
-            )
-        }
-    }
+        ) == android.app.AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
 
     /**
      * Hand the warden the platform boot counter so it can tally the boots it
@@ -428,7 +449,8 @@ class WardenController(
             }
             if (!initialized) return emptyList()
         }
-        ensureUsageAccess()
+        val usageAccess = ensureUsageAccess()
+        runCatching { CharterCore.setUsageAccess(usageAccess) }
         // The install lock, every tick and independent of the one-shot
         // baseline: a guardian's signed, expiring maintenance window stands it
         // down so a cabled phone can be repaired without removing Device

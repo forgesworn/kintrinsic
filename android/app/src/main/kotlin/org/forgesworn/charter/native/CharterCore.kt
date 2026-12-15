@@ -138,7 +138,7 @@ object CharterCore {
 
     /** The JNI surface this build was written against: `ABI_VERSION` in
      *  `android/jni/src/lib.rs`. Bump the two together. */
-    const val EXPECTED_ABI_VERSION = 8
+    const val EXPECTED_ABI_VERSION = 9
 
     /** The native core was refused (F3): a `.so` from another ABI, or none. */
     class AbiMismatch(message: String) : IllegalStateException(message)
@@ -651,6 +651,16 @@ object CharterCore {
     fun setDefaultBrowser(pkg: String?) {
         jni().charterSetDefaultBrowser(pkg.orEmpty())
     }
+
+    /** Report whether the platform grants this app usage access (see
+     *  [CharterNative.charterSetUsageAccess]). */
+    fun setUsageAccess(held: Boolean) {
+        jni().charterSetUsageAccess(held)
+    }
+
+    /** The lock reason while usage access is off on a metered ward: the lock
+     *  stands in for the meter, and the shade offers the setting. */
+    const val USAGE_ACCESS_REASON = "usage-access"
 
     /** Report the device's installed launchable apps (JSON `[{pkg,label}]`). */
     fun setInstalledApps(appsJson: String) {

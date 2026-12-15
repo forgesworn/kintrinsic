@@ -15,12 +15,12 @@ import org.junit.Test
  */
 class AbiCheckTest {
 
-    /** ABI 8: the emergency-call report (`charterEmergencyCallUsed`), on top of
-     *  7, the guardian screen-lock reset. Moves together with `ABI_VERSION` in
+    /** ABI 9: the usage-access report (`charterSetUsageAccess`), on top of 8,
+     *  the emergency-call report. Moves together with `ABI_VERSION` in
      *  android/jni/src/lib.rs. */
     @Test
-    fun thisBuildExpectsAbiEight() {
-        assertEquals(8, CharterCore.EXPECTED_ABI_VERSION)
+    fun thisBuildExpectsAbiNine() {
+        assertEquals(9, CharterCore.EXPECTED_ABI_VERSION)
     }
 
     @Test
