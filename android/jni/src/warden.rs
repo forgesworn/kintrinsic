@@ -44,6 +44,10 @@ pub type AndroidBroker = Broker<AndroidSystem, AndroidTransportFacade, OsEntropy
 /// suspend/resume must never credit as a burst (I14; runtime.rs:810-829).
 const MAX_TICK_ELAPSED_SECS: i64 = 300;
 
+/// The most refused-clause ids the own clause path counts for STATUS
+/// `pairingFloorRefusals`, as the broker does.
+const MAX_PAIRING_FLOOR_REFUSALS: usize = 256;
+
 /// STATUS heartbeat: emit on displayable state change OR every 60s
 /// (status_emit.rs:60-76). Its absence is the guardian's wipe-detection tell.
 const STATUS_HEARTBEAT_SECS: u64 = 60;
@@ -147,6 +151,8 @@ static LINK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub struct GiftNow {
     /// Namespaced so it can never collide with a reqId in the ledger.
     pub id: String,
+    /// The gift's own id, to retire it once the ledger holding it is saved.
+    pub gift_id: String,
     pub minutes: u16,
     /// The bucket it tops up, verbatim from the wire.
     pub group_id: Option<String>,
@@ -557,6 +563,10 @@ pub struct Warden {
     /// Consecutive broker rounds that reached no relay at all — STATUS
     /// `relayUnreachablePolls` (absent while 0), charterd's counter.
     consecutive_unreachable: u32,
+    /// Distinct clause events this warden's own clause path refused as
+    /// issued before its pairing (at most [`MAX_PAIRING_FLOOR_REFUSALS`]),
+    /// for STATUS beside the broker's own count.
+    floor_refused: std::collections::BTreeSet<charter_primitives::EventId>,
     /// When this warden's own inbox read last covered its whole window
     /// (`<base>/poll-cursor`, kept across restarts): the next `since` is
     /// `nip59::poll_since` from it. Moves only on a complete read.
@@ -819,6 +829,7 @@ impl Warden {
             debugging_open: None,
             debugging_memory: Mutex::new(DebuggingMemory::default()),
             consecutive_unreachable: 0,
+            floor_refused: std::collections::BTreeSet::new(),
             last_ok_poll: load_poll_cursor(&base_for_seq),
             poll_window_logged: (false, 0),
             status_step_undelivered: None,
@@ -1255,8 +1266,11 @@ impl Warden {
         // goes to THIS guardian, once, before the pairing is wiped; the spool
         // is then cleared, so it can never be sent to the next guardian.
         self.flush_audits_on_release(now);
-        if let Some(subject) = self.subject {
-            let _ = self.child_clauses.clear_for(&subject.to_hex());
+        // Every clause goes, but the gift record keeps its ids, each retired
+        // until it expires, so a release and re-pair cannot apply a gift
+        // twice; if the gifts cannot be sealed, everything goes.
+        if let Err(e) = charter_spine::gifts::release_clear(&self.child_clauses, now) {
+            eprintln!("charter: the clause store could not be cleared on release ({e:?})");
         }
         // The machine-wide store too: it holds the web (`content`) clause the
         // broker stored and the ward clauses mirrored for the broker. Left in
@@ -1272,6 +1286,7 @@ impl Warden {
         self.pair_token = None;
         // The next pairing reads its inbox from the full lookback.
         self.last_ok_poll = None;
+        self.floor_refused.clear();
         let _ = std::fs::remove_file(poll_cursor_path(&self.base));
         self.relay = None;
         self.broker = None;
@@ -1428,35 +1443,36 @@ impl Warden {
         }
     }
 
-    /// A guardian's unasked-for gift of time, if one is live right now:
-    /// `(ledger id, minutes, named-times group id)`. Fail-CLOSED on anything
-    /// malformed or expired, like every clause that loosens enforcement. The
-    /// third field is the gift's `groupId` verbatim — routing it against the
-    /// ward's CURRENT `buckets` clause (existence can change between the
-    /// gift's authoring and this tick) is the caller's job, exactly as
-    /// charterd's `gift_route` does.
+    /// The guardian's unasked-for gifts of time that are live right now,
+    /// oldest first: each pending gift filed by id (two in one poll are both
+    /// here) and the one in the clause slot, less those already retired.
+    /// Fail-CLOSED on anything malformed or expired, like every clause that
+    /// loosens enforcement. `group_id` is the gift's `groupId` verbatim —
+    /// routing it against the ward's CURRENT `buckets` clause (existence can
+    /// change between the gift's authoring and this tick) is the caller's
+    /// job, exactly as charterd's `gift_route` does.
     ///
-    /// The id is namespaced so it can never collide with a reqId hex in the
-    /// ledger's applied-list — the two share one pool by design (a gift and a
-    /// granted ask are the same thing to the enforcer), but they must never be
-    /// mistaken for each other.
-    pub fn gift_now(&self, now: u64) -> Option<GiftNow> {
-        let subject = self.subject?;
-        let stored = self
-            .child_clauses
-            .get_child_clause(
-                &subject.to_hex(),
-                charter_proto::ClauseKind::Gift.store_key(),
-            )
-            .ok()??;
-        let body = serde_json::from_str::<charter_proto::GiftBody>(&stored).ok()?;
-        let minutes = body.minutes_now(now)?;
-        Some(GiftNow {
-            id: format!("gift:{}", body.id),
-            minutes,
-            group_id: body.group_id,
-            time: body.time,
-        })
+    /// The ledger id is namespaced so it can never collide with a reqId hex
+    /// in the ledger's applied-list — the two share one pool by design (a
+    /// gift and a granted ask are the same thing to the enforcer), but they
+    /// must never be mistaken for each other.
+    pub fn gifts_now(&self, now: u64) -> Vec<GiftNow> {
+        let Some(subject) = self.subject else {
+            return Vec::new();
+        };
+        charter_spine::gifts::live_gifts(&self.child_clauses, &subject.to_hex(), now)
+            .into_iter()
+            .filter_map(|body| {
+                let minutes = body.minutes_now(now)?;
+                Some(GiftNow {
+                    id: format!("gift:{}", body.id),
+                    gift_id: body.id,
+                    minutes,
+                    group_id: body.group_id,
+                    time: body.time,
+                })
+            })
+            .collect()
     }
 
     /// The guardian's standing stand-down as enforcement needs it, or `None`.
@@ -3451,6 +3467,14 @@ impl Warden {
     ) -> (u32, u32, Option<StatusPayload>) {
         let mut seen = 0;
         let mut accepted = 0;
+        // Oldest first: a relay serves newest first, and each slot keeps only
+        // the latest, so this files every clause in the order issued.
+        let mut received = received;
+        received.sort_by_key(|rc| {
+            ClausePayload::from_json(&rc.clause.content)
+                .map(|p| p.issued_at)
+                .unwrap_or(u64::MAX)
+        });
         for rc in received {
             seen += 1;
             if self.ingest_clause_event(&rc.clause, now).accepted {
@@ -3829,6 +3853,22 @@ impl Warden {
         let store_key = kind.store_key();
         let subject_hex = subject.to_hex();
 
+        // A clause from an earlier pairing (the 30-day lookback can reach
+        // one) must not configure this one: the broker's rule.
+        if charter_verify::clause_predates_pairing(payload.issued_at, self.paired_at, now) {
+            if self.floor_refused.len() < MAX_PAIRING_FLOOR_REFUSALS {
+                self.floor_refused.insert(event.id);
+            }
+            return reject("issued before this pairing");
+        }
+
+        // Gifts go by id, not by the slot's issuedAt floor, as on the broker:
+        // relays serve newest first, and the newer of two gifts would
+        // otherwise shut out the older.
+        if kind == charter_proto::ClauseKind::Gift {
+            return self.ingest_gift(event, &guardian, &subject_hex, now);
+        }
+
         // A floor we cannot read is not "no floor". Collapsing the `Err` into
         // `None` handed `verify_clause` nothing to compare against, so on a
         // transient read error a replayed OLDER clause verified and was
@@ -3863,6 +3903,52 @@ impl Warden {
                 }
             }
             Err(e) => reject(&format!("verify failed: {e:?}")),
+        }
+    }
+
+    /// A gift on this warden's own clause path: signed by the pinned
+    /// guardian, admissible by the shared gift record (live, within the id
+    /// retention, not retired), filed under its id, and put in the slot for
+    /// a reader of the slot alone. An expired gift is refused.
+    fn ingest_gift(
+        &mut self,
+        event: &NostrEvent,
+        guardian: &PubKey,
+        subject_hex: &str,
+        now: u64,
+    ) -> dto::ClauseResult {
+        let reject = |reason: &str| dto::ClauseResult {
+            accepted: false,
+            kind: None,
+            subject: None,
+            reason: reason.into(),
+        };
+        let kind = charter_proto::ClauseKind::Gift;
+        let vc = match charter_verify::verify_clause(event, guardian, kind, None, now) {
+            Ok(vc) => vc,
+            Err(e) => return reject(&format!("verify failed: {e:?}")),
+        };
+        let store = &self.child_clauses;
+        match charter_spine::gifts::gift_admissible(store, subject_hex, vc.body(), now) {
+            Ok(true) => {}
+            Ok(false) => return reject("gift expired, retired or out of retention"),
+            Err(e) => return reject(&format!("gift record unreadable: {e:?}")),
+        }
+        let filed =
+            match charter_spine::gifts::record_pending_gift(store, subject_hex, vc.body(), now) {
+                Ok(filed) => filed,
+                Err(e) => return reject(&format!("store error: {e:?}")),
+            };
+        let body_json = serde_json::to_string(vc.body()).unwrap_or_default();
+        match store.put_child_clause(subject_hex, kind.store_key(), vc.issued_at(), &body_json) {
+            Ok(slotted) if filed || slotted => dto::ClauseResult {
+                accepted: true,
+                kind: Some(format!("{kind:?}")),
+                subject: Some(subject_hex.to_string()),
+                reason: "stored".into(),
+            },
+            Ok(_) => reject("gift already filed"),
+            Err(e) => reject(&format!("store error: {e:?}")),
         }
     }
 
@@ -4184,22 +4270,27 @@ impl Warden {
 
         // A gift the guardian gave without being asked rides the SAME pool as a
         // granted ask — to the enforcer they are the same thing, so the lock
-        // math, the time-left readout and STATUS all need no new cases. The
-        // clause is re-read every tick; the ledger's idempotency (by the gift's
-        // own id) is what makes that apply exactly once.
+        // math, the time-left readout and STATUS all need no new cases. Every
+        // live gift is offered each tick until it is retired; the ledger's
+        // idempotency (by the gift's own id) is what makes that apply exactly
+        // once, and retiring it once that ledger is saved keeps it from
+        // landing again after the ledger's day rolls.
         // Not into a stand-in: a fresh one each tick would give it again.
-        let gift = if self.extension_stand_in {
-            None
+        let gifts = if self.extension_stand_in || self.extension.is_none() {
+            Vec::new()
         } else {
-            self.gift_now(now as u64)
+            self.gifts_now(now as u64)
         };
-        if let Some(gift) = gift {
+        let mut offered_gifts: Vec<String> = Vec::new();
+        for gift in gifts {
             let GiftNow {
                 id: gift_id,
+                gift_id: raw_gift_id,
                 minutes,
                 group_id,
                 time: gift_time,
             } = gift;
+            offered_gifts.push(raw_gift_id);
             // A named-times gift (`groupId` set, and the bucket still exists in
             // the ward's CURRENT `buckets` clause) tops up that bucket's own
             // pool. An unknown/deleted group — or no group at all — falls back
@@ -4304,6 +4395,20 @@ impl Warden {
         self.last_counts_against_budget = verdict.counts_against_budget;
 
         self.persist_ledgers();
+        // A gift is retired only once the ledger holding it is on disk: a
+        // restart before then offers it again, and the ledger absorbs it.
+        if !offered_gifts.is_empty() && self.extension_written.is_some() {
+            for id in &offered_gifts {
+                if let Err(e) = charter_spine::gifts::retire_gift(
+                    &self.child_clauses,
+                    &subject_hex,
+                    id,
+                    now as u64,
+                ) {
+                    eprintln!("charter: could not retire an applied gift ({e:?})");
+                }
+            }
+        }
         self.last_tick_unix = Some(now);
 
         let mut decision = self.map_effects(subject_hex, effs, &warn_ctx);
@@ -6249,7 +6354,7 @@ mod tests {
 
         // (2) The guardian opens it for ten minutes, and it actually opens.
         let expires = IN_WINDOW as u64 + 6 * 3600;
-        let gift = ClauseBuilder::gift(2, "open-it", 10, expires)
+        let gift = ClauseBuilder::gift(IN_WINDOW as u64 - 20, "open-it", 10, expires)
             .subject(ward.pubkey())
             .build(&guardian);
         let res = w.ingest_clause(&serde_json::to_string(&gift).unwrap(), IN_WINDOW as u64);
@@ -6415,7 +6520,7 @@ mod tests {
 
         // The guardian gives 30 minutes, unprompted.
         let expires = AFTER_WINDOW as u64 + 6 * 3600;
-        let gift = ClauseBuilder::gift(2, "gift-1", 30, expires)
+        let gift = ClauseBuilder::gift(AFTER_WINDOW as u64 - 20, "gift-1", 30, expires)
             .subject(ward.pubkey())
             .build(&guardian);
         let res = w.ingest_clause(&serde_json::to_string(&gift).unwrap(), AFTER_WINDOW as u64);
@@ -6440,7 +6545,7 @@ mod tests {
         );
 
         // A SECOND gift is a new id, so it genuinely adds again.
-        let gift2 = ClauseBuilder::gift(3, "gift-2", 15, expires)
+        let gift2 = ClauseBuilder::gift(AFTER_WINDOW as u64 - 10, "gift-2", 15, expires)
             .subject(ward.pubkey())
             .build(&guardian);
         let res = w.ingest_clause(
@@ -6455,6 +6560,107 @@ mod tests {
             "a second gift must add ({left_later} → {after_second})",
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Gifts go by id on this warden's own path: an older gift that arrives
+    /// after a newer one still lands, both are retired once the ledger is
+    /// saved, neither lands again when the ledger's day rolls, a replay is
+    /// refused, and a release and re-pair do not bring them back.
+    #[test]
+    fn gifts_land_by_id_are_retired_once_saved_and_never_land_twice() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let ward = TestGuardian::from_seed(0x44);
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        let ev = ClauseBuilder::schedule(1)
+            .subject(ward.pubkey())
+            .body(after_school_schedule(1))
+            .build(&guardian);
+        w.ingest_clause(&serde_json::to_string(&ev).unwrap(), IN_WINDOW as u64);
+        let subj = ward.pubkey().to_hex();
+        assert!(locked(&w.tick(Some(&subj), true, AFTER_WINDOW, None)));
+
+        // 02:00 the next morning, inside the two-day retention.
+        let expires = AFTER_WINDOW as u64 + 4 * 3600;
+        let older = ClauseBuilder::gift(AFTER_WINDOW as u64 - 100, "older", 30, expires)
+            .subject(ward.pubkey())
+            .build(&guardian);
+        let newer = ClauseBuilder::gift(AFTER_WINDOW as u64 - 50, "newer", 15, expires)
+            .subject(ward.pubkey())
+            .build(&guardian);
+        let older = serde_json::to_string(&older).unwrap();
+        let newer = serde_json::to_string(&newer).unwrap();
+        let at = AFTER_WINDOW as u64;
+        assert!(w.ingest_clause(&newer, at).accepted);
+        let res = w.ingest_clause(&older, at);
+        assert!(
+            res.accepted,
+            "the older gift is not shut out: {}",
+            res.reason
+        );
+
+        let d = w.tick(Some(&subj), true, AFTER_WINDOW + 1, None);
+        assert!(
+            d[0].effects
+                .iter()
+                .any(|e| matches!(e, dto::Effect::Granted { minutes: 45 })),
+            "both gifts land: {:?}",
+            d[0].effects
+        );
+        assert!(w.gifts_now(at + 2).is_empty(), "retired once saved");
+
+        // 00:30: the ledger has rolled to a new day, the gifts still live.
+        let d = w.tick(Some(&subj), true, AFTER_WINDOW + 9_000, None);
+        assert!(
+            !d[0]
+                .effects
+                .iter()
+                .any(|e| matches!(e, dto::Effect::Granted { .. })),
+            "a retired gift never lands twice: {:?}",
+            d[0].effects
+        );
+        assert!(
+            !w.ingest_clause(&older, at + 9_000).accepted,
+            "replay refused"
+        );
+
+        // A release and re-pair keep the retired ids.
+        w.apply_release(at + 9_000);
+        w.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        assert!(!w.ingest_clause(&older, at + 9_001).accepted);
+        assert!(w.gifts_now(at + 9_001).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// This warden's own clause path refuses a clause issued more than the
+    /// grace before its pairing, as the broker does, and counts it for STATUS.
+    #[test]
+    fn the_own_clause_path_refuses_a_clause_from_before_the_pairing() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        let paired = IN_WINDOW as u64;
+        w.pair(&uri, paired).unwrap();
+        let stale = paired - charter_verify::CLAUSE_PAIRING_GRACE_SECS - 10;
+        let ev = ClauseBuilder::budget(stale).build(&guardian);
+        let json = serde_json::to_string(&ev).unwrap();
+        let res = w.ingest_clause(&json, paired + 10);
+        assert!(
+            !res.accepted,
+            "an earlier pairing's clause configures nothing"
+        );
+        assert!(!w.ingest_clause(&json, paired + 20).accepted);
+        assert_eq!(w.floor_refused.len(), 1, "counted once per clause");
+        let fresh = ClauseBuilder::budget(paired - 3600).build(&guardian);
+        let res = w.ingest_clause(&serde_json::to_string(&fresh).unwrap(), paired + 30);
+        assert!(res.accepted, "within the grace: {}", res.reason);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8358,10 +8564,13 @@ mod tests {
         // Guardian-side: sign a PAUSED schedule (locks immediately), subject
         // ABSENT — exactly what the deployed PWA emits for a Stage-0 child —
         // and gift-wrap it to the machine on the shared in-memory relay.
-        let ev = ClauseBuilder::schedule(1)
+        // Issued after the pairing, as the guardian's app sends it: one from
+        // before it would be refused by the pairing floor.
+        let issued = IN_WINDOW as u64 - 50;
+        let ev = ClauseBuilder::schedule(issued)
             .body(json!({
                 "v": 1, "tz": "Europe/London", "paused": true,
-                "weekly": {}, "issuedAt": 1
+                "weekly": {}, "issuedAt": issued
             }))
             .build(&guardian);
         let rumor = Rumor::from_signed_event(&ev);
@@ -8491,6 +8700,70 @@ mod tests {
         // Two presses are two journal entries (the guardian folds by `at`).
         assert_eq!(w.emergency_call_used(now + 30), r#"{"ok":true}"#);
         assert_eq!(w.break_glass.pending_audits().len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A relay serves newest first: the own clause path files the clauses of
+    /// one read oldest first, so each is taken in the order issued.
+    #[test]
+    fn the_own_clause_path_files_a_read_oldest_first() {
+        use charter_sys::relay::MockRelayTransport;
+        use charter_transport::nip59::{self, Rumor, WrapRandomness};
+
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        let t0 = IN_WINDOW as u64;
+        w.pair(&uri, t0 - 100).unwrap();
+        let machine = PubKey::from_hex(&w.machine_pubkey_hex()).unwrap();
+        let mock = MockRelayTransport::new();
+        for (seed, issued) in [(3u8, t0 - 10), (5u8, t0 - 50)] {
+            let ev = ClauseBuilder::budget(issued).build(&guardian);
+            let wrap = nip59::wrap(
+                &Rumor::from_signed_event(&ev),
+                &guardian_sk(),
+                machine.as_bytes(),
+                &WrapRandomness {
+                    ephemeral_secret: [seed; 32],
+                    seal_nonce: [seed ^ 0x11; 32],
+                    wrap_nonce: [seed ^ 0x22; 32],
+                    seal_created_at: issued,
+                    wrap_created_at: issued,
+                },
+            )
+            .expect("wrap");
+            mock.inject(wrap);
+        }
+        let relay = crate::relay::BlockingRelay::new(
+            mock,
+            *w.machine_sk.clone().expect("machine key"),
+            guardian.pubkey(),
+            vec!["wss://relay.example".into()],
+        )
+        .unwrap();
+        w.inject_relay(std::sync::Arc::new(relay));
+        let lock = Mutex::new(Some(w));
+        let r = poll_once_locked(&lock, t0);
+        assert_eq!(r.clauses_seen, 2, "reason: {}", r.reason);
+        assert_eq!(
+            r.clauses_accepted, 2,
+            "the older one is not refused as stale"
+        );
+        let g = lock.lock().unwrap();
+        let w = g.as_ref().unwrap();
+        let subj = w.subject.unwrap().to_hex();
+        assert_eq!(
+            w.child_clauses
+                .highest_issued_at(&subj, charter_proto::ClauseKind::Budget.store_key())
+                .unwrap(),
+            Some(t0 - 10),
+            "the newest is in force"
+        );
+        drop(g);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10642,7 +10915,7 @@ mod bucket_tests {
     fn put_gift(w: &Warden, hex: &str, id: &str, minutes: u16, group_id: Option<&str>) {
         let mut body = json!({
             "v": 1,
-            "issuedAt": 1,
+            "issuedAt": T0 as u64 - 60,
             "id": id,
             "minutes": minutes,
             "expiresAt": T0 as u64 + 6 * 3600,
@@ -11996,8 +12269,8 @@ mod parity_port_tests {
                     &w,
                     &subj,
                     ClauseKind::Gift,
-                    json!({"v": 1, "issuedAt": 1, "id": "g1", "minutes": 15,
-                           "expiresAt": NOW as u64 + 6 * 3600}),
+                    json!({"v": 1, "issuedAt": NOW as u64 - 3 * 3600, "id": "g1",
+                           "minutes": 15, "expiresAt": NOW as u64 + 6 * 3600}),
                 ),
                 _ => w.inbox.lock().unwrap().push(PendingExtension {
                     req_id: format!("req-{how}"),
@@ -12970,9 +13243,9 @@ mod parity_port_tests {
 
         // v1 controls first, so the v2 answers below are the guard, not a
         // malformed fixture.
-        let gift = |v: u32| json!({"v": v, "issuedAt": 1, "id": "g1", "minutes": 30, "expiresAt": now + 3600});
+        let gift = |v: u32| json!({"v": v, "issuedAt": now - 60, "id": "g1", "minutes": 30, "expiresAt": now + 3600});
         put(&w, &subj, ClauseKind::Gift, gift(1));
-        assert!(w.gift_now(now).is_some());
+        assert!(!w.gifts_now(now).is_empty());
         let maint = |v: u32| json!({"v": v, "untilUnix": now + 600, "issuedAt": 1});
         put(&w, &subj, ClauseKind::Maintenance, maint(1));
         assert!(w.maintenance_open(now));
@@ -13008,7 +13281,7 @@ mod parity_port_tests {
                 .unwrap());
         };
         put2(&w, ClauseKind::Gift, gift(2));
-        assert!(w.gift_now(now).is_none(), "unknown-v gift gives nothing");
+        assert!(w.gifts_now(now).is_empty(), "unknown-v gift gives nothing");
         put2(&w, ClauseKind::Maintenance, maint(2));
         assert!(!w.maintenance_open(now), "unknown-v window is shut");
         assert!(w.maintenance_body().is_none(), "and quotes no expiry");
@@ -14146,7 +14419,7 @@ mod times_tests {
 
     fn gift(w: &Warden, hex: &str, id: &str, time: Option<&str>) {
         let mut body = json!({
-            "v": 1, "issuedAt": 1, "id": id, "minutes": 30,
+            "v": 1, "issuedAt": T0 as u64 - 60, "id": id, "minutes": 30,
             "expiresAt": T0 as u64 + 6 * 3600
         });
         if let Some(t) = time {
