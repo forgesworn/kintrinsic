@@ -134,9 +134,9 @@ export interface GiftOptions {
  *     Signet") and the returned promise only resolves once the parent confirms.
  *   - true  → the signer signs immediately, no extra prompt.
  *
- * This interface is deliberately transport-agnostic. The demo `mockSigner`
- * fulfills it locally; a real NIP-46 / Signet / Heartwood remote signer plugs
- * in behind this exact same surface later with no screen changes.
+ * This interface is deliberately transport-agnostic: the local key and the
+ * Signet bunker both sit behind it. The `mockSigner` signs nothing and is for
+ * tests and an explicit dev demo only (see selectSigner).
  */
 /**
  * What a clause send resolves with. `wraps` are the ids of the wraps the

@@ -8,13 +8,12 @@ describe("approval set-up choices", () => {
   let root: Root;
   const onLocal = vi.fn();
   const onSignet = vi.fn();
-  const onHeartwood = vi.fn();
 
   function render(busy = false) {
     act(() => {
       root = createRoot(container);
       root.render(
-        <ApprovalSetupChoices busy={busy} onLocal={onLocal} onSignet={onSignet} onHeartwood={onHeartwood} />,
+        <ApprovalSetupChoices busy={busy} onLocal={onLocal} onSignet={onSignet} />,
       );
     });
   }
@@ -39,33 +38,32 @@ describe("approval set-up choices", () => {
     expect(local!.className).toContain("btn-primary");
   });
 
-  it("tucks Signet and Heartwood under a collapsed 'Other ways' section", () => {
+  it("tucks Signet under a collapsed 'Other ways' section", () => {
     render();
     const details = container.querySelector("details")!;
     expect(details.open).toBe(false);
-    expect(details.querySelector("summary")!.textContent).toBe(
-      "Other ways (for people who already use Signet or Heartwood)",
-    );
+    expect(details.querySelector("summary")!.textContent).toBe("Other ways (for people who already use Signet)");
     expect(button("Set up with Signet")!.closest("details")).toBe(details);
-    expect(button("Set up with Heartwood")!.closest("details")).toBe(details);
-    // One plain sentence on each.
     expect(details.textContent).toMatch(/Signet is a separate app/);
-    expect(details.textContent).toMatch(/Heartwood is another key-keeping app/);
+  });
+
+  it("does not offer Heartwood, which has no transport yet", () => {
+    render();
+    expect(button("Set up with Heartwood")).toBeUndefined();
+    expect(container.textContent).not.toMatch(/Heartwood/);
   });
 
   it("keeps each button wired to its own action", () => {
     render();
     act(() => button("Set up on this phone")!.click());
     act(() => button("Set up with Signet")!.click());
-    act(() => button("Set up with Heartwood")!.click());
     expect(onLocal).toHaveBeenCalledTimes(1);
     expect(onSignet).toHaveBeenCalledTimes(1);
-    expect(onHeartwood).toHaveBeenCalledTimes(1);
   });
 
   it("disables every choice while busy", () => {
     render(true);
-    for (const label of ["Set up on this phone", "Set up with Signet", "Set up with Heartwood"]) {
+    for (const label of ["Set up on this phone", "Set up with Signet"]) {
       expect(button(label)!.disabled).toBe(true);
     }
   });

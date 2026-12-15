@@ -612,9 +612,15 @@ export interface SignerState {
   /**
    * When set, the signer is the REAL Signet bunker reachable at this
    * `bunker://…` URI (persisted, so a paired session survives reload). Absent =
-   * the local mock signer (the demo default).
+   * no external signer.
    */
   bunkerUri?: string;
+  /**
+   * A saved Signet or Heartwood choice that could not be brought back on this
+   * load (no link kept, or no transport): approval is off until the guardian
+   * connects again, and Settings says so.
+   */
+  reconnect?: "signet" | "heartwood";
 }
 
 export type SignerKind = SignerState["kind"];

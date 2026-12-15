@@ -116,9 +116,9 @@ npm run test         # vitest
 ```
 
 ## Notes
-- Runs today against a **mock signer + demo family** (localStorage), so it's
-  fully clickable before the real Signet bunker exists. The real
-  Signet/heartwood signer plugs in behind the `Signer` interface
-  (`src/signer/Signer.ts`) — no UI rebuild.
+- A production build signs with the key on this phone or a paired Signet
+  bunker, and starts with an empty household. The mock signer signs nothing:
+  it exists only in the test suite, or on a dev server started with
+  `VITE_DEMO_SIGNER=1`. With no usable signer, every send is refused.
 - What Signet must implement for this to do real work:
   `internal/specs/2026-06-28-signet-app-changes-for-charter.md`.

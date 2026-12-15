@@ -86,6 +86,7 @@ import { allPairingRelays, deviceRelays } from "../signer/pairingRelays";
 import { backfillLegacyRelays } from "./pairingMigration";
 import { standingFor, standingNote } from "../domain/standing";
 import { selectSigner } from "../signer/selectSigner";
+import { bootSignerState } from "../signer/signerMode";
 import { mintPairToken } from "../signer/guardianPairing";
 import { parseDevicePairingCode } from "../wire/deviceCode";
 import type { AppOpenWindow } from "../wire/grant";
@@ -871,7 +872,10 @@ function attributeAudit(
 const CHILD_COLORS = ["#3B6FB2", "#2E7D5B", "#C4860F", "#7A4FB5", "#B23B30"];
 
 export function CharterProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadState);
+  const [state, dispatch] = useReducer(reducer, undefined, () => {
+    const loaded = loadState();
+    return { ...loaded, signer: bootSignerState(loaded.signer) };
+  });
   const [pendingSignature, setPendingSignature] =
     useState<PendingSignature | null>(null);
   const resolverRef = useRef<((ok: boolean) => void) | null>(null);
@@ -1008,8 +1012,8 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   );
 
   // Pick the signer from persisted state: kind "local" → the local-key
-  // self-signer; a paired `bunkerUri` → the REAL Signet signer; otherwise the
-  // local mock (the demo default). Rebuilt on (un)pair.
+  // self-signer; a paired `bunkerUri` → the REAL Signet signer; otherwise one
+  // that refuses every send (see selectSigner). Rebuilt on (un)pair.
   const buildSigner = useCallback(
     (signerState: SignerState): Signer =>
       selectSigner(signerState, { resolveChild, childPolicies, confirmGate, localRoute }),
@@ -1043,8 +1047,17 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     resolve?.(ok);
   }, []);
 
+  // status() never carries the store-only bunkerUri or reconnect prompt; keep
+  // them, or a reload after (say) an auto-sign change forgets the pairing.
   const syncSigner = useCallback(() => {
-    dispatch({ type: "SET_SIGNER", signer: signer.current!.status() });
+    const next = signer.current!.status();
+    const cur = stateRef.current.signer;
+    const bunkerUri = next.kind === "local" ? undefined : cur.bunkerUri;
+    const reconnect = next.connected ? undefined : cur.reconnect;
+    dispatch({
+      type: "SET_SIGNER",
+      signer: { ...next, ...(bunkerUri ? { bunkerUri } : {}), ...(reconnect ? { reconnect } : {}) },
+    });
   }, []);
 
   const addActivity = useCallback(
@@ -3229,7 +3242,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
 
   const disconnectSigner = useCallback(async () => {
     await signer.current!.disconnect();
-    // Drop the pairing + fall back to the mock (clears bunkerUri).
+    // Drop the pairing (clears bunkerUri); nothing signs until set up again.
     const cleared: SignerState = { connected: false, kind: "none", autoSign: stateRef.current.signer.autoSign };
     signer.current = buildSigner(cleared);
     dispatch({ type: "SET_SIGNER", signer: cleared });
