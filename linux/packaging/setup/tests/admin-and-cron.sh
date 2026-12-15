@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests for charter-setup's usable-administrator check and cron/at guard.
 # No root, no real system files: everything runs against a fixture root
-# (CHARTER_SETUP_ROOT). Run: bash linux/packaging/setup/tests/admin-and-cron.sh
+# (CHARTER_SETUP_ROOT), and every command that would change accounts,
+# services or processes is a stub. It refuses to start if a real one would
+# be used. Run: bash linux/packaging/setup/tests/admin-and-cron.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +14,33 @@ export CHARTER_SETUP_TODAY=20000
 # shellcheck source=../charter-setup
 source "$HERE/../charter-setup"
 SETUP_ROOT="$WORK"; set +e   # sourcing turns on set -e
+
+# The commands that change the real system: functions here (re-made after
+# each `source`), and the first thing on PATH for the script run as a whole.
+# Each records its call and fails.
+CHANGERS="gpasswd groupdel groupadd usermod systemctl loginctl zenity sudo"
+STUB="$WORK/stub"
+mkdir -p "$STUB"
+for c in $CHANGERS; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/stub-calls"\nexit 1\n' "$c" "$WORK" > "$STUB/$c"
+    chmod 0755 "$STUB/$c"
+done
+stub_system() {
+    local c
+    for c in $CHANGERS; do
+        eval "$c() { echo \"$c \$*\" >> \"\$WORK/stub-calls\"; return 1; }"
+    done
+    _kill_pid() { echo "kill $*" >> "$WORK/stub-calls"; return 0; }
+}
+stub_system
+# Refuse to start if anything here could reach the real system.
+refuse() { echo "admin-and-cron: refusing to run: $*" >&2; exit 1; }
+[ "$SETUP_ROOT" = "$WORK" ] && [ "$(_cron_state_dir)" = "$WORK/var/lib/charter/cron-guard" ] \
+    && [ "$SETUP_LOCK" = "$WORK/run/kintrinsic-setup.lock" ] || refuse "the fixture root is not in use"
+for c in $CHANGERS _kill_pid; do
+    [ "$(type -t "$c")" = function ] || refuse "$c is not stubbed"
+    [ "$c" = _kill_pid ] || [ "$(PATH="$STUB:$PATH" type -P "$c")" = "$STUB/$c" ] || refuse "$c is not stubbed on PATH"
+done
 
 fails=0
 check() { # <description> <command...>
@@ -172,7 +201,7 @@ check "rollback disarms itself" is "$ROLLBACK_ARMED" "0"
 echo "kid" > "$GROUPS_NOW"
 rollback_setup
 check "a disarmed rollback changes nothing" is "$(cat "$GROUPS_NOW")" "kid"
-unset -f id gpasswd groupdel
+unset -f id; stub_system
 
 echo "== re-run rollback keeps what the earlier run did =="
 reset_fixture
@@ -203,7 +232,7 @@ echo "kid charter-managed" > "$GROUPS_NOW"
 PRE_GROUPS="kid sudo adm"; ROLLBACK_ARMED=1; CREATED_MANAGED_GROUP=0; ENV_TMP=""
 ( set -e; on_exit ) 2>&-
 check "on_exit restores every group with stderr closed" bash -c "grep -qw sudo '$GROUPS_NOW' && grep -qw adm '$GROUPS_NOW'"
-unset -f id gpasswd groupdel
+unset -f id; stub_system
 
 echo
 echo "== record first, never overwrite, cope with a step recorded but not done =="
@@ -246,8 +275,7 @@ KILLED=""
 _kill_pid() { KILLED="$KILLED $1"; return 0; }
 cron_guard_apply "$ME"
 check "only the ward's own crontab and at processes were ended" is "$(echo $KILLED | tr ' ' '\n' | sort -u | tr '\n' ' ')" "101 104 "
-unset -f _kill_pid
-source "$HERE/../charter-setup"; set +e; SETUP_ROOT="$WORK"
+source "$HERE/../charter-setup"; set +e; SETUP_ROOT="$WORK"; stub_system
 rm -rf "$WORK/proc"
 # a job saved between the first and second look is still caught
 reset_fixture
@@ -289,14 +317,17 @@ printf 'User dad may run the following commands on h:\n    (ALL) ALL\n' > "$SUDO
 check "a group member sudo grants root is" is "$(verified_other_admins kid)" "dad"
 printf 'garbled\n' > "$SUDO_OUT"
 verified_other_admins kid >/dev/null; check "undetermined with no verified admin is refused (rc 2)" is "$?" 2
-unset -f sudo
+stub_system
 
 echo
 echo "== opt-out, upgrade and removal (the real script against the fixture) =="
 reset_fixture
 echo 'ID=debian' > "$WORK/etc/os-release"
 printf 'x\n' > "$WORK/var/spool/cron/crontabs/$ME"
-run_setup() { CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" >/dev/null 2>&1; }
+run_setup() {
+    [ ! -e "$WORK/proc" ] || refuse "a fixture /proc would have the script signal real pids"
+    env -u DISPLAY PATH="$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" >/dev/null 2>&1
+}
 run_setup --cron-guard-auto "$ME"
 check "the package guard applies to a managed ward" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
 run_setup --unmanage "$ME"
@@ -316,14 +347,12 @@ echo
 echo "== one run at a time =="
 reset_fixture
 echo 'ID=debian' > "$WORK/etc/os-release"
-mkdir -p "$WORK/run" "$WORK/stub"
-# Anything that would change the system records itself and fails.
-for c in sudo gpasswd usermod groupadd groupdel systemctl zenity loginctl install; do
-    printf '#!/bin/sh\necho %s >> "%s/stub-calls"\nexit 1\n' "$c" "$WORK" > "$WORK/stub/$c"
-    chmod 0755 "$WORK/stub/$c"
-done
+# Setup's first writes (install) fail too, should it ever get past the lock.
+mkdir -p "$WORK/stub-install"
+printf '#!/bin/sh\necho "install $*" >> "%s/stub-calls"\nexit 1\n' "$WORK" > "$WORK/stub-install/install"
+chmod 0755 "$WORK/stub-install/install"
 rm -f "$WORK/stub-calls"
-run_locked() { env -u DISPLAY PATH="$WORK/stub:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" > "$WORK/out" 2>&1; }
+run_locked() { env -u DISPLAY PATH="$WORK/stub-install:$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" > "$WORK/out" 2>&1; }
 ( exec 8>>"$WORK/run/kintrinsic-setup.lock"; flock 8; exec sleep 60 ) &
 holder=$!
 for _ in $(seq 1 50); do flock -n "$WORK/run/kintrinsic-setup.lock" true || break; sleep 0.1; done
@@ -333,7 +362,7 @@ check "--cron-guard while another run holds the lock says so and changes nothing
 run_locked "$ME"; rc=$?
 check "setup while another run holds the lock stops before reading or changing anything" \
     bash -c "[ $rc -ne 0 ] && grep -q 'another Kintrinsic setup is running' '$WORK/out' && [ ! -e '$WORK/stub-calls' ]"
-CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" --cron-guard-auto "$ME" > "$WORK/out" 2>&1 &
+env -u DISPLAY PATH="$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" --cron-guard-auto "$ME" > "$WORK/out" 2>&1 &
 waiter=$!
 sleep 1
 check "the package's own run waits for the lock" bash -c "kill -0 $waiter && [ ! -e '$WORK/etc/cron.deny' ]"

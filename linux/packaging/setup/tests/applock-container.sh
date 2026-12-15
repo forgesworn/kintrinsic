@@ -216,6 +216,11 @@ inside() {
 }
 
 if [ "${1:-}" = --inside ]; then
+    # Arms the lock for real: only ever inside the test's own container.
+    if ! [ -e /.dockerenv ] || [ "${container:-}" != docker ] || [ "$(id -u)" != 0 ]; then
+        echo "applock-container: refusing --inside outside the test container" >&2
+        exit 1
+    fi
     inside "$2"
     exit $?
 fi
