@@ -172,7 +172,8 @@ fun lockTaskAllowlist(
     dialers: List<String>,
     alwaysAvailable: Set<String>,
     connections: List<String> = emptyList(),
-): List<String> = (listOf(self) + dialers + connections + alwaysAvailable.sorted()).distinct()
+    usageAccessPage: List<String> = emptyList(),
+): List<String> = (listOf(self) + dialers + connections + usageAccessPage + alwaysAvailable.sorted()).distinct()
 
 /**
  * The device owner's LockTask features with [DevicePolicyManager.LOCK_TASK_FEATURE_KEYGUARD]
@@ -233,9 +234,16 @@ internal val LOCKED_RESTRICTIONS = listOf(
     UserManager.DISALLOW_CONFIG_DEFAULT_APPS,
 )
 
-/** Every locked restriction at [locked]: on while locked, off otherwise. */
-internal fun lockedRestrictionTargets(locked: Boolean): List<Pair<String, Boolean>> =
-    LOCKED_RESTRICTIONS.map { it to locked }
+/** Every locked restriction at [locked]: on while locked, off otherwise. The
+ *  usage-access lock ([usageAccessLock]) leaves DISALLOW_APPS_CONTROL off, so
+ *  the setting it sends the ward to can be switched back on. */
+internal fun lockedRestrictionTargets(
+    locked: Boolean,
+    usageAccessLock: Boolean = false,
+): List<Pair<String, Boolean>> =
+    LOCKED_RESTRICTIONS.map {
+        it to (locked && !(usageAccessLock && it == UserManager.DISALLOW_APPS_CONTROL))
+    }
 
 /**
  * Whether the platform really has every locked restriction in force, which is
@@ -403,7 +411,7 @@ interface RestrictionOps {
      * Level-triggered [LOCKED_RESTRICTIONS]: on while the ward is locked in
      * Enforce, off otherwise. The report names any key the platform refused.
      */
-    fun applyLockedRestrictions(locked: Boolean): PostureReport
+    fun applyLockedRestrictions(locked: Boolean, usageAccessLock: Boolean = false): PostureReport
 }
 
 /**
@@ -1116,10 +1124,10 @@ class DpmRestrictionOps(
 
     /** Level-triggered like [applyTetherMode], and every key on its own: see
      *  [pushRestrictions]. */
-    override fun applyLockedRestrictions(locked: Boolean): PostureReport {
+    override fun applyLockedRestrictions(locked: Boolean, usageAccessLock: Boolean): PostureReport {
         val current = runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
         val isSet: ((String) -> Boolean)? = current?.let { b -> { k: String -> b.getBoolean(k, false) } }
-        return pushRestrictions(lockedRestrictionTargets(locked), isSet) { key, on ->
+        return pushRestrictions(lockedRestrictionTargets(locked, usageAccessLock), isSet) { key, on ->
             if (on) dpm.addUserRestriction(admin, key) else dpm.clearUserRestriction(admin, key)
         }
     }

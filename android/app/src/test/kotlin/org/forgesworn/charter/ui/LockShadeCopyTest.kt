@@ -61,4 +61,13 @@ class LockShadeCopyTest {
         assertEquals("Locked for now", shade.title)
         assertTrue(shade.comeBack.contains("screen-time record"))
     }
+
+    /** Back from the usage-access setting: the shade says whether it took, and
+     *  keeps the way out in view when it did not. */
+    @Test fun the_usage_access_row_reports_the_press() {
+        assertTrue(usageAccessAfterPress(true).contains("back on"))
+        assertTrue(usageAccessAfterPress(false).contains("still off"))
+        assertTrue(usageAccessAfterPress(false).contains("emergency unlock"))
+        assertTrue(USAGE_ACCESS_NO_PAGE.contains("emergency unlock"))
+    }
 }

@@ -19,6 +19,7 @@ import android.widget.TextView
 import org.forgesworn.charter.native.CharterCore
 import org.forgesworn.charter.native.wardMessageOr
 import org.forgesworn.charter.service.ActivityLockController
+import org.forgesworn.charter.service.usageAccessHeldNow
 
 /**
  * The undismissable lock surface (port-spec §3.6). Pinned via LockTask so the
@@ -54,6 +55,10 @@ class LockActivity : Activity() {
 
     /** One-shot per lock: latched once the ward has asked on THIS lock spell. */
     private var asked = false
+    /** The ward opened the usage-access setting from the shade this spell. */
+    private var usageAccessPressed = false
+    /** The usage-access row's line, to report what the press did on return. */
+    private var usageAccessStatus: TextView? = null
     private var askReqId: String? = null
     /** The type the ward picked for the ask (§Times); null = the default. */
     private var askTimeId: String? = null
@@ -347,6 +352,11 @@ class LockActivity : Activity() {
     override fun onResume() {
         super.onResume()
         shadeResumed = true
+        // Back from the usage-access setting with the lock still up: say
+        // whether it took, rather than leave the ward guessing.
+        if (usageAccessPressed && intent?.getStringExtra("reason") == CharterCore.USAGE_ACCESS_REASON) {
+            usageAccessStatus?.text = usageAccessAfterPress(usageAccessHeldNow(this))
+        }
         // A call route waiting for the shade to be clear (see CallSequencer).
         // The focus usually follows, through onWindowFocusChanged.
         callSequencer?.onClear()
@@ -1065,19 +1075,22 @@ class LockActivity : Activity() {
     private fun paintUsageAccessRow(root: LinearLayout) {
         val page = Connections.systemPage(this, Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
         val status = text("", CharterTheme.FS_SMALL, CharterTheme.INK_TEXT_2, 6)
+        usageAccessStatus = status
         if (page == null) {
-            status.text = "Ask your guardian to turn usage access back on for Kintrinsic."
+            status.text = USAGE_ACCESS_NO_PAGE
         } else {
             root.addView(
                 CharterTheme.secondaryButton(this, "Turn usage access on", onInk = true).apply {
                     setOnClickListener {
                         openBehindLock("usage access settings", Intent(page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) { ok ->
+                            usageAccessPressed = ok
                             status.text = if (ok) "" else "Couldn’t open the setting — tell your guardian."
                         }
                     }
                 },
             )
         }
+        if (usageAccessPressed) status.text = usageAccessAfterPress(usageAccessHeldNow(this))
         root.addView(status)
     }
 
@@ -1816,6 +1829,18 @@ internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. T
 /** The shade offers "Unlock phone" only while the phone has its own lock and
  *  that lock is up: with none, or once unlocked, there is nothing to enter. */
 internal fun unlockOffered(secure: Boolean, keyguardLocked: Boolean): Boolean = secure && keyguardLocked
+
+internal const val USAGE_ACCESS_NO_PAGE =
+    "This phone has no usage access page to open. Ask your guardian to turn it back on for Kintrinsic. " +
+        "The emergency unlock and emergency calls still work."
+
+/** What the usage-access row says once the ward is back from the setting. */
+internal fun usageAccessAfterPress(held: Boolean): String = if (held) {
+    "Usage access is back on. This lifts in a moment."
+} else {
+    "Usage access is still off. If it won’t switch on, tell your guardian. " +
+        "The emergency unlock and emergency calls still work."
+}
 
 /** A lock the warden puts up in place of something that failed, not the core's
  *  own: a failing app gate, usage access switched off on a metered ward, or a

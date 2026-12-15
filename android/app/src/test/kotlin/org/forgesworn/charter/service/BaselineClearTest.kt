@@ -65,7 +65,7 @@ class BaselineClearTest {
         override fun applyTetherMode(mode: String) {}
         override fun applyDebugging(allowed: Boolean) {}
         override fun applyConnections(wifi: String, bluetooth: String) {}
-        override fun applyLockedRestrictions(locked: Boolean) = PostureReport()
+        override fun applyLockedRestrictions(locked: Boolean, usageAccessLock: Boolean) = PostureReport()
     }
 
     @Test

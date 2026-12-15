@@ -525,7 +525,7 @@ class WardenController(
             val ward = d.subject ?: ""
             val applied = guard.run("decision", ward) { applyDecision(d, nowUnix) }
             if (!applied && d.locked && d.enforceMode == CharterCore.Mode.ENFORCE) {
-                guard.run("lockedRestrictions", ward) { syncLockedRestrictions(true) }
+                guard.run("lockedRestrictions", ward) { syncLockedRestrictions(true, usageAccessLock(d)) }
                 guard.run("lock", ward) { lock.show(d.reason) }
             }
         }
@@ -547,7 +547,7 @@ class WardenController(
      * a one-shot call until 2026-08-03, which would have pinned whatever the
      * set happened to be at boot.
      */
-    private fun lockTaskPackages(alwaysAvailable: Set<String>): Array<String> {
+    private fun lockTaskPackages(alwaysAvailable: Set<String>, usageAccessLock: Boolean): Array<String> {
         val dialers = buildList {
             runCatching {
                 val telecom = context.getSystemService(Context.TELECOM_SERVICE)
@@ -564,11 +564,25 @@ class WardenController(
         val connections = connectionPackages
             ?: org.forgesworn.charter.ui.Connections.settingsPackages(context)
                 .also { if (it.isNotEmpty()) connectionPackages = it }
+        // While the usage-access lock stands, the app serving its setting too
+        // (Settings itself on most phones, already above), so the shade's
+        // button can open it; dropped as soon as that lock lifts.
+        val usageAccessPage = if (usageAccessLock) {
+            listOfNotNull(
+                org.forgesworn.charter.ui.Connections.systemPage(
+                    context,
+                    Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS),
+                )?.`package`,
+            )
+        } else {
+            emptyList()
+        }
         return org.forgesworn.charter.enforce.lockTaskAllowlist(
             context.packageName,
             dialers,
             alwaysAvailable,
             connections,
+            usageAccessPage,
         ).toTypedArray()
     }
 
@@ -595,8 +609,8 @@ class WardenController(
     /** The settings package(s) behind the shade's Wi-Fi / Bluetooth buttons. */
     @Volatile private var connectionPackages: List<String>? = null
 
-    private fun syncLockTaskPackages(alwaysAvailable: Set<String>) {
-        val next = lockTaskPackages(alwaysAvailable).toList()
+    private fun syncLockTaskPackages(alwaysAvailable: Set<String>, usageAccessLock: Boolean = false) {
+        val next = lockTaskPackages(alwaysAvailable, usageAccessLock).toList()
         lastLockTaskPackages = org.forgesworn.charter.enforce.syncOnChange(
             next,
             lastLockTaskPackages,
@@ -737,7 +751,7 @@ class WardenController(
             // Level-triggered, exactly like the suspend set below: the clause
             // changes and entries expire, so the allowlist is re-derived here
             // rather than pinned at boot.
-            syncLockTaskPackages(alwaysAvailable)
+            syncLockTaskPackages(alwaysAvailable, usageAccessLock(d))
             // A reconcile that throws leaves the suspensions already in force
             // standing (the DPM state persists) and is retried next tick; the
             // lock surface below is reached regardless.
@@ -934,7 +948,10 @@ class WardenController(
         // so a stand-in lock is closed too, and runs in every mode: Observe never
         // asks for them, and a move to it lifts whatever a locked Enforce left.
         guard.run("lockedRestrictions", ward) {
-            syncLockedRestrictions(lockedRestrictionsWanted(d.enforceMode, d.locked, degraded))
+            syncLockedRestrictions(
+                lockedRestrictionsWanted(d.enforceMode, d.locked, degraded),
+                usageAccessLock(d),
+            )
         }
         if (d.enforceMode == CharterCore.Mode.ENFORCE) {
             guard.run("lock", ward) {
@@ -973,9 +990,9 @@ class WardenController(
      * tried again next tick. The shade reads the same real state for itself, so
      * a refusal hides its Wi-Fi and Bluetooth row for as long as it lasts.
      */
-    private fun syncLockedRestrictions(wanted: Boolean) {
+    private fun syncLockedRestrictions(wanted: Boolean, usageAccessLock: Boolean = false) {
         if (!Provisioning.isDeviceOwner(context)) return
-        val refused = restrictions.applyLockedRestrictions(wanted).failed
+        val refused = restrictions.applyLockedRestrictions(wanted, usageAccessLock).failed
         // Logged when the answer changes, not on every retry.
         if (refused != lockedRestrictionsRefused) {
             if (refused.isNotEmpty()) {
@@ -1396,6 +1413,10 @@ internal fun usageAccessHeld(mode: Int, permissionGranted: () -> Boolean): Boole
     android.app.AppOpsManager.MODE_DEFAULT -> permissionGranted()
     else -> false
 }
+
+/** Whether [d] is the usage-access stand-in lock, whose way out is a setting. */
+internal fun usageAccessLock(d: CharterCore.ChildDecision): Boolean =
+    d.locked && d.reason == CharterCore.USAGE_ACCESS_REASON
 
 /**
  * Whether the baseline must be cleared this tick: no charter to apply it for
