@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { emergencyButtonUnsure, lifelineSendable } from "./emergencyCall";
+import type { DeviceStatus } from "../wire/status";
 import type { Child, Device } from "./types";
 
 const phone = (over: Partial<Device> = {}): Device => ({
@@ -34,6 +35,12 @@ describe("emergencyButtonUnsure", () => {
     expect(
       emergencyButtonUnsure(child([phone()]), { numbers: [MUM], emergencyServices: false, emergencyServicesChosen: true }),
     ).toEqual([]);
+  });
+
+  it("leaves out a phone whose version has the button on by default", () => {
+    const at = (appVersionCode?: number) => ({ ["b".repeat(64)]: { appVersionCode } as DeviceStatus });
+    const unsure = (v?: number) => emergencyButtonUnsure(child([phone()]), undefined, at(v)).length;
+    expect([unsure(undefined), unsure(57), unsure(58)]).toEqual([1, 1, 0]);
   });
 
   it("knows a lifeline is only sent with a number", () => {

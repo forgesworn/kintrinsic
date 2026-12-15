@@ -1,4 +1,5 @@
 import type { Child, Policy } from "../domain/types";
+import type { DeviceStatus } from "../wire/status";
 import { emergencyButtonUnsure } from "../domain/emergencyCall";
 import { decompose } from "../domain/namedTimes";
 import {
@@ -29,8 +30,13 @@ import {
  * same helpers the Limits accordion uses. Where Limits summarises its draft,
  * a clean draft equals the saved policy, so the two agree.
  */
-export function ruleSummaries(policy: Policy, nowUnix: number, child?: Child): Record<SectionId, string> {
-  const notYetOn = child ? emergencyButtonUnsure(child, policy.lifeline).map((d) => d.label) : [];
+export function ruleSummaries(
+  policy: Policy,
+  nowUnix: number,
+  child?: Child,
+  deviceStatus?: Record<string, DeviceStatus>,
+): Record<SectionId, string> {
+  const notYetOn = child ? emergencyButtonUnsure(child, policy.lifeline, deviceStatus).map((d) => d.label) : [];
   return {
     schedule: scheduleSummary(buildSchedule(policy.schedule), policy.schedule !== undefined),
     budget: budgetSummary(buildBudget(policy.budget)),

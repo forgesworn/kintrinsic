@@ -28,6 +28,7 @@ function hasLiveDevice(child: Child): boolean {
 }
 
 export function ChildRules({ child }: { child: Child }) {
+  const { deviceStatus } = useCharter();
   const devicePolicy = child.policies.find((p) => p.scope.kind === "device");
   // Unreachable for a child added in this app (`addChild` mints a device-scope
   // policy), but a restored backup from an older household might lack one.
@@ -36,6 +37,7 @@ export function ChildRules({ child }: { child: Child }) {
     devicePolicy ?? { id: "", scope: { kind: "device" } },
     Math.floor(Date.now() / 1000),
     child,
+    deviceStatus,
   );
 
   return (

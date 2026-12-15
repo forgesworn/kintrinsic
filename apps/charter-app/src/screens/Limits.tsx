@@ -3622,7 +3622,7 @@ export function DeviceLimits({
   };
 
   // Phones that may not show the emergency call button although it is on.
-  const lifelineUnsure = emergencyButtonUnsure(child, policy.lifeline);
+  const lifelineUnsure = emergencyButtonUnsure(child, policy.lifeline, deviceStatus);
   const [lifelineSending, setLifelineSending] = useState(false);
   const [lifelineSendNote, setLifelineSendNote] = useState<string | null>(null);
   /** Send the saved lifeline as it is, which states the button. */
