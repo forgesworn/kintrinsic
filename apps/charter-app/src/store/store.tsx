@@ -46,7 +46,7 @@ import { resolveChildTz } from "../domain/childTz";
 import { composeDeviceHold } from "../domain/appHolds";
 import { raceRefresh, REFRESH_OFFLINE_NOTICE } from "../domain/refreshDeadline";
 import { appOpenRequestToCard, timeExtendRequestToCard } from "../domain/requestCards";
-import { identityDisplayLabel } from "../domain/launchSignatures";
+import { askedApp, askedAppText, wardLabelNote } from "../domain/askedApp";
 import { decisionTiming } from "./decisionTiming";
 import { devicesToRelease } from "./releaseOnRemove";
 import { runApproveAppOpenFlow } from "./approveAppOpenFlow";
@@ -1569,7 +1569,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         deviceId: device.id,
         kind: "install.app",
         createdAt: Math.min(r.ts * 1000, Date.now()),
-        title: `${device.label} asks to install ${label}`,
+        title: `${device.label} asks to install ${catalogLookup(r.params.packageName)?.label ?? r.params.packageName}`,
         appLabel: label,
         appId: r.params.packageName,
         status: "pending",
@@ -2786,6 +2786,13 @@ export function CharterProvider({ children }: { children: ReactNode }) {
 
   // --- Signed parent decisions -----------------------------------------
 
+  // The app an ask is about, named from this app's own records (latest state).
+  const askedAppFor = useCallback(
+    (req: ChildRequest) =>
+      askedApp(req, stateRef.current.children.find((c) => c.id === req.childId), deviceStatusRef.current),
+    [],
+  );
+
   // Assemble the signer's context for a decision on `req`: which child (for
   // the delivery relays), the granted minutes, the schedule tz the grant's
   // end-of-day expiry is computed in, and — for a REAL relay-ingested ask —
@@ -2910,7 +2917,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // rather than fake success (the device would get no grant anyway).
       if (req.kind === "install.app" && req.reqId && req.appId && !catalogLookup(req.appId)) {
         throw new Error(
-          `${req.appLabel ?? req.appId} isn't in your trusted app list yet, so it can't be verified. Add it to the catalog first.`,
+          `${req.appId} isn't in your trusted app list yet, so it can't be verified. Add it to the catalog first.`,
         );
       }
       const sent = await signDecisionIfConnected(
@@ -2925,12 +2932,12 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       // grants this one app, just this once — it never creates or mutates a
       // Policy (no standing "can install anything").
       if (req.kind === "install.app" || req.kind === "run.program") {
-        const label = req.appLabel ?? "that app";
+        const app = askedAppFor(req);
         const verb = req.kind === "install.app" ? "install" : "run";
         addActivity(
           req.childId,
           "enacted",
-          `You approved ${label} to ${verb} — just this once${waiting}`,
+          `You approved ${app ? askedAppText(app) : "that app"} to ${verb} — just this once${app ? wardLabelNote(app) : ""}${waiting}`,
         );
         return;
       }
@@ -2948,7 +2955,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           : undefined,
       );
     },
-    [signDecisionIfConnected, decisionContext, addActivity],
+    [signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   const answerRequestWithOtherTime = useCallback(
@@ -3018,21 +3025,19 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       if (sent.status === "cancelled") return;
       const waiting = sent.status === "queued" ? waitingAnswerNote(sent.devices) : "";
       dispatch({ type: "SET_REQUEST_STATUS", id, status: "denied" });
-      // `req.title` is built once at ingestion (`requestCards.ts`) and could
-      // in principle carry an already-saved app.open card's raw pkg mid-
-      // sentence if it predates that file's own `identityDisplayLabel` fix —
-      // belt and braces (F1 review): rebuild the app.open case from the
-      // (now-resolved) identity fields directly rather than trust the
-      // stored sentence, instead of only every OTHER kind's generic title.
+      // An app ask is named from the guardian's own records, never from the
+      // stored title or the ward's label (see domain/askedApp).
+      const app = req.kind === "time.extend" ? undefined : askedAppFor(req);
+      const verb = req.kind === "install.app" ? "Install" : req.kind === "run.program" ? "Run" : "Open";
       addActivity(
         req.childId,
         "denied",
-        req.kind === "app.open"
-          ? `You said not now: Open ${identityDisplayLabel(req.appLabel, req.appId) ?? "this app"}?${waiting}`
+        app
+          ? `You said not now: ${verb} ${askedAppText(app)}?${wardLabelNote(app)}${waiting}`
           : `You said not now: ${req.title}${waiting}`,
       );
     },
-    [signDecisionIfConnected, decisionContext, addActivity],
+    [signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   /**
@@ -3157,15 +3162,16 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         (waitingDevices.length > 0 ? waitingAnswerNote(waitingDevices) : "") +
         (holdFailed.length > 0 ? ` — ${holdFailed.join(" ")}` : "");
       dispatch({ type: "SET_REQUEST_STATUS", id, status: "approved" });
-      // Belt and braces (F1 review): resolve through `identityDisplayLabel`
-      // rather than trust `req.appLabel`/`req.appId` verbatim.
+      // Named from the guardian's own records, with the pkg the hold is for;
+      // the ward's label only ever quoted (see domain/askedApp).
+      const app = askedAppFor(req);
       addActivity(
         req.childId,
         "enacted",
-        `You let them open ${identityDisplayLabel(req.appLabel, req.appId) ?? "that app"} ${APP_OPEN_WINDOW_PHRASE[window]}${waiting}`,
+        `You let them open ${app ? askedAppText(app) : "that app"} ${APP_OPEN_WINDOW_PHRASE[window]}${app ? wardLabelNote(app) : ""}${waiting}`,
       );
     },
-    [savePolicy, signDecisionIfConnected, decisionContext, addActivity],
+    [savePolicy, signDecisionIfConnected, decisionContext, addActivity, askedAppFor],
   );
 
   // M-1 (hardware round, 2026-08-03): the guardian's stepped-down grant

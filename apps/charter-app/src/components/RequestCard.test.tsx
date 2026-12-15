@@ -12,7 +12,7 @@ const ctx = {
   approveAppOpen: vi.fn(),
   dismissRequest: vi.fn(),
   setRequestChosenMinutes: vi.fn(),
-  deviceStatus: {},
+  deviceStatus: {} as Record<string, unknown>,
 };
 
 vi.mock("../store/store", async (orig) => ({
@@ -91,6 +91,34 @@ describe("RequestCard", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    ctx.deviceStatus = {};
+  });
+
+  it("heads an app ask with the guardian's name for the pkg, never the ward's label", () => {
+    const spoof: ChildRequest = { ...APP_ASK, appId: "com.roblox.client", appLabel: "BBC Bitesize" };
+    ctx.deviceStatus = { ["a".repeat(64)]: { apps: [{ pkg: "com.roblox.client", label: "Roblox" }] } };
+    mount(<RequestCard request={spoof} child={CHILD} />);
+    expect(container.querySelector("h2")!.textContent).toBe("Open Roblox?");
+    const identity = container.querySelector('[data-testid="asked-app"]')!.textContent;
+    expect(identity).toContain("com.roblox.client");
+    expect(identity).toContain("They called it “BBC Bitesize”");
+  });
+
+  it("falls back to the raw pkg, not the ward's label, when nothing here knows the app", () => {
+    const spoof: ChildRequest = { ...APP_ASK, appId: "com.roblox.client", appLabel: "BBC Bitesize" };
+    mount(<RequestCard request={spoof} child={CHILD} compact />);
+    expect(container.textContent).toContain("Sam: open com.roblox.client?");
+    expect(container.textContent).toContain("They called it “BBC Bitesize”");
+    expect(container.textContent).not.toContain("open BBC Bitesize");
+  });
+
+  it("ignores a ward-writable inventory entry when naming the app", () => {
+    const spoof: ChildRequest = { ...APP_ASK, appId: "/opt/games/play", appLabel: "Homework" };
+    ctx.deviceStatus = {
+      ["a".repeat(64)]: { apps: [{ pkg: "/opt/games/play", label: "Homework", userInstalled: true }] },
+    };
+    mount(<RequestCard request={spoof} child={CHILD} />);
+    expect(container.querySelector("h2")!.textContent).toBe("Open /opt/games/play?");
   });
 
   it("compact: one line, and one tap approves the amount asked", async () => {
@@ -129,6 +157,7 @@ describe("RequestCard", () => {
   });
 
   it("compact app ask: '1 hour' is the one-tap answer, and Details shows every window", async () => {
+    ctx.deviceStatus = { ["a".repeat(64)]: { apps: [{ pkg: "com.mojang.minecraftpe", label: "Minecraft" }] } };
     mount(<RequestCard request={APP_ASK} child={CHILD} compact />);
     expect(container.textContent).toContain("Sam: open Minecraft?");
     await click(button("1 hour"));
