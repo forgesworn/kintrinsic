@@ -2678,12 +2678,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         // the kernel reports the clock NTP-synchronised. Read every tick: a
         // read-only `adjtimex` is one cheap syscall. Synchronised is not
         // proof, though (a ward's own NTP server can step it): a forward step
-        // since boot beyond a few minutes keeps it untrusted.
-        let (clock_stepped, clock_line) = clock_guard.observe(now);
+        // within a boot beyond a few minutes keeps it untrusted, across a
+        // reboot, until the clock comes back or a day of synchronised running.
+        let synced = sys.clock().wall_clock_synchronised();
+        let (clock_stepped, clock_line) = clock_guard.observe(now, synced);
         if let Some(line) = clock_line {
             eprintln!("{line}");
         }
-        multi.set_clock_trusted(sys.clock().wall_clock_synchronised() && !clock_stepped);
+        multi.set_clock_trusted(synced && !clock_stepped);
 
         // Who may be frozen/locked this tick: charter-managed CHILDREN only —
         // never the parent/admin/root/system (the lock-out-recovery guarantee).

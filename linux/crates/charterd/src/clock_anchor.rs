@@ -3,23 +3,39 @@
 //! answer. So the wall clock is also compared with `CLOCK_BOOTTIME`, which
 //! nothing outside the kernel can step: their difference only changes when
 //! the wall clock is stepped. A forward step of more than
-//! [`JUMP_LIMIT_SECS`] since the start of this boot makes the clock untrusted
-//! for the usage ledgers, even while synchronised, so a fake midnight's
-//! counters stay in the pre-roll chain instead of being dropped.
+//! [`JUMP_LIMIT_SECS`] within a boot makes the clock untrusted for the usage
+//! ledgers, even while synchronised, so a fake midnight's counters stay in
+//! the pre-roll chain instead of being dropped.
 //!
-//! The anchor (wall − boottime) is persisted with the boot id, so a daemon
-//! restart does not forget it, and it ratchets down when the clock steps
-//! back. Untrusted only keeps the ledger's high-water mark; it never locks.
+//! The step is persisted with the anchor (wall − boottime, kept per boot id)
+//! and outlives a reboot, so rebooting at the fake time does not make it
+//! trusted. It is forgotten when the clock comes back: within the boot that
+//! saw it, back within reach of its pre-step reading; in a later boot, earlier
+//! than the step's target. Then the ledgers trust the clock again and merge
+//! what was spent either side of it. Failing that, it is forgotten after
+//! [`TRUST_AFTER_SECS`] of synchronised running time since the step, added
+//! up across boots (suspend not counted). Untrusted only keeps the ledger's
+//! high-water mark and its pre-roll chain; it never locks, and a day still
+//! rolls at midnight.
 //!
-//! Residual: a machine whose firmware clock is behind at boot, corrected
-//! forward by NTP, counts as stepped for the rest of that boot (its ledgers
-//! simply keep the untrusted behaviour until the next boot). A step made
-//! before the daemon's first tick of a boot is not seen.
+//! Residuals: an honest large correction forward after boot (a dead firmware
+//! battery set right by NTP) keeps the ledgers untrusted for that day of
+//! running time. A step made before the daemon's first tick of a boot, or in
+//! the firmware while the machine is off, is not seen. In a later boot, a step
+//! back that lands short of the target, still ahead of the real time, is
+//! taken as the return.
 
 use serde::{Deserialize, Serialize};
 
-/// The largest forward step (seconds) since boot still taken as genuine.
+/// The largest forward step (seconds) within a boot still taken as genuine.
 pub const JUMP_LIMIT_SECS: i64 = 300;
+
+/// Synchronised running time after which a step is no longer held against
+/// the clock.
+pub const TRUST_AFTER_SECS: i64 = 24 * 3600;
+
+/// The most running time one observation may add: more is a suspend.
+const MAX_TICK_SECS: i64 = 60;
 
 /// Where the anchor is kept.
 pub const ANCHOR_PATH: &str = "/var/lib/charter/clock-anchor.json";
@@ -29,37 +45,103 @@ pub struct Anchor {
     pub boot_id: String,
     /// The lowest `wall - boottime` seen this boot, in seconds.
     pub skew: i64,
+    /// A forward step not yet undone or outlived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump: Option<Jump>,
 }
 
-/// One reading's verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verdict {
-    /// The anchor to keep (and persist if it changed).
-    pub anchor: Anchor,
-    /// Seconds the wall clock has been stepped forward since the anchor.
-    pub stepped_forward: i64,
+/// A forward step of the wall clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Jump {
+    /// The wall clock just before the step.
+    pub before: i64,
+    /// The wall clock just after it: the step's target.
+    pub after: i64,
+    /// The boot that saw the latest step.
+    pub boot_id: String,
+    /// Whether a reboot has happened since the step was first seen.
+    pub crossed_boot: bool,
+    /// The largest step seen in `boot_id`, against that boot's anchor.
+    pub size: i64,
+    /// Synchronised running seconds since the latest step, across boots.
+    pub synced_secs: i64,
 }
 
-impl Verdict {
-    pub fn jumped(&self) -> bool {
-        self.stepped_forward > JUMP_LIMIT_SECS
-    }
+/// One reading of the clocks.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading<'a> {
+    pub boot_id: &'a str,
+    pub wall: i64,
+    pub boottime: i64,
+    /// Whether the kernel reports the clock NTP-synchronised.
+    pub synced: bool,
+    /// Running seconds since the previous reading in this daemon (0 for the
+    /// first).
+    pub ran: i64,
 }
 
-/// Judge a reading against the anchor. A missing anchor, or one from another
-/// boot, starts afresh at this reading. Pure.
-pub fn judge(anchor: Option<&Anchor>, boot_id: &str, wall: i64, boottime: i64) -> Verdict {
-    let skew = wall - boottime;
-    let base = match anchor {
-        Some(a) if a.boot_id == boot_id => a.skew.min(skew),
-        _ => skew,
+/// The anchor after `r`. A missing anchor starts afresh; one from another
+/// boot starts a new anchor but keeps its step. Pure.
+pub fn judge(prev: Option<&Anchor>, r: Reading<'_>) -> Anchor {
+    let skew = r.wall - r.boottime;
+    let (mut base, mut jump) = match prev {
+        Some(a) if a.boot_id == r.boot_id => (a.skew.min(skew), a.jump.clone()),
+        Some(a) => (
+            skew,
+            a.jump.clone().map(|mut j| {
+                j.crossed_boot |= j.boot_id != r.boot_id;
+                j
+            }),
+        ),
+        None => (skew, None),
     };
-    Verdict {
-        anchor: Anchor {
-            boot_id: boot_id.to_string(),
-            skew: base,
-        },
-        stepped_forward: skew - base,
+    let stepped = skew - base;
+    if stepped > JUMP_LIMIT_SECS {
+        match jump.as_mut() {
+            None => {
+                jump = Some(Jump {
+                    before: r.wall - stepped,
+                    after: r.wall,
+                    boot_id: r.boot_id.to_string(),
+                    crossed_boot: false,
+                    size: stepped,
+                    synced_secs: 0,
+                })
+            }
+            // A further step, or a first one in a later boot: the running
+            // time starts again; the target stays the first.
+            Some(j) if j.boot_id != r.boot_id || stepped > j.size + JUMP_LIMIT_SECS => {
+                j.boot_id = r.boot_id.to_string();
+                j.size = stepped;
+                j.synced_secs = 0;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(j) = jump.as_mut() {
+        if r.synced {
+            j.synced_secs = j.synced_secs.saturating_add(r.ran.clamp(0, MAX_TICK_SECS));
+        }
+    }
+    let returned = jump.as_ref().is_some_and(|j| {
+        if j.crossed_boot {
+            r.wall < j.after
+        } else {
+            stepped <= JUMP_LIMIT_SECS
+        }
+    });
+    let outlived = jump
+        .as_ref()
+        .is_some_and(|j| j.synced_secs >= TRUST_AFTER_SECS);
+    if returned || outlived {
+        jump = None;
+        // Measure any later step from here.
+        base = skew;
+    }
+    Anchor {
+        boot_id: r.boot_id.to_string(),
+        skew: base,
+        jump,
     }
 }
 
@@ -86,55 +168,102 @@ pub fn boot_id() -> Option<String> {
 pub struct ClockGuard {
     path: String,
     anchor: Option<Anchor>,
-    jumped: bool,
+    /// What is on disk, to save only real changes (and the running time
+    /// once a minute).
+    saved: Option<Anchor>,
+    last_boottime: Option<(String, i64)>,
+    untrusted: bool,
 }
 
 impl ClockGuard {
     pub fn load(path: &str) -> Self {
-        let anchor = std::fs::read(path)
+        let anchor: Option<Anchor> = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
         ClockGuard {
             path: path.to_string(),
+            untrusted: anchor.as_ref().is_some_and(|a| a.jump.is_some()),
+            saved: anchor.clone(),
             anchor,
-            jumped: false,
+            last_boottime: None,
         }
     }
 
-    /// Feed this tick's wall clock. Returns whether the clock has been
-    /// stepped forward past the limit, and a line to log when that changes.
-    /// No boot id or boottime reading leaves the clock as it was judged.
-    pub fn observe(&mut self, wall: i64) -> (bool, Option<String>) {
+    /// Feed this tick's wall clock and whether the kernel reports it
+    /// synchronised. Returns whether a forward step is held against the
+    /// clock, and a line to log when that changes. No boot id or boottime
+    /// reading leaves the clock as it was judged.
+    pub fn observe(&mut self, wall: i64, synced: bool) -> (bool, Option<String>) {
         let (Some(boot), Some(bt)) = (boot_id(), boottime_secs()) else {
-            return (self.jumped, None);
+            return (self.untrusted, None);
         };
-        self.observe_with(&boot, wall, bt)
+        self.observe_with(&boot, wall, bt, synced)
     }
 
-    pub fn observe_with(&mut self, boot: &str, wall: i64, boottime: i64) -> (bool, Option<String>) {
-        let v = judge(self.anchor.as_ref(), boot, wall, boottime);
-        if self.anchor.as_ref() != Some(&v.anchor) {
-            if let Ok(bytes) = serde_json::to_vec(&v.anchor) {
-                let _ = crate::atomic_file::atomic_write(&self.path, &bytes, 0o600);
+    pub fn observe_with(
+        &mut self,
+        boot: &str,
+        wall: i64,
+        boottime: i64,
+        synced: bool,
+    ) -> (bool, Option<String>) {
+        let ran = match &self.last_boottime {
+            Some((b, prev)) if b == boot => boottime - prev,
+            _ => 0,
+        };
+        self.last_boottime = Some((boot.to_string(), boottime));
+        let next = judge(
+            self.anchor.as_ref(),
+            Reading {
+                boot_id: boot,
+                wall,
+                boottime,
+                synced,
+                ran,
+            },
+        );
+        if self.should_save(&next) {
+            if let Ok(bytes) = serde_json::to_vec(&next) {
+                if crate::atomic_file::atomic_write(&self.path, &bytes, 0o600).is_ok() {
+                    self.saved = Some(next.clone());
+                }
             }
-            self.anchor = Some(v.anchor.clone());
         }
-        let jumped = v.jumped();
-        let line = (jumped != self.jumped).then(|| {
-            if jumped {
+        let untrusted = next.jump.is_some();
+        let line = (untrusted != self.untrusted).then(|| {
+            if untrusted {
                 format!(
-                    "charterd: the wall clock has been stepped {}s forward since boot; not \
-                     trusting it for usage, even though it reports synchronised",
-                    v.stepped_forward
+                    "charterd: the wall clock has been stepped {}s forward; not trusting it for \
+                     usage, even though it may report synchronised",
+                    next.jump.as_ref().map_or(0, |j| j.size)
                 )
             } else {
-                "charterd: the wall clock is back within reach of its boot reading; trusting \
-                 it again"
+                "charterd: the wall clock has come back from its forward step (or outlived it); \
+                 trusting it again"
                     .to_string()
             }
         });
-        self.jumped = jumped;
-        (jumped, line)
+        self.anchor = Some(next);
+        self.untrusted = untrusted;
+        (untrusted, line)
+    }
+
+    fn should_save(&self, next: &Anchor) -> bool {
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        let strip = |a: &Anchor| {
+            let mut a = a.clone();
+            if let Some(j) = a.jump.as_mut() {
+                j.synced_secs = 0;
+            }
+            a
+        };
+        if strip(saved) != strip(next) {
+            return true;
+        }
+        let secs = |a: &Anchor| a.jump.as_ref().map_or(0, |j| j.synced_secs);
+        secs(next) - secs(saved) >= 60
     }
 }
 
@@ -142,55 +271,236 @@ impl ClockGuard {
 mod tests {
     use super::*;
 
+    fn read(boot: &str, wall: i64, boottime: i64) -> Reading<'_> {
+        Reading {
+            boot_id: boot,
+            wall,
+            boottime,
+            synced: true,
+            ran: 0,
+        }
+    }
+
+    fn jumped(a: &Anchor) -> bool {
+        a.jump.is_some()
+    }
+
     #[test]
     fn a_big_forward_step_within_a_boot_is_untrusted() {
-        let a = judge(None, "b1", 1_000_000, 100).anchor;
+        let a = judge(None, read("b1", 1_000_000, 100));
         // Ten minutes of real time: wall and boottime move together.
-        let v = judge(Some(&a), "b1", 1_000_600, 700);
-        assert_eq!(v.stepped_forward, 0);
-        assert!(!v.jumped());
-        // A rogue NTP answer: a day ahead.
-        let v = judge(Some(&a), "b1", 1_086_400 + 600, 700);
-        assert!(v.jumped());
+        let b = judge(Some(&a), read("b1", 1_000_600, 700));
+        assert!(!jumped(&b));
         // Small steps are genuine corrections.
-        let v = judge(Some(&a), "b1", 1_000_600 + JUMP_LIMIT_SECS, 700);
-        assert!(!v.jumped());
+        let c = judge(Some(&a), read("b1", 1_000_600 + JUMP_LIMIT_SECS, 700));
+        assert!(!jumped(&c));
+        // A rogue NTP answer: a day ahead.
+        let d = judge(Some(&a), read("b1", 1_086_400 + 600, 700));
+        let j = d.jump.clone().unwrap();
+        assert_eq!((j.before, j.after), (1_000_600, 1_087_000));
+        // Coming back within reach of the pre-step reading clears it.
+        let e = judge(Some(&d), read("b1", 1_000_700, 800));
+        assert!(!jumped(&e));
     }
 
     #[test]
     fn stepping_back_lowers_the_anchor_so_a_return_trip_is_caught() {
-        let a = judge(None, "b1", 1_000_000, 100).anchor;
-        let back = judge(Some(&a), "b1", 1_000_000 - 3600, 200);
-        assert!(!back.jumped());
-        let a = back.anchor;
-        let fwd = judge(Some(&a), "b1", 1_000_000 + 400, 300);
-        assert!(fwd.jumped());
+        let a = judge(None, read("b1", 1_000_000, 100));
+        let back = judge(Some(&a), read("b1", 1_000_000 - 3600, 200));
+        assert!(!jumped(&back));
+        let fwd = judge(Some(&back), read("b1", 1_000_000 + 400, 300));
+        assert!(jumped(&fwd));
     }
 
     #[test]
-    fn a_new_boot_starts_a_new_anchor() {
-        let a = judge(None, "b1", 1_000_000, 100).anchor;
-        let v = judge(Some(&a), "b2", 2_000_000, 50);
-        assert!(!v.jumped());
-        assert_eq!(v.anchor.boot_id, "b2");
+    fn a_reboot_at_the_fake_time_keeps_the_step() {
+        let a = judge(None, read("b1", 1_000_000, 100));
+        let fake = judge(Some(&a), read("b1", 1_090_000, 200));
+        assert!(jumped(&fake));
+        // The new boot starts at the fake time: no step of its own, but the
+        // old one is still held against the clock.
+        let b2 = judge(Some(&fake), read("b2", 1_090_100, 20));
+        assert!(jumped(&b2));
+        assert!(b2.jump.as_ref().unwrap().crossed_boot);
+        // Still ahead of the target: held.
+        let b2 = judge(Some(&b2), read("b2", 1_091_000, 920));
+        assert!(jumped(&b2));
+        // Earlier than the target again: the clock has come back.
+        let back = judge(Some(&b2), read("b2", 1_000_500, 1000));
+        assert!(!jumped(&back));
+        assert_eq!(back.skew, 1_000_500 - 1000);
+    }
+
+    #[test]
+    fn a_step_is_outlived_after_a_day_of_synchronised_running() {
+        let a = judge(None, read("b1", 1_000_000, 100));
+        let mut cur = judge(Some(&a), read("b1", 2_000_000, 160));
+        assert!(jumped(&cur));
+        let mut bt = 160;
+        // Unsynchronised time counts for nothing, and a suspend for a tick.
+        for synced in [false, true] {
+            bt += 3600;
+            let mut r = read("b1", 2_000_000 + bt, bt);
+            r.synced = synced;
+            r.ran = 3600;
+            cur = judge(Some(&cur), r);
+        }
+        assert_eq!(cur.jump.as_ref().unwrap().synced_secs, MAX_TICK_SECS);
+        // Half a day in this boot, the rest after a reboot.
+        let mut boot = "b1";
+        let mut ticks: i64 = 0;
+        while jumped(&cur) {
+            ticks += 1;
+            if ticks == TRUST_AFTER_SECS / 2 / MAX_TICK_SECS {
+                boot = "b2";
+                bt = 0;
+            }
+            bt += MAX_TICK_SECS;
+            let mut r = read(boot, 2_100_000 + ticks * 60, bt);
+            r.ran = MAX_TICK_SECS;
+            cur = judge(Some(&cur), r);
+        }
+        assert!(ticks * MAX_TICK_SECS >= TRUST_AFTER_SECS - 2 * MAX_TICK_SECS);
+        // And a later step is measured afresh.
+        let r = read(boot, 2_100_000 + ticks * 60 + 3600, bt + 1);
+        assert!(jumped(&judge(Some(&cur), r)));
+    }
+
+    #[test]
+    fn a_further_step_in_a_later_boot_restarts_the_running_time() {
+        let a = judge(None, read("b1", 1_000_000, 100));
+        let mut j = judge(Some(&a), read("b1", 1_090_000, 200));
+        j.jump.as_mut().unwrap().synced_secs = TRUST_AFTER_SECS - 10;
+        let b2 = judge(Some(&j), read("b2", 1_090_100, 20));
+        let b2 = judge(Some(&b2), read("b2", 1_200_000, 30));
+        let jump = b2.jump.unwrap();
+        assert_eq!(jump.synced_secs, 0);
+        assert_eq!(jump.after, 1_090_000);
+        assert!(jump.crossed_boot);
+    }
+
+    #[test]
+    fn an_old_anchor_file_still_loads() {
+        let a: Anchor = serde_json::from_str(r#"{"boot_id":"b1","skew":5}"#).unwrap();
+        assert_eq!(a.jump, None);
+    }
+
+    fn temp_path(tag: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("charterd-clock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("anchor.json").to_string_lossy().into_owned();
+        (dir, path)
     }
 
     #[test]
     fn the_guard_persists_its_anchor_and_reports_changes_once() {
-        let dir = std::env::temp_dir().join(format!("charterd-clock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("anchor.json").to_string_lossy().into_owned();
+        let (dir, path) = temp_path("persist");
         let mut g = ClockGuard::load(&path);
-        assert_eq!(g.observe_with("b1", 1_000_000, 100), (false, None));
+        assert_eq!(g.observe_with("b1", 1_000_000, 100, true), (false, None));
         // A restarted daemon in the same boot still sees the step.
         let mut g = ClockGuard::load(&path);
-        let (jumped, line) = g.observe_with("b1", 1_090_000, 200);
+        let (jumped, line) = g.observe_with("b1", 1_090_000, 200, true);
         assert!(jumped);
         assert!(line.is_some());
-        assert_eq!(g.observe_with("b1", 1_090_010, 210), (true, None));
-        let (jumped, line) = g.observe_with("b1", 1_000_200, 300);
+        assert_eq!(g.observe_with("b1", 1_090_010, 210, true), (true, None));
+        // So does the next boot.
+        let mut g = ClockGuard::load(&path);
+        assert_eq!(g.observe_with("b2", 1_090_100, 10, true), (true, None));
+        let (jumped, line) = g.observe_with("b2", 1_000_200, 20, true);
         assert!(!jumped);
         assert!(line.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The ledger's side, across two simulated boots.
+    use charter_schedule::{Activity, UsageLedger, WeekStart};
+
+    const DAY: i64 = 86_400;
+    // 2026-12-15 10:00 UTC.
+    const T0: i64 = 1_797_328_800;
+
+    struct Machine {
+        guard: ClockGuard,
+        ledger: UsageLedger,
+        boot: &'static str,
+        boottime: i64,
+    }
+
+    impl Machine {
+        /// One tick at wall `wall`, `ran` running seconds after the last,
+        /// crediting `active` seconds. NTP reports synchronised throughout.
+        fn tick(&mut self, wall: i64, ran: i64, active: u64) {
+            self.boottime += ran;
+            let (stepped, _) = self
+                .guard
+                .observe_with(self.boot, wall, self.boottime, true);
+            self.ledger.set_clock_trusted(!stepped);
+            self.ledger.credit(wall, Activity::Active, active);
+        }
+
+        fn reboot(&mut self, boot: &'static str, path: &str) {
+            let snap = self.ledger.snapshot();
+            self.ledger = UsageLedger::from_snapshot(&snap).unwrap();
+            self.guard = ClockGuard::load(path);
+            self.boot = boot;
+            self.boottime = 10;
+        }
+    }
+
+    fn machine(path: &str, start: i64) -> Machine {
+        Machine {
+            guard: ClockGuard::load(path),
+            ledger: UsageLedger::new("UTC", WeekStart::Mon, start),
+            boot: "b1",
+            boottime: 100,
+        }
+    }
+
+    #[test]
+    fn a_reboot_at_a_fake_time_does_not_lose_the_days_spending() {
+        let (dir, path) = temp_path("reboot");
+        let mut m = machine(&path, T0);
+        m.tick(T0, 0, 0);
+        // Two hours spent today.
+        m.tick(T0 + 60, 60, 7200);
+        assert_eq!(m.ledger.used_today(T0 + 60), 7200);
+        // A rogue NTP server: tomorrow. The fake midnight sets today aside.
+        let fake = T0 + DAY + 120;
+        m.tick(fake, 60, 600);
+        assert_eq!(m.ledger.used_today(fake), 600);
+        // Reboot at the fake time; the new boot sees no step of its own.
+        m.reboot("b2", &path);
+        m.tick(fake + 60, 0, 0);
+        m.tick(fake + 120, 60, 1200);
+        assert_eq!(m.ledger.used_today(fake + 120), 1800);
+        // The clock comes back: everything spent today counts.
+        let real = T0 + 600;
+        m.tick(real, 60, 60);
+        assert_eq!(m.ledger.used_today(real), 7200 + 600 + 1200 + 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dead_firmware_battery_corrected_by_ntp_rolls_on_time_and_locks_nobody_early() {
+        let (dir, path) = temp_path("cmos");
+        let mut m = machine(&path, T0 - DAY);
+        // Yesterday, an hour spent; the machine is then off overnight.
+        m.tick(T0 - DAY, 0, 0);
+        m.tick(T0 - DAY + 60, 60, 3600);
+        // This morning the firmware clock reads 2001 until NTP answers.
+        m.reboot("b2", &path);
+        let y2001 = 978_307_200;
+        m.tick(y2001, 0, 0);
+        m.tick(T0, 30, 0);
+        assert!(m.guard.untrusted);
+        // A new day at the right time, with nothing carried over.
+        m.tick(T0 + 60, 60, 900);
+        assert_eq!(m.ledger.used_today(T0 + 60), 900);
+        // Tonight's midnight rolls on time while still untrusted.
+        let tomorrow = T0 + 14 * 3600 + 60;
+        m.tick(tomorrow, 60, 300);
+        assert!(m.guard.untrusted);
+        assert_eq!(m.ledger.used_today(tomorrow), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
