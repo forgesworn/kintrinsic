@@ -600,3 +600,28 @@ export async function probeDeviceUrl(url, sha256, fetchImpl) {
     return false;
   }
 }
+
+/**
+ * A re-announcement may only repeat a release that is already published:
+ * every identity field of the verified artifact must equal the committed
+ * manifest, or this throws. Only relay publication is then allowed; the
+ * strict version-code bump guard stays in force for ordinary releases.
+ */
+export function assertReannounceMatches(manifest, { channel, version, versionCode, sha256, sizeBytes, cert }) {
+  if (!manifest || typeof manifest !== "object")
+    throw new Error("--reannounce needs the committed manifest of an already announced release");
+  const isApk = channel !== "charter-deb";
+  const mismatches = [];
+  const check = (field, have, want) => {
+    if (have !== want) mismatches.push(`${field}: manifest ${have}, verified artifact ${want}`);
+  };
+  check("versionName", manifest.versionName, version);
+  check("versionCode", manifest.versionCode, versionCode);
+  check(isApk ? "apkSha256" : "sha256", manifest[isApk ? "apkSha256" : "sha256"], sha256);
+  check("sizeBytes", manifest.sizeBytes, sizeBytes);
+  if (isApk) check("certSha256", manifest.certSha256, cert);
+  if (mismatches.length)
+    throw new Error(
+      "--reannounce refused, the verified artifact is not the release already announced: " + mismatches.join("; "),
+    );
+}

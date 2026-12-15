@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   assertPinnedCert,
+  assertReannounceMatches,
   assertSuppliedVersionCode,
   assertVersionCodeBump,
   debVersionCode,
@@ -694,4 +695,15 @@ test("probeDeviceUrl treats a transport failure as a failed probe, not an abort"
     throw new TypeError("fetch failed");
   };
   assert.equal(await probeDeviceUrl("https://x/a", sha, refused), false);
+});
+
+test("assertReannounceMatches needs exact equality with the announced release", () => {
+  const apk = { versionName: "0.8.2", versionCode: 58, apkSha256: "a".repeat(64), certSha256: "b".repeat(64), sizeBytes: 10 };
+  const now = { channel: "charter-apk", version: "0.8.2", versionCode: 58, sha256: "a".repeat(64), sizeBytes: 10, cert: "b".repeat(64) };
+  assert.doesNotThrow(() => assertReannounceMatches(apk, now));
+  for (const [k, v] of [["versionCode", 59], ["sha256", "c".repeat(64)], ["sizeBytes", 11], ["cert", "d".repeat(64)], ["version", "0.8.3"]])
+    assert.throws(() => assertReannounceMatches(apk, { ...now, [k]: v }), /not the release already announced/, k);
+  const deb = { versionName: "0.8.4", versionCode: 804, sha256: "a".repeat(64), sizeBytes: 10 };
+  assert.doesNotThrow(() => assertReannounceMatches(deb, { channel: "charter-deb", version: "0.8.4", versionCode: 804, sha256: "a".repeat(64), sizeBytes: 10 }));
+  assert.throws(() => assertReannounceMatches(null, now), /committed manifest/);
 });

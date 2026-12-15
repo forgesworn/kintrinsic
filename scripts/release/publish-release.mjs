@@ -31,6 +31,14 @@
 // end to end, THEN publish it, THEN run the same Blossom + Nostr flow as
 // above.
 //
+//   node scripts/release/publish-release.mjs --reannounce ward-v0.6.13 \
+//     [--version-code N] [--cert <64hex>] [--notes "…"] [--dry-run]
+//   Re-sends the announcement of a release that is already published AND in
+//   the committed manifest (e.g. only one relay took it). Full verification
+//   again; the artifact must equal the manifest (name, code, hash, size,
+//   cert) or this refuses. Only Blossom and relays are touched; the manifest,
+//   apt repository and site are not.
+//
 //   node scripts/release/publish-release.mjs --from-draft ward-v0.6.13 \
 //     --version-code 44 [--cert <64hex>] [--notes "…"] [--dry-run] \
 //     [--resume] [--emit-url-file F] [--emit-urls-file F]
@@ -135,6 +143,7 @@ import {
   buildBlossomAuth,
   buildManifest,
   buildReleaseEvent,
+  assertReannounceMatches,
   assertSuppliedVersionCode,
   channelAndVersionFromTag,
   deriveVersionCode,
@@ -179,6 +188,11 @@ function readManifestVersionCode(path) {
   return typeof data.versionCode === "number" ? data.versionCode : null;
 }
 
+function readManifest(path) {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
 function parseArgs(argv) {
   const args = { notes: "" };
   for (let i = 0; i < argv.length; i++) {
@@ -186,6 +200,7 @@ function parseArgs(argv) {
     if (a === "--dry-run") args.dryRun = true;
     else if (a === "--resume") args.resume = true;
     else if (a === "--from-draft") args.fromDraft = argv[++i];
+    else if (a === "--reannounce") args.reannounce = argv[++i];
     else if (a === "--channel") args.channel = argv[++i];
     else if (a === "--artifact") args.artifact = argv[++i];
     else if (a === "--version") args.version = argv[++i];
@@ -195,6 +210,18 @@ function parseArgs(argv) {
     else if (a === "--emit-url-file") args.emitUrlFile = argv[++i];
     else if (a === "--emit-urls-file") args.emitUrlsFile = argv[++i];
     else throw new Error(`unknown argument: ${a}`);
+  }
+  if (args.reannounce) {
+    // Re-send the signed announcement of a release that is already published
+    // and already in the committed manifest (e.g. after only one relay took
+    // it). Everything is verified again, and the artifact must equal the
+    // manifest exactly; nothing but relays (and Blossom, if a mirror lapsed)
+    // is touched.
+    if (args.fromDraft || args.resume || args.channel || args.artifact || args.version)
+      throw new Error("--reannounce is exclusive with --from-draft/--resume/--channel/--artifact/--version");
+    if (Number.isNaN(args.versionCode)) throw new Error("--version-code must be a number");
+    args.fromDraft = args.reannounce;
+    return args;
   }
   if (args.fromDraft) {
     // --from-draft derives channel + version from the tag itself
@@ -619,8 +646,8 @@ async function announceRelease(
     banner([
       `ONLY ${accepted} RELAY ACCEPTED THE RELEASE EVENT.`,
       "Devices that cannot reach that relay will not hear about this release.",
-      "Re-run publish-release.mjs with the same arguments once they are up (the",
-      "GitHub step is idempotent; the new event simply replaces this one).",
+      "Once they are up, run: publish-release.mjs --reannounce <tag> (full",
+      "re-verification, relays only; the new event replaces this one).",
     ]);
   }
   console.log(`legacy url: ${legacyUrl}`);
@@ -655,6 +682,9 @@ async function runFromDraft(args, sk) {
   const manifestFile = MANIFEST_FILES[channel];
   const manifestPath = join(PUBLIC_DIR, manifestFile);
   const oldVersionCode = readManifestVersionCode(manifestPath);
+  const reannounce = Boolean(args.reannounce);
+  if (reannounce && !existsSync(manifestPath))
+    throw new Error(`--reannounce: no committed ${manifestFile}; this release was never announced`);
 
   // The forgot-to-bump guard runs BEFORE anything else — even before the
   // draft is looked at — so a stray re-run refuses with nothing published
@@ -682,14 +712,16 @@ async function runFromDraft(args, sk) {
     };
     console.log(JSON.stringify(preview, null, 2));
     console.log("--dry-run: No network calls made.");
-    if (args.versionCode !== undefined) assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+    if (args.versionCode !== undefined && !reannounce)
+      assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
     return;
   }
 
   // A supplied code is checked early (nothing downloaded yet); the real code
   // is read from the artifact below and checked again before anything is
   // published.
-  if (args.versionCode !== undefined) assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+  if (args.versionCode !== undefined && !reannounce)
+    assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
 
   const view = JSON.parse(
     ghOrThrow(["release", "view", tag, "--repo", repo, "--json", "isDraft,assets"], `gh release view ${tag}`),
@@ -700,7 +732,9 @@ async function runFromDraft(args, sk) {
   // re-verify everything from scratch below — a resume never skips
   // verification, only the publish step itself.
   const alreadyPublished = !view.isDraft;
-  if (alreadyPublished && !args.resume) {
+  if (reannounce && !alreadyPublished)
+    throw new Error(`--reannounce: ${tag} is still a draft, so it was never announced; use --from-draft`);
+  if (alreadyPublished && !args.resume && !reannounce) {
     throw new Error(
       `${tag} on ${repo} is already published (not a draft) — nothing to verify or publish. ` +
         "If you are resuming a previous --from-draft run that published the release but did not " +
@@ -799,7 +833,12 @@ async function runFromDraft(args, sk) {
       run: (cmd, cmdArgs) => execFileSync(cmd, cmdArgs, { encoding: "utf8" }),
     });
     assertSuppliedVersionCode(args.versionCode, versionCode);
-    assertVersionCodeBump(oldVersionCode, versionCode, { manifestPath });
+    if (reannounce) {
+      assertReannounceMatches(readManifest(manifestPath), { channel, version, versionCode, sha256, sizeBytes, cert });
+      console.log(`--reannounce: the verified artifact equals the committed ${manifestFile}`);
+    } else {
+      assertVersionCodeBump(oldVersionCode, versionCode, { manifestPath });
+    }
     console.log(`version code ok (read from the artifact): ${versionCode}`);
 
     // Everything above is verification only — nothing announced or touched
@@ -811,7 +850,7 @@ async function runFromDraft(args, sk) {
     // re-run with --resume, since the draft flip and the GitHub upload are
     // both done.
     if (alreadyPublished) {
-      console.log(`--resume: ${tag} is already published — skipping the publish step, continuing`);
+      console.log(`${reannounce ? "--reannounce" : "--resume"}: ${tag} is already published — skipping the publish step, continuing`);
     } else {
       console.log(`publishing the draft release ${tag}…`);
       ghOrThrow(["release", "edit", tag, "--repo", repo, "--draft=false"], `gh release edit ${tag}`);
@@ -835,6 +874,10 @@ async function runFromDraft(args, sk) {
       emitUrlFile: args.emitUrlFile,
       emitUrlsFile: args.emitUrlsFile,
     });
+    if (reannounce) {
+      console.log("--reannounce: announcement re-sent; manifest, apt repository and site left untouched");
+      return;
+    }
 
     // The site's download manifest — same fields/format publish-apk.sh,
     // publish-carrier-apk.sh and publish-deb.sh write via lib.sh's

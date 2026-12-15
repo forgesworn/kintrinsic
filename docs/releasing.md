@@ -120,6 +120,15 @@ refusal message names `--resume`. `--resume` still re-runs every
 verification step (sha256, attestation, ancestry, cert pin) in full; it
 only skips re-flipping the release to published.
 
+If the run finished but only one relay took the announcement, wait for the
+others and run `publish-release.mjs --reannounce <tag> [--dry-run]`. It is a
+separate mode for a release that is already published and in the committed
+manifest: it verifies everything again, requires the artifact to equal that
+manifest exactly (version, code, hash, size and, for an APK, cert), and then
+only re-sends the announcement (Blossom and relays). It never writes the
+manifest, the apt repository or the site, and it does not relax the strict
+version-code bump that ordinary releases need.
+
 ### The release cert pin (`RELEASE_CERT_SHA256`)
 
 `scripts/release/lib.sh` and `scripts/release/release-helpers.mjs` each
