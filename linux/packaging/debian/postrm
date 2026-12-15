@@ -32,6 +32,10 @@ case "$1" in
         ;;
     purge)
         remove_apt_source
+        # The menu launchers charterd wrote for approved programs: their
+        # programs go with /var/lib/charter below, so none may be left behind
+        # pointing at nothing. Never a launcher of anyone else's.
+        rm -f /usr/share/applications/charter-approved-*.desktop || true
         # Everything but any cron/at jobs still saved there (a failed undo at
         # removal): those are the family's own, so they survive a purge.
         if [ -d /var/lib/charter ]; then

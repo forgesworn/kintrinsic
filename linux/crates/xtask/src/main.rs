@@ -723,6 +723,32 @@ mod tests {
         );
     }
 
+    /// charter-setup's administrator check and cron/at guard, against a
+    /// fixture root (no root needed).
+    #[test]
+    fn charter_setup_admin_and_cron_helpers() {
+        run_shell_harness("packaging/setup/tests/admin-and-cron.sh");
+    }
+
+    /// prerm and postrm, run as copies over stubbed commands and temp dirs.
+    #[test]
+    fn prerm_and_postrm_scripts() {
+        run_shell_harness("packaging/setup/tests/prerm.sh");
+    }
+
+    fn run_shell_harness(rel: &str) {
+        let out = Command::new("bash")
+            .arg(workspace_root().join(rel))
+            .output()
+            .expect("run bash");
+        assert!(
+            out.status.success(),
+            "{rel}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn workspace_root_holds_packaging() {
         assert!(workspace_root().join("packaging").is_dir());

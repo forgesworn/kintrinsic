@@ -816,7 +816,7 @@ cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAG
 
 echo "==> charter state dirs"
 install -d -m 0755 /var/lib/charter
-install -d -m 0700 /var/lib/charter/approved
+install -d -m 0711 /var/lib/charter/approved
 
 echo "==> host config (/etc/charter/charterd.env)"
 # The daemon resolves the active display + X authority LIVE (kernel active VT

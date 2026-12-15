@@ -321,6 +321,10 @@ check "a crontab produces the note" has "$(cron_note_for kid)" "scheduled jobs"
 CRON_REPORT="  - kid added to /etc/cron.deny."
 check "no jobs, no note" is "$(cron_note_for kid)" ""
 
+# The approved-program store: traversable so each ward reaches their own
+# approved/<uid>/, never listable.
+check "approved/ is created 0711" grep -qx 'install -d -m 0711 /var/lib/charter/approved' "$HERE/../charter-setup"
+
 echo
 if [ "$fails" -ne 0 ]; then echo "$fails check(s) failed"; exit 1; fi
 echo "all checks passed"
