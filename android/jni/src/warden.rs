@@ -369,6 +369,12 @@ fn restore_ledger<T>(
     }
 }
 
+/// Whose the stored usage and extension ledgers are: `<guardian> <subject>
+/// <paired_at>`, so another family's are never restored.
+fn ledger_owner_path(base: &Path) -> PathBuf {
+    base.join("ledger-owner")
+}
+
 /// Where today's usage-access off-time is kept: `<day> <secs>`.
 fn usage_access_spent_path(base: &Path) -> PathBuf {
     base.join("usage-access-off")
@@ -663,6 +669,9 @@ pub struct Warden {
     /// When this spell of an unreadable ledger began (the first tick that
     /// needed a stand-in).
     ledger_unreadable_since: Option<i64>,
+    /// The stored ledgers have been checked against this pairing (see
+    /// [`LedgerOwner`]) since init or the last release.
+    ledger_bound: bool,
     ledger_tz: String,
     ledger_week_start: WeekStart,
     last_tick_unix: Option<i64>,
@@ -844,6 +853,7 @@ impl Warden {
             usage_stand_in: false,
             extension_stand_in: false,
             ledger_unreadable_since: None,
+            ledger_bound: false,
             ledger_tz: "UTC".into(),
             ledger_week_start: WeekStart::Mon,
             last_tick_unix: None,
@@ -1277,6 +1287,33 @@ impl Warden {
         self.usage_stand_in = false;
         self.extension_stand_in = false;
         self.ledger_unreadable_since = None;
+        // The ledgers on disk go with the pairing: the next family starts
+        // from nothing. The owner record goes last, and only once they are
+        // gone, so a ledger that would not delete is still refused later.
+        let mut gone = true;
+        if let Ok(dir) = std::fs::read_dir(&self.base) {
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ledger = ["usage.json", "extension.json"]
+                    .iter()
+                    .any(|f| name == *f || name.starts_with(&format!("{f}.")));
+                if ledger {
+                    if let Err(e) = std::fs::remove_file(entry.path()) {
+                        eprintln!(
+                            "charter: could not clear {name} on release ({:?})",
+                            e.kind()
+                        );
+                        gone = false;
+                    }
+                }
+            }
+        }
+        if gone {
+            let _ = std::fs::remove_file(ledger_owner_path(&self.base));
+        }
+        self.usage_written = None;
+        self.extension_written = None;
+        self.ledger_bound = false;
         self.last_tick_unix = None;
         self.ever_configured = false;
         self.ever_configured_saved = true;
@@ -4673,6 +4710,15 @@ impl Warden {
     /// reads but will not decode is damaged for good: it is copied aside first
     /// (and held if even that fails), then a fresh ledger starts.
     fn ensure_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) {
+        if (self.usage.is_none() || self.extension.is_none())
+            && !self.bind_ledgers(tz, week_start, now)
+        {
+            // Whose they are cannot be read: hold them unloaded, as for a
+            // ledger that will not read.
+            self.ledger_tz = tz.to_string();
+            self.ledger_week_start = week_start;
+            return;
+        }
         if self.usage.is_none() {
             let loaded = self.usage_store.load_snapshot();
             if let Some(restored) = restore_ledger(&self.base, "usage.json", loaded, now, |s| {
@@ -4805,9 +4851,12 @@ impl Warden {
         }
         let since = *self.ledger_unreadable_since.get_or_insert(now);
         if now - since >= LEDGER_MOVE_ASIDE_SECS {
+            let owner_unreadable = std::fs::read_to_string(ledger_owner_path(&self.base))
+                .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
             for (missing, file) in [
                 (self.usage.is_none(), "usage.json"),
                 (self.extension.is_none(), "extension.json"),
+                (owner_unreadable, "ledger-owner"),
             ] {
                 if !missing {
                     continue;
@@ -4835,6 +4884,61 @@ impl Warden {
         if self.extension.is_none() {
             self.extension = Some(ExtensionLedger::new(tz, now));
             self.extension_stand_in = true;
+        }
+        true
+    }
+
+    /// This pairing's [`LedgerOwner`] record.
+    fn ledger_owner(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.guardian
+                .map_or_else(|| "-".to_string(), |g| g.to_hex()),
+            self.subject.map_or_else(|| "-".to_string(), |s| s.to_hex()),
+            self.paired_at
+        )
+    }
+
+    /// Check the stored ledgers belong to this pairing before any is restored.
+    /// No record (an install from before they were bound) adopts them; another
+    /// pairing's are refused, and fresh ones start in their place (written
+    /// over on the next save). `false` when the record cannot be read.
+    fn bind_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) -> bool {
+        if self.ledger_bound {
+            return true;
+        }
+        let path = ledger_owner_path(&self.base);
+        let mine = self.ledger_owner();
+        let stored = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!(
+                    "charter: the ledger owner could not be read ({:?}); holding",
+                    e.kind()
+                );
+                return false;
+            }
+        };
+        if stored.is_some_and(|s| s.trim() != mine) {
+            eprintln!("charter: the stored ledgers belong to another pairing; starting afresh");
+            if self.usage.is_none() {
+                self.usage = Some(UsageLedger::new(tz, week_start, now));
+            }
+            if self.extension.is_none() {
+                self.extension = Some(ExtensionLedger::new(tz, now));
+            }
+            self.usage_written = None;
+            self.extension_written = None;
+        }
+        let tmp = path.with_extension("tmp");
+        match std::fs::write(&tmp, &mine).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => self.ledger_bound = true,
+            // Tried again on the next load; meanwhile these are this pairing's.
+            Err(e) => eprintln!(
+                "charter: could not record the ledger owner ({:?})",
+                e.kind()
+            ),
         }
         true
     }
@@ -11421,6 +11525,61 @@ mod parity_port_tests {
             assert_eq!(e.budget_extra_secs(late + 6 * 3600), 0);
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    /// The ledgers go with the pairing: a release clears them, another
+    /// pairing's are refused on restore, and an install from before they were
+    /// bound adopts its own.
+    #[test]
+    fn ledgers_are_bound_to_the_pairing() {
+        let budget = json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1});
+        let used = |w: &Warden, t: i64| w.usage.as_ref().unwrap().used_today(t);
+
+        // A release clears them; the next family starts from nothing.
+        let (mut w, subj, base, _) = paired("bound-release");
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        assert_eq!(used(&w, NOW + 300), 300);
+        w.apply_release(NOW as u64 + 301);
+        assert!(!base.join("usage.json").exists());
+        assert!(!base.join("ledger-owner").exists());
+        let next = TestGuardian::from_seed(0x77);
+        w.set_pairing(&next.pubkey().to_hex(), &subj).unwrap();
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w, NOW + 310), 0, "nothing carried over");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Another pairing's, left on disk, are refused on restore.
+        let (mut w, subj, base, guardian) = paired("bound-mismatch");
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        drop(w);
+        let stranger = TestGuardian::from_seed(0x78).pubkey().to_hex();
+        std::fs::write(base.join("ledger-owner"), format!("{stranger} {subj} 0")).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w2, NOW + 310), 0, "refused");
+        let owner = std::fs::read_to_string(base.join("ledger-owner")).unwrap();
+        assert!(owner.starts_with(&guardian.pubkey().to_hex()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // An upgrade with no owner record adopts its own.
+        let (mut w, subj, base, guardian) = paired("bound-upgrade");
+        put(&w, &subj, ClauseKind::Budget, budget);
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        drop(w);
+        std::fs::remove_file(base.join("ledger-owner")).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w2, NOW + 310), 300, "adopted, not wiped");
+        assert!(base.join("ledger-owner").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A ledger that will not read after a restart no longer leaves the phone
