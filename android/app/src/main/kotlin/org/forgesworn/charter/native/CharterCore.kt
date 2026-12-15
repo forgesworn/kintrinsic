@@ -782,12 +782,13 @@ object CharterCore {
     /**
      * The ward's lifeline: guardian numbers, whether to show the platform's
      * own emergency number, and the break-glass config (all v2, 2026-07-24).
-     * Fail-closed: anything unparseable yields no numbers and both features
-     * off.
+     * Numbers are fail-closed: anything unparseable yields none. The emergency
+     * number is the other way: only an explicit `false` hides it, so absent,
+     * unparseable or no clause at all still offers it.
      */
     data class LifelineView(
         val numbers: List<LifelineNumber> = emptyList(),
-        val emergencyServices: Boolean = false,
+        val emergencyServices: Boolean = true,
         /** Offer a torch on the shade — a locked phone is still a light. */
         val torch: Boolean = false,
         val breakGlass: BreakGlass? = null,
@@ -809,8 +810,21 @@ object CharterCore {
      * lifeline, because "can't call a guardian" is the one failure this
      * feature exists to prevent.
      */
-    fun lifelineView(): LifelineView {
-        val raw = jni().charterLifeline()
+    fun lifelineView(): LifelineView = parseLifelineView(jni().charterLifeline())
+
+    /** As [lifelineView], or null when the core answered with an error or the
+     *  call threw: a poll then keeps what the shade already shows. */
+    fun lifelineViewOrNull(): LifelineView? =
+        runCatching { lifelineIfRead(jni().charterLifeline()) }.getOrNull()
+
+    /** See [lifelineViewOrNull]; pure. */
+    fun lifelineIfRead(raw: String): LifelineView? {
+        val error = runCatching { org.json.JSONObject(raw).has("error") }.getOrDefault(false)
+        return if (error) null else parseLifelineView(raw)
+    }
+
+    /** See [lifelineView]; pure, so it can be tested without the core. */
+    fun parseLifelineView(raw: String): LifelineView {
         if (raw.isEmpty()) return LifelineView()
         return runCatching {
             if (raw.trimStart().startsWith("[")) {
@@ -826,7 +840,7 @@ object CharterCore {
                 }
                 LifelineView(
                     numbers = parseNumbers(o.optJSONArray("numbers")),
-                    emergencyServices = o.optBoolean("emergencyServices", false),
+                    emergencyServices = o.optBoolean("emergencyServices", true),
                     torch = o.optBoolean("torch", false),
                     breakGlass = bg?.takeIf { it.enabled && it.durationMinutes > 0 },
                 )

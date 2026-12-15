@@ -186,6 +186,11 @@ class LockActivity : Activity() {
      *  edge into unlocked, however the phone was unlocked. */
     @Volatile private var userWasUnlocked: Boolean? = null
 
+    /** The lifeline the current render was built from: [callPoll] repaints the
+     *  shade when the core's differs, so a number, the emergency button or the
+     *  emergency unlock the guardian changes reaches a shade already up. */
+    @Volatile private var renderedLifeline: CharterCore.LifelineView? = null
+
     /** The Wi-Fi and Bluetooth row of the current render, kept so [callPoll] can
      *  hide it the moment the while-locked restrictions stop being in force. */
     private var connectionsRow: android.view.View? = null
@@ -250,8 +255,11 @@ class LockActivity : Activity() {
             }.getOrDefault(true)
             val repaint = userWasUnlocked == false && userUnlocked
             userWasUnlocked = userUnlocked
-            if (repaint) {
-                Log.i(TAG, "storage unlocked: repainting the shade")
+            // The lifeline, every pass: a repaint rebuilds the call buttons and
+            // calls off a countdown whose number has changed or gone.
+            val lifelineChanged = lifelineRepaintWanted(renderedLifeline, CharterCore.lifelineViewOrNull())
+            if (repaint || lifelineChanged) {
+                Log.i(TAG, if (repaint) "storage unlocked: repainting the shade" else "lifeline changed: repainting the shade")
                 runOnUiThread { if (!isDestroyed && !isFinishing) render() }
             }
             runOnUiThread {
@@ -626,16 +634,12 @@ class LockActivity : Activity() {
      * digit string for this on the wire and never keep a country table.
      * `null` when the platform won't tell us (no permission / no telephony).
      */
-    private fun emergencyNumber(): String? = runCatching {
-        val tm = getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            tm.emergencyNumberList.values.flatten()
-                .firstOrNull { it.number.isNotEmpty() }
-                ?.number
-        } else {
-            null
-        }
-    }.getOrNull()
+    private fun emergencyNumber(): String = LifelineOffer.emergencyNumberOf(
+        runCatching {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
+            tm.emergencyNumberList.values.flatten().map { it.number }
+        }.getOrDefault(emptyList()),
+    )
 
     /**
      * The emergency dialler action (Intent.ACTION_DIAL_EMERGENCY, not in the
@@ -918,6 +922,7 @@ class LockActivity : Activity() {
             val paired = runCatching { CharterCore.pairingState().paired }.getOrDefault(false)
             val lifeline = runCatching { CharterCore.lifelineView() }
                 .getOrDefault(CharterCore.LifelineView())
+            renderedLifeline = lifeline
             val emergency = if (lifeline.emergencyServices) emergencyNumber() else null
             // Re-read this spell's ask from the core, so a rebuilt view tree
             // shows the real answer instead of a remembered "Asked!".
@@ -1716,6 +1721,16 @@ class LockActivity : Activity() {
         countdowns.keepOnly(callButtons.keys.toSet())
     }
 }
+
+/**
+ * Whether the shade must repaint for its lifeline: the core's ([current], null
+ * when it could not be read) differs from the one the shade was built from
+ * ([rendered], null before the first render). A failed read never repaints.
+ */
+internal fun lifelineRepaintWanted(
+    rendered: CharterCore.LifelineView?,
+    current: CharterCore.LifelineView?,
+): Boolean = rendered != null && current != null && rendered != current
 
 /**
  * What the break-glass line says once the core has answered ([res] null: the

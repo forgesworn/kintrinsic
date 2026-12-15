@@ -2069,9 +2069,10 @@ impl Warden {
             charter_proto::ClauseKind::Lifeline.store_key(),
         );
         // NUMBERS stay fail-closed — a body that doesn't validate must never
-        // render a garbage dial string. BREAK-GLASS does not: a device with no
-        // lifeline clause (or a broken one) still gets the escape hatch, or the
-        // ward has no way out when the device can't reach the relay. So an
+        // render a garbage dial string. BREAK-GLASS and the EMERGENCY-SERVICES
+        // button do not: a device with no lifeline clause (or a broken one)
+        // still gets the escape hatch and the platform's emergency number, or
+        // the ward has no way out when the device can't reach the relay. So an
         // absent/unusable clause yields a view with the safety net and nothing
         // else, rather than no view at all.
         let parsed = match &stored {
@@ -2083,7 +2084,7 @@ impl Warden {
         let Some(parsed) = parsed else {
             return serde_json::json!({
                 "numbers": [],
-                "emergencyServices": false,
+                "emergencyServices": true,
                 "torch": false,
                 "breakGlass": charter_proto::BreakGlassCfg::safety_net(),
             })
@@ -2096,7 +2097,9 @@ impl Warden {
         // mean no way to call a guardian — the one thing that must not break).
         serde_json::json!({
             "numbers": parsed.numbers,
-            "emergencyServices": parsed.emergency_services.unwrap_or(false),
+            // Absent means ON: only an explicit `false` hides the emergency
+            // number, so a family that never opened the lifeline still has one.
+            "emergencyServices": parsed.emergency_services.unwrap_or(true),
             "torch": parsed.torch.unwrap_or(false),
             // Absent means ON (see `BreakGlassCfg::safety_net`), so a guardian
             // who configured numbers but never thought about the escape hatch
@@ -5902,6 +5905,8 @@ mod tests {
         assert_eq!(none_yet["numbers"], serde_json::json!([]));
         assert_eq!(none_yet["breakGlass"]["enabled"], serde_json::json!(true));
         assert_eq!(none_yet["breakGlass"]["scope"], serde_json::json!("full"));
+        // …and the emergency number: only an explicit `false` hides it.
+        assert_eq!(none_yet["emergencyServices"], serde_json::json!(true));
 
         let ev = ClauseBuilder {
             kind: charter_proto::ClauseKind::Lifeline,
@@ -5921,8 +5926,9 @@ mod tests {
         let view: serde_json::Value = serde_json::from_str(&w.lifeline()).unwrap();
         assert_eq!(view["numbers"][0]["label"], "Mum");
         assert_eq!(view["numbers"][1]["number"], "07700 900456");
-        // v1 clause ⇒ v2 features OFF (fail-closed defaults).
-        assert_eq!(view["emergencyServices"], serde_json::json!(false));
+        // v1 clause ⇒ the emergency number is ON: only an explicit `false`
+        // hides it.
+        assert_eq!(view["emergencyServices"], serde_json::json!(true));
         // Absent in the clause = off, so a pre-torch family sees no button.
         assert_eq!(view["torch"], serde_json::json!(false));
         // …but break-glass absent = ON. A guardian who set numbers and never
@@ -5953,6 +5959,27 @@ mod tests {
         // A clause we refused to trust must not also cost the ward their way
         // out — that would make a malformed lifeline strictly worse than none.
         assert_eq!(broken["breakGlass"]["enabled"], serde_json::json!(true));
+        assert_eq!(broken["emergencyServices"], serde_json::json!(true));
+
+        // An explicit `false` is the one thing that hides the emergency number.
+        let ev3 = ClauseBuilder {
+            kind: charter_proto::ClauseKind::Lifeline,
+            issued_at: 3,
+            body: json!({}),
+            created_at: 3,
+            subject: None,
+        }
+        .subject(ward.pubkey())
+        .body(json!({"v": 1, "issuedAt": 3, "numbers": [
+            {"label": "Mum", "number": "07700 900123"}
+        ], "emergencyServices": false}))
+        .build(&guardian);
+        assert!(
+            w.ingest_clause(&serde_json::to_string(&ev3).unwrap(), 1_000)
+                .accepted
+        );
+        let off: serde_json::Value = serde_json::from_str(&w.lifeline()).unwrap();
+        assert_eq!(off["emergencyServices"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(&base);
     }
 
