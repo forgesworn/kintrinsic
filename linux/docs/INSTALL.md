@@ -385,6 +385,10 @@ sudo gpasswd -a kid shadow    # only if it was in shadow before setup
 sudo gpasswd -a kid libvirt   # only if it was in libvirt before setup
 sudo gpasswd -a kid kvm       # only if it was in kvm before setup
 sudo apt remove kintrinsic                       # remove Kintrinsic entirely
+# (removal also takes back the machine-wide Firefox / DNS restrictions
+#  Kintrinsic wrote, but only files that still carry its own marker; a
+#  policies.json you replaced yourself is left alone. To do it by hand:
+#  sudo charter-recovery --retract-web-policy, before removing the package.)
 ```
 
 ---
