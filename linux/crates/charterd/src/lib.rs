@@ -21,6 +21,7 @@ pub mod app_rules;
 pub mod apps_policy;
 pub mod atomic_file;
 pub mod audio_hold;
+pub mod clock_anchor;
 #[cfg(feature = "real")]
 pub mod dbus_service;
 pub mod dbus_surface;

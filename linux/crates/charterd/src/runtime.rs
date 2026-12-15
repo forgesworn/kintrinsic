@@ -2548,6 +2548,8 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // The suspended-time counter at the previous iteration: a jump means the
     // machine slept, so the local link retries at once on the new network.
     let mut last_suspended = sys.clock().suspended_secs();
+    // The wall clock against CLOCK_BOOTTIME, for spotting a stepped clock.
+    let mut clock_guard = crate::clock_anchor::ClockGuard::load(crate::clock_anchor::ANCHOR_PATH);
     // Tell systemd we are up before the first tick, so `WatchdogSec` starts
     // counting from a daemon that is actually looping.
     crate::watchdog::ping();
@@ -2615,8 +2617,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         }
         // N1: the usage ledgers may drop a far-future day key back only while
         // the kernel reports the clock NTP-synchronised. Read every tick: a
-        // read-only `adjtimex` is one cheap syscall.
-        multi.set_clock_trusted(sys.clock().wall_clock_synchronised());
+        // read-only `adjtimex` is one cheap syscall. Synchronised is not
+        // proof, though (a ward's own NTP server can step it): a forward step
+        // since boot beyond a few minutes keeps it untrusted.
+        let (clock_stepped, clock_line) = clock_guard.observe(now);
+        if let Some(line) = clock_line {
+            eprintln!("{line}");
+        }
+        multi.set_clock_trusted(sys.clock().wall_clock_synchronised() && !clock_stepped);
 
         // Who may be frozen/locked this tick: charter-managed CHILDREN only —
         // never the parent/admin/root/system (the lock-out-recovery guarantee).
