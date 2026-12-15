@@ -221,6 +221,7 @@ fn a_a_minecraft_jvm_under_a_live_launcher_is_swept_through_its_ancestor() {
             exe_uid: Some(1001),
             cmdline: argv.clone(),
             cgroup: None,
+            untampered: None,
         }),
         100 => Some(ProcId {
             ppid: 1,
@@ -228,6 +229,7 @@ fn a_a_minecraft_jvm_under_a_live_launcher_is_swept_through_its_ancestor() {
             exe_uid: Some(0),
             cmdline: vec!["/usr/bin/minecraft-launcher".into()],
             cgroup: None,
+            untampered: None,
         }),
         _ => None,
     };
@@ -255,6 +257,7 @@ fn red_an_only_these_time_closes_a_minecraft_jvm_whose_launcher_has_exited() {
             exe_uid: Some(1001),
             cmdline: argv.clone(),
             cgroup: None,
+            untampered: None,
         })
     };
     let hit = blocked.iter().any(|pkg| {

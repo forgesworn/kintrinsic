@@ -131,7 +131,8 @@ pub fn set_sinks_suspended(
 }
 
 /// Runs a command in its own process group and SIGKILLs the whole group at
-/// the deadline, so a hung `pactl` under `runuser` is never left behind.
+/// the deadline (before reaping it, so the group id is still ours), so a hung
+/// `pactl` under `runuser` is never left behind.
 pub struct BoundedRunner;
 
 impl Runner for BoundedRunner {
@@ -168,17 +169,17 @@ pub fn run_bounded(argv: &[String], deadline: Instant) -> Option<String> {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => break None,
+            _ => {
+                // Not reaped yet, so the group id cannot have been reused.
+                // SAFETY: signals our own child's process group.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                break None;
+            }
         }
     };
-    // Whatever is left of the group goes, done or not.
-    // SAFETY: signals our own child's process group.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-    if status.is_none() {
-        let _ = child.wait();
-    }
     if !status.is_some_and(|s| s.success()) {
         return None;
     }

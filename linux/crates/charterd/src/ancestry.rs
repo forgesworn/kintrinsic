@@ -40,6 +40,21 @@ pub struct ProcId {
     /// Chromium ancestor makes this process an educational window.
     pub cmdline: Vec<String>,
     pub cgroup: Option<String>,
+    /// For a known site-app runtime only: whether its environment and
+    /// executable mappings are untouched (see
+    /// [`crate::site_app::RuntimeEvidence`]). `None` for anything else.
+    pub untampered: Option<bool>,
+}
+
+impl ProcId {
+    /// The kernel-side evidence for [`crate::site_app::is_sanctioned`].
+    pub fn evidence(&self) -> crate::site_app::RuntimeEvidence<'_> {
+        crate::site_app::RuntimeEvidence {
+            exe: self.exe.as_deref(),
+            exe_uid: self.exe_uid,
+            untampered: self.untampered,
+        }
+    }
 }
 
 impl ProcId {
@@ -217,6 +232,40 @@ pub fn exe_owner_uid(pid: u32) -> Option<u32> {
         .map(|m| m.uid())
 }
 
+/// Whether `pid` runs untampered: no `LD_*` in its environment and every
+/// executable file mapping owned by root. Ownership is read through
+/// `map_files`, the kernel's own links, for the same reason as
+/// [`exe_owner_uid`]. `None` if anything cannot be read.
+#[cfg(feature = "real")]
+pub fn runtime_untampered(pid: u32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    if !crate::site_app::environ_is_clean(&environ) {
+        return Some(false);
+    }
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    for range in crate::site_app::exec_file_mappings(&maps) {
+        let uid = std::fs::metadata(format!("/proc/{pid}/map_files/{range}"))
+            .ok()?
+            .uid();
+        if uid != 0 {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// [`runtime_untampered`], read only for a process whose argv0 names a known
+/// site-app runtime (the only place it is consulted).
+#[cfg(feature = "real")]
+pub fn runtime_untampered_if_runtime(pid: u32, cmdline: &[String]) -> Option<bool> {
+    let argv0 = cmdline.first()?;
+    if !crate::site_app::KNOWN_RUNTIMES.contains(&argv0.as_str()) {
+        return None;
+    }
+    runtime_untampered(pid)
+}
+
 /// Read one process's identity off `/proc`. `None` when it has exited.
 #[cfg(feature = "real")]
 pub fn read_proc(pid: u32) -> Option<ProcId> {
@@ -242,12 +291,14 @@ pub fn read_proc(pid: u32) -> Option<ProcId> {
         })
         .unwrap_or_default();
     let cgroup = std::fs::read_to_string(format!("{dir}/cgroup")).ok();
+    let untampered = runtime_untampered_if_runtime(pid, &cmdline);
     Some(ProcId {
         ppid,
         exe,
         exe_uid,
         cmdline,
         cgroup,
+        untampered,
     })
 }
 
@@ -527,6 +578,7 @@ mod tests {
                         ppid: *ppid,
                         exe: Some((*exe).to_string()),
                         exe_uid: Some(0),
+                        untampered: Some(true),
                         cmdline: vec![],
                         cgroup: None,
                     },
@@ -638,6 +690,7 @@ mod tests {
                 ppid: 1, // parent is init — no launcher ancestor exists
                 exe: Some("/usr/lib/jvm/java-21-openjdk/bin/java".into()),
                 exe_uid: Some(0),
+                untampered: Some(true),
                 cmdline: vec![
                     "java".into(),
                     "-cp".into(),
@@ -670,6 +723,7 @@ mod tests {
                     ppid: 1,
                     exe: Some("/usr/lib/jvm/java-21-openjdk/bin/java".into()),
                     exe_uid: Some(0),
+                    untampered: Some(true),
                     cmdline: vec!["java".into(), "net.minecraft.client.main.Main".into()],
                     cgroup: None,
                 },
@@ -680,6 +734,7 @@ mod tests {
                     ppid: 100,
                     exe: Some("/usr/lib/jvm/java-21-openjdk/bin/helper".into()),
                     exe_uid: Some(0),
+                    untampered: Some(true),
                     cmdline: vec!["helper".into()],
                     cgroup: None,
                 },
@@ -705,6 +760,7 @@ mod tests {
                 ppid: 1,
                 exe: Some("/usr/bin/bwrap".into()),
                 exe_uid: Some(0),
+                untampered: Some(true),
                 cmdline: vec![],
                 cgroup: Some("0::/user.slice/app-flatpak-com.mojang.Minecraft-1.scope".into()),
             },
@@ -742,6 +798,7 @@ mod tests {
                     ppid: 1,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
+                    untampered: Some(true),
                     cmdline: browser_argv,
                     cgroup: None,
                 },
@@ -752,6 +809,7 @@ mod tests {
                     ppid: 100,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
+                    untampered: Some(true),
                     cmdline: vec![
                         "/usr/bin/chromium".into(),
                         "--type=renderer".into(),
@@ -767,6 +825,7 @@ mod tests {
                     ppid: 1,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
+                    untampered: Some(true),
                     cmdline: vec!["/usr/bin/chromium".into()],
                     cgroup: None,
                 },
@@ -777,7 +836,11 @@ mod tests {
         let lookup = move |pid: u32| map.get(&pid).cloned();
         let sanctioned = |pid| {
             has_ancestor_matching(pid, &lookup, |id| {
-                crate::site_app::is_sanctioned(&id.cmdline, id.exe_uid, std::slice::from_ref(&khan))
+                crate::site_app::is_sanctioned(
+                    &id.cmdline,
+                    id.evidence(),
+                    std::slice::from_ref(&khan),
+                )
             })
         };
 
@@ -815,6 +878,7 @@ mod tests {
                     // cmdline.
                     exe: Some("/home/kid/patched-chromium".into()),
                     exe_uid: Some(1002),
+                    untampered: Some(true),
                     cmdline: browser_argv,
                     cgroup: None,
                 },
@@ -825,6 +889,7 @@ mod tests {
                     ppid: 100,
                     exe: Some("/home/kid/patched-chromium".into()),
                     exe_uid: Some(1002),
+                    untampered: Some(true),
                     cmdline: vec![
                         "/usr/bin/chromium".into(),
                         "--type=renderer".into(),
@@ -839,7 +904,11 @@ mod tests {
         let lookup = move |pid: u32| map.get(&pid).cloned();
         let sanctioned = |pid| {
             has_ancestor_matching(pid, &lookup, |id| {
-                crate::site_app::is_sanctioned(&id.cmdline, id.exe_uid, std::slice::from_ref(&khan))
+                crate::site_app::is_sanctioned(
+                    &id.cmdline,
+                    id.evidence(),
+                    std::slice::from_ref(&khan),
+                )
             })
         };
 

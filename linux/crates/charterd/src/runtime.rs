@@ -1979,7 +1979,15 @@ fn terminate_blocked_processes(
         // front, so the two paths can never disagree.
         let sanctioned = sites.is_some_and(|apps| {
             // The browser process itself…
-            crate::site_app::is_sanctioned(&cmdline, exe_uid, apps)
+            crate::site_app::is_sanctioned(
+                &cmdline,
+                crate::site_app::RuntimeEvidence {
+                    exe: exe.as_deref(),
+                    exe_uid,
+                    untampered: crate::ancestry::runtime_untampered_if_runtime(pid, &cmdline),
+                },
+                apps,
+            )
                 // …or a renderer/GPU child of one. Their argv is Chromium's own
                 // business and bears no resemblance to a launch line, so the
                 // only way to ask "is this an educational window?" is to ask
@@ -1989,7 +1997,7 @@ fn terminate_blocked_processes(
                 || crate::ancestry::has_ancestor_matching(
                     pid,
                     crate::ancestry::read_proc,
-                    |id| crate::site_app::is_sanctioned(&id.cmdline, id.exe_uid, apps),
+                    |id| crate::site_app::is_sanctioned(&id.cmdline, id.evidence(), apps),
                 )
         });
 
@@ -5748,6 +5756,7 @@ mod inventory_budget_tests {
             exe_uid: Some(0),
             cgroup: None,
             pid: 0,
+            untampered: Some(true),
         };
 
         // Seed timed out ⇒ unknown ⇒ the arm fails CLOSED.
