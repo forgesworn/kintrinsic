@@ -285,10 +285,10 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
                 .iter()
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            // parentAllow unblocks; parentDeny adds (parentDeny beats parentAllow).
-            for d in &parent_allow {
-                block.remove(d);
-            }
+            // parentAllow unblocks, by suffix: a curator's block at or beneath
+            // a site the guardian allows is dropped (unless a deny is nearer).
+            // parentDeny adds, and beats parentAllow.
+            block.retain(|d| parent_verdict(&verdict, d) != Some(true));
             block.extend(parent_deny.iter().cloned());
             EffectiveWebPolicy {
                 posture: Some(Posture::Blocklist),

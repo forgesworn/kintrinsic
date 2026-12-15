@@ -80,16 +80,13 @@ pub fn render_firefox_policies(policy: &EffectiveWebPolicy) -> Value {
                     .flat_map(|d| host_patterns(d))
                     .collect();
                 // A guardian's allow beats a broader block (a curator's or
-                // their own deny), unless a deny lies beneath it, which an
-                // exception would override.
+                // their own deny). With a deny beneath it, only its bare host
+                // is excepted, since an exception would override that deny.
                 let exceptions: Vec<String> = policy
                     .allow_exceptions
                     .iter()
-                    .filter(|a| {
-                        policy.block_domains.iter().any(|b| host_matches(a, b))
-                            && !denied_beneath(policy, a)
-                    })
-                    .flat_map(|a| host_patterns(a))
+                    .filter(|a| policy.block_domains.iter().any(|b| host_matches(a, b)))
+                    .flat_map(|a| exception_patterns(policy, a))
                     .collect();
                 if exceptions.is_empty() {
                     json!({ "Block": block })
@@ -204,9 +201,12 @@ mod tests {
         let block = strings(&wf["Block"]);
         assert!(block.contains(&"*://*.example.com/*".to_string()));
         assert!(block.contains(&"*://bad.school.example.com/*".to_string()));
-        // A deny sits beneath school.example.com, so no exception for it:
-        // Firefox would let the exception win over that deny.
-        assert!(wf.get("Exceptions").is_none());
+        // A deny sits beneath school.example.com, so only its bare host is
+        // excepted: a subdomain exception would win over that deny.
+        assert_eq!(
+            strings(&wf["Exceptions"]),
+            vec!["*://school.example.com/*".to_string()]
+        );
 
         c.parent_deny = vec!["example.com".into()];
         let p = evaluate_content(&c, &[]);
