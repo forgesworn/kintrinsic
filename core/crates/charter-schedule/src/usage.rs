@@ -787,6 +787,12 @@ impl UsageLedger {
         if self.tz == tz && self.week_start == week_start {
             return;
         }
+        // Roll under the OLD tz and week start first, as the extension
+        // ledger does: re-keying stamps the keys with today, so counters from
+        // a day or week that has already ended (a snapshot restored after a
+        // restart) would otherwise be carried into today. Counters that are
+        // really today's survive the roll and are re-keyed below.
+        self.roll(now_unix);
         let parsed: Tz = tz.parse().unwrap_or(chrono_tz::UTC);
         let dt = local(now_unix, parsed);
         self.tz = tz.to_string();
@@ -809,6 +815,39 @@ mod tests {
     const TZ: &str = "Europe/London";
     // 2026-06-29 12:00 BST (a Monday).
     const NOON: i64 = 1_782_734_400;
+
+    #[test]
+    fn reconcile_rolls_a_past_day_before_rekeying() {
+        // Tuesday's 60 minutes, then the device is off until Wednesday, when
+        // the guardian has changed the week start.
+        let tuesday = NOON + 86_400;
+        let wednesday = tuesday + 86_400;
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, tuesday);
+        u.credit(tuesday, Activity::Active, 3600);
+        let mut restored = UsageLedger::from_snapshot(&u.snapshot()).unwrap();
+        restored.reconcile(TZ, WeekStart::Sun, wednesday);
+        assert_eq!(restored.used_today(wednesday), 0, "Tuesday is not today");
+        assert_eq!(
+            restored.used_week(wednesday),
+            3600,
+            "the week edit never refills the week"
+        );
+
+        // A timezone change the next day likewise starts the day clean.
+        let mut restored = UsageLedger::from_snapshot(&u.snapshot()).unwrap();
+        restored.reconcile("America/New_York", WeekStart::Mon, wednesday);
+        assert_eq!(restored.used_today(wednesday), 0);
+    }
+
+    #[test]
+    fn reconcile_on_the_same_day_keeps_todays_counters() {
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, NOON);
+        u.credit(NOON, Activity::Active, 1800);
+        u.reconcile(TZ, WeekStart::Sun, NOON + 60);
+        assert_eq!(u.used_today(NOON + 60), 1800);
+        u.reconcile("Europe/Paris", WeekStart::Sun, NOON + 120);
+        assert_eq!(u.used_today(NOON + 120), 1800);
+    }
 
     #[test]
     fn learning_credit_does_not_drain_screen() {
