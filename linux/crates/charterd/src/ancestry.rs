@@ -44,15 +44,22 @@ pub struct ProcId {
     /// executable mappings are untouched (see
     /// [`crate::site_app::RuntimeEvidence`]). `None` for anything else.
     pub untampered: Option<bool>,
+    /// Field 22 of `stat`: when it started, in clock ticks since boot.
+    pub start_time: Option<u64>,
 }
 
 impl ProcId {
-    /// The kernel-side evidence for [`crate::site_app::is_sanctioned`].
-    pub fn evidence(&self) -> crate::site_app::RuntimeEvidence<'_> {
+    /// The kernel-side evidence for [`crate::site_app::is_sanctioned`], for a
+    /// process of the ward whose home is `home`.
+    pub fn evidence_for<'a>(
+        &'a self,
+        home: Option<&'a str>,
+    ) -> crate::site_app::RuntimeEvidence<'a> {
         crate::site_app::RuntimeEvidence {
             exe: self.exe.as_deref(),
             exe_uid: self.exe_uid,
             untampered: self.untampered,
+            home,
         }
     }
 }
@@ -232,13 +239,17 @@ pub fn exe_owner_uid(pid: u32) -> Option<u32> {
         .map(|m| m.uid())
 }
 
-/// Whether `pid` runs untampered: no `LD_*` in its environment and every
-/// executable file mapping owned by root. Ownership is read through
+/// Whether `pid` runs untampered: nothing traces it, no `LD_*` in its
+/// environment and every executable file mapping owned by root. Ownership is read through
 /// `map_files`, the kernel's own links, for the same reason as
 /// [`exe_owner_uid`]. `None` if anything cannot be read.
 #[cfg(feature = "real")]
 pub fn runtime_untampered(pid: u32) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    if !crate::site_app::status_untraced(&status)? {
+        return Some(false);
+    }
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     if !crate::site_app::environ_is_clean(&environ) {
         return Some(false);
@@ -292,6 +303,7 @@ pub fn read_proc(pid: u32) -> Option<ProcId> {
         .unwrap_or_default();
     let cgroup = std::fs::read_to_string(format!("{dir}/cgroup")).ok();
     let untampered = runtime_untampered_if_runtime(pid, &cmdline);
+    let start_time = crate::proc_facts::parse_stat(&stat).map(|(_, t)| t);
     Some(ProcId {
         ppid,
         exe,
@@ -299,6 +311,7 @@ pub fn read_proc(pid: u32) -> Option<ProcId> {
         cmdline,
         cgroup,
         untampered,
+        start_time,
     })
 }
 
@@ -575,6 +588,7 @@ mod tests {
                 (
                     *pid,
                     ProcId {
+                        start_time: None,
                         ppid: *ppid,
                         exe: Some((*exe).to_string()),
                         exe_uid: Some(0),
@@ -687,6 +701,7 @@ mod tests {
         let map: BTreeMap<u32, ProcId> = [(
             300u32,
             ProcId {
+                start_time: None,
                 ppid: 1, // parent is init — no launcher ancestor exists
                 exe: Some("/usr/lib/jvm/java-21-openjdk/bin/java".into()),
                 exe_uid: Some(0),
@@ -720,6 +735,7 @@ mod tests {
             (
                 100u32,
                 ProcId {
+                    start_time: None,
                     ppid: 1,
                     exe: Some("/usr/lib/jvm/java-21-openjdk/bin/java".into()),
                     exe_uid: Some(0),
@@ -731,6 +747,7 @@ mod tests {
             (
                 200u32,
                 ProcId {
+                    start_time: None,
                     ppid: 100,
                     exe: Some("/usr/lib/jvm/java-21-openjdk/bin/helper".into()),
                     exe_uid: Some(0),
@@ -757,6 +774,7 @@ mod tests {
         let map: BTreeMap<u32, ProcId> = [(
             300u32,
             ProcId {
+                start_time: None,
                 ppid: 1,
                 exe: Some("/usr/bin/bwrap".into()),
                 exe_uid: Some(0),
@@ -795,6 +813,7 @@ mod tests {
             (
                 100u32,
                 ProcId {
+                    start_time: None,
                     ppid: 1,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
@@ -806,6 +825,7 @@ mod tests {
             (
                 200u32,
                 ProcId {
+                    start_time: None,
                     ppid: 100,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
@@ -822,6 +842,7 @@ mod tests {
             (
                 300u32,
                 ProcId {
+                    start_time: None,
                     ppid: 1,
                     exe: Some("/usr/bin/chromium".into()),
                     exe_uid: Some(0),
@@ -838,7 +859,7 @@ mod tests {
             has_ancestor_matching(pid, &lookup, |id| {
                 crate::site_app::is_sanctioned(
                     &id.cmdline,
-                    id.evidence(),
+                    id.evidence_for(crate::site_app::genuine_for(&id.cmdline).home),
                     std::slice::from_ref(&khan),
                 )
             })
@@ -872,6 +893,7 @@ mod tests {
             (
                 100u32,
                 ProcId {
+                    start_time: None,
                     ppid: 1,
                     // Ward-owned binary wearing the runtime's argv0 — the
                     // `exec -a` forgery, exactly reproducing the sanctioned
@@ -886,6 +908,7 @@ mod tests {
             (
                 200u32,
                 ProcId {
+                    start_time: None,
                     ppid: 100,
                     exe: Some("/home/kid/patched-chromium".into()),
                     exe_uid: Some(1002),
@@ -906,7 +929,7 @@ mod tests {
             has_ancestor_matching(pid, &lookup, |id| {
                 crate::site_app::is_sanctioned(
                     &id.cmdline,
-                    id.evidence(),
+                    id.evidence_for(crate::site_app::genuine_for(&id.cmdline).home),
                     std::slice::from_ref(&khan),
                 )
             })

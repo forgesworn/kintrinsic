@@ -216,6 +216,7 @@ fn a_a_minecraft_jvm_under_a_live_launcher_is_swept_through_its_ancestor() {
     let (exe, argv) = jvm();
     let lookup = |pid: u32| match pid {
         200 => Some(ProcId {
+            start_time: None,
             ppid: 100,
             exe: Some(exe.clone()),
             exe_uid: Some(1001),
@@ -224,6 +225,7 @@ fn a_a_minecraft_jvm_under_a_live_launcher_is_swept_through_its_ancestor() {
             untampered: None,
         }),
         100 => Some(ProcId {
+            start_time: None,
             ppid: 1,
             exe: Some("/opt/minecraft-launcher/minecraft-launcher".into()),
             exe_uid: Some(0),
@@ -252,6 +254,7 @@ fn red_an_only_these_time_closes_a_minecraft_jvm_whose_launcher_has_exited() {
     let joined = argv.join(" ");
     let lookup = |pid: u32| {
         (pid == 200).then(|| ProcId {
+            start_time: None,
             ppid: 1,
             exe: Some(exe.clone()),
             exe_uid: Some(1001),

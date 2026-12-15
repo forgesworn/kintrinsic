@@ -308,6 +308,9 @@ pub struct FocusedProcess {
     /// No `LD_*` in its environment and every executable mapping root-owned;
     /// `None` when unreadable. Free time on a root-owned binary needs it.
     pub untampered: Option<bool>,
+    /// The home of the account it runs as (the real uid's, from passwd): a
+    /// site app's profile must be under it.
+    pub home: Option<String>,
 }
 
 /// Pure matcher: which bucket does this focused process credit, given the
@@ -361,6 +364,7 @@ pub fn classify(
         exe: p.exe.as_deref(),
         exe_uid: p.exe_uid,
         untampered: p.untampered,
+        home: p.home.as_deref(),
     };
     if let Some(id) = crate::site_app::sanctioned_app_id(&p.cmdline, ev, apps) {
         let free = apps
@@ -729,6 +733,13 @@ fn focused_process(pid: u32) -> Option<FocusedProcess> {
     // Free time on a root-owned binary also needs it untouched: a preloaded
     // library would be the ward's code running under the learning app's name.
     let untampered = crate::ancestry::runtime_untampered(pid);
+    let home = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|st| crate::proc_facts::parse_uids(&st))
+        .and_then(|[real, _, _]| {
+            let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+            crate::device_limits::home_for_uid(&passwd, real)
+        });
     Some(FocusedProcess {
         cmdline,
         exe,
@@ -736,6 +747,7 @@ fn focused_process(pid: u32) -> Option<FocusedProcess> {
         cgroup,
         pid,
         untampered,
+        home,
     })
 }
 
@@ -1454,6 +1466,7 @@ mod tests {
         };
         let procs = vec![
             FocusedProcess {
+                home: None,
                 cmdline: vec!["/usr/games/supertux2".into()],
                 exe: Some("/usr/games/supertux2".into()),
                 exe_uid: Some(0),
@@ -1462,6 +1475,7 @@ mod tests {
                 pid: 10,
             },
             FocusedProcess {
+                home: None,
                 cmdline: vec!["/usr/games/wesnoth".into()],
                 exe: Some("/usr/games/wesnoth".into()),
                 exe_uid: Some(0),
@@ -1505,6 +1519,7 @@ mod tests {
         let youtube = costing_site("youtube");
         let procs = vec![
             FocusedProcess {
+                home: None,
                 cmdline: vec!["/usr/games/supertux2".into()],
                 exe: Some("/usr/games/supertux2".into()),
                 exe_uid: Some(0),
@@ -1540,6 +1555,7 @@ mod tests {
         };
         // A text editor and a file manager: open, on screen, costing nothing.
         let procs = vec![FocusedProcess {
+            home: None,
             cmdline: vec!["/usr/bin/xed".into()],
             exe: Some("/usr/bin/xed".into()),
             exe_uid: Some(0),
@@ -1573,6 +1589,7 @@ mod tests {
     /// A `/proc` that knows exactly one thing: pid 10 is the game.
     fn fake_proc(pid: u32) -> Option<FocusedProcess> {
         (pid == 10).then(|| FocusedProcess {
+            home: None,
             cmdline: vec!["/usr/games/supertux2".into()],
             exe: Some("/usr/games/supertux2".into()),
             exe_uid: Some(0),
@@ -1724,6 +1741,7 @@ mod tests {
 
     fn proc_of(cmdline: &[&str], exe: Option<&str>, exe_uid: Option<u32>) -> FocusedProcess {
         FocusedProcess {
+            home: None,
             cmdline: cmdline.iter().map(|s| s.to_string()).collect(),
             exe: exe.map(String::from),
             exe_uid,
@@ -1835,6 +1853,8 @@ mod tests {
     /// of a sanctioned window and both the meter and the sweep read it.
     fn launched(app: &LearningApp) -> FocusedProcess {
         let argv = crate::site_app::sanctioned_argv("/usr/bin/chromium", app, "/home/robin");
+        // The home the profile flag names.
+        let home = crate::site_app::genuine_for(&argv).home.map(str::to_string);
         FocusedProcess {
             cmdline: argv,
             exe: Some("/usr/bin/chromium".into()),
@@ -1842,6 +1862,7 @@ mod tests {
             untampered: Some(true),
             cgroup: None,
             pid: 0,
+            home,
         }
     }
 
@@ -2009,20 +2030,24 @@ mod tests {
     }
 
     /// Reproducing the sanctioned command line by hand is FINE — it yields the
-    /// same sandbox. The pin is the boundary; the class marker is only the
-    /// meter. This is deliberate, not an oversight.
+    /// same sandbox. But only with the app's own profile: a retyped line with
+    /// a profile of the ward's choosing is charged.
     #[test]
-    fn a_hand_typed_but_identical_launch_is_still_learning() {
+    fn a_hand_typed_launch_is_learning_only_with_the_apps_own_profile() {
         let khan = site("khan-academy");
-        let mut p = launched(&khan);
-        // Same flags, different profile path (a ward retyping the Exec line).
+        let p = launched(&khan);
+        assert_eq!(
+            classify(&p, std::slice::from_ref(&khan), Some(&none())),
+            Bucket::Learning
+        );
+        let mut p = p;
         let i = p
             .cmdline
             .iter()
             .position(|t| t.starts_with("--user-data-dir="))
             .unwrap();
         p.cmdline[i] = "--user-data-dir=/tmp/mine".into();
-        assert_eq!(classify(&p, &[khan], Some(&none())), Bucket::Learning);
+        assert_eq!(classify(&p, &[khan], Some(&none())), Bucket::Screen);
     }
 
     #[test]
@@ -2372,6 +2397,7 @@ mod tests {
         let tree = |pid: u32| {
             if pid == 300 {
                 Some(crate::ancestry::ProcId {
+                    start_time: None,
                     ppid: 100,
                     exe: Some("/home/kid/.local/bin/prismlauncher".into()),
                     exe_uid: Some(1002),
@@ -2384,6 +2410,7 @@ mod tests {
             }
         };
         let jvm_child = FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: Some("/home/kid/.local/share/PrismLauncher/java/bin/java".into()),
             exe_uid: Some(1002),
@@ -2507,6 +2534,7 @@ mod tests {
         let tree = |pid: u32| {
             if pid == 300 {
                 Some(crate::ancestry::ProcId {
+                    start_time: None,
                     ppid: 100,
                     exe: Some("/home/kid/.local/bin/prismlauncher".into()),
                     exe_uid: Some(1002),
@@ -2519,6 +2547,7 @@ mod tests {
             }
         };
         let child = FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: Some("/home/kid/.local/share/PrismLauncher/java/bin/java".into()),
             exe_uid: Some(1002),
@@ -2538,6 +2567,7 @@ mod tests {
     #[test]
     fn a_forged_argv0_does_not_suppress() {
         let p = FocusedProcess {
+            home: None,
             cmdline: vec!["/usr/bin/gcompris-qt".into()],
             exe: Some("/home/kid/.local/bin/evil".into()),
             exe_uid: Some(1002),
@@ -2567,6 +2597,7 @@ mod tests {
     #[test]
     fn a_hand_made_flatpak_scope_does_not_suppress() {
         let p = FocusedProcess {
+            home: None,
             cmdline: vec!["/home/kid/.local/bin/evil".into()],
             exe: Some("/home/kid/.local/bin/evil".into()),
             exe_uid: Some(1002),
@@ -2615,6 +2646,7 @@ mod tests {
     fn a_forged_ancestor_identity_does_not_suppress_either() {
         let tree = |pid: u32| {
             (pid == 300).then(|| crate::ancestry::ProcId {
+                start_time: None,
                 ppid: 100,
                 exe: Some("/home/kid/.local/bin/parent".into()),
                 exe_uid: Some(1002),
@@ -2628,6 +2660,7 @@ mod tests {
             })
         };
         let child = FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: Some("/home/kid/.local/bin/evil".into()),
             exe_uid: Some(1002),
@@ -2673,6 +2706,7 @@ mod tests {
     fn a_root_owned_forged_ancestor_does_not_launder_a_ward_binary() {
         let tree = |pid: u32| {
             (pid == 300).then(|| crate::ancestry::ProcId {
+                start_time: None,
                 ppid: 100,
                 exe: Some("/bin/bash".into()),
                 exe_uid: Some(0), // ROOT-owned — the part round 3 trusted
@@ -2686,6 +2720,7 @@ mod tests {
             })
         };
         let child = FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: Some("/home/kid/.local/bin/evil".into()),
             exe_uid: Some(1002),
@@ -3038,6 +3073,7 @@ mod bucket_attribution_tests {
 
     fn proc_with(exe: Option<&str>, cgroup: Option<&str>) -> FocusedProcess {
         FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: exe.map(str::to_string),
             exe_uid: Some(0),
@@ -3108,6 +3144,7 @@ mod bucket_attribution_tests {
 
     fn minecraft_jvm() -> FocusedProcess {
         FocusedProcess {
+            home: None,
             cmdline: vec![
                 "java".into(),
                 "-cp".into(),
@@ -3187,6 +3224,7 @@ mod launcher_attribution_tests {
             .into_iter()
             .collect();
             rows.get(&pid).map(|(ppid, exe)| ProcId {
+                start_time: None,
                 ppid: *ppid,
                 exe: Some((*exe).to_string()),
                 exe_uid: Some(0),
@@ -3199,6 +3237,7 @@ mod launcher_attribution_tests {
 
     fn focused(pid: u32, exe: &str) -> FocusedProcess {
         FocusedProcess {
+            home: None,
             cmdline: vec![],
             exe: Some(exe.into()),
             exe_uid: Some(0),

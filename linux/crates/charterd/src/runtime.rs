@@ -1967,6 +1967,21 @@ where
 /// runtime is Chrome and who also block Chrome must not thereby kill their
 /// educational windows — that would be the original problem in a new hat.
 #[allow(clippy::type_complexity)]
+/// When this daemon started, in clock ticks since boot (0 if unreadable,
+/// which spares no older window).
+fn daemon_start_time() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| start_time_of(std::process::id()).unwrap_or(0))
+}
+
+/// A process's start time (field 22 of `stat`).
+fn start_time_of(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| crate::proc_facts::parse_stat(&s))
+        .map(|(_, t)| t)
+}
+
 fn terminate_blocked_processes(
     blocked_by_uid: &std::collections::BTreeMap<u32, Vec<String>>,
     site_apps_by_uid: &std::collections::BTreeMap<u32, Vec<charter_proto::LearningApp>>,
@@ -1980,6 +1995,8 @@ fn terminate_blocked_processes(
         Ok(e) => e,
         Err(_) => return acted,
     };
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let daemon_started = daemon_start_time();
     for entry in entries.flatten() {
         // Only numeric /proc entries are pids.
         let pid: u32 = match entry.file_name().to_str().and_then(|n| n.parse().ok()) {
@@ -2029,28 +2046,40 @@ fn terminate_blocked_processes(
         // A sanctioned educational window is spared BOTH the implied lockdown
         // and any explicit rule naming the runtime binary — decided once, up
         // front, so the two paths can never disagree.
+        let home = crate::device_limits::home_for_uid(&passwd, uid);
+        let home = home.as_deref();
         let sanctioned = sites.is_some_and(|apps| {
+            let ev = crate::site_app::RuntimeEvidence {
+                exe: exe.as_deref(),
+                exe_uid,
+                untampered: crate::ancestry::runtime_untampered_if_runtime(pid, &cmdline),
+                home,
+            };
+            // A window from a launcher older than this daemon is spared until
+            // it is closed (never free time); one started since is not.
+            let spared = |cmdline: &[String],
+                          ev: crate::site_app::RuntimeEvidence<'_>,
+                          started: Option<u64>| {
+                crate::site_app::is_sanctioned(cmdline, ev, apps)
+                    || (started.is_some_and(|t| t <= daemon_started)
+                        && crate::site_app::legacy_app_id(cmdline, ev, apps).is_some())
+            };
             // The browser process itself…
-            crate::site_app::is_sanctioned(
-                &cmdline,
-                crate::site_app::RuntimeEvidence {
-                    exe: exe.as_deref(),
-                    exe_uid,
-                    untampered: crate::ancestry::runtime_untampered_if_runtime(pid, &cmdline),
-                },
-                apps,
-            )
+            spared(&cmdline, ev, start_time_of(pid))
                 // …or a renderer/GPU child of one. Their argv is Chromium's own
                 // business and bears no resemblance to a launch line, so the
                 // only way to ask "is this an educational window?" is to ask
                 // whether an ancestor is — using THAT ancestor's own exe_uid,
                 // never this process's, so a renderer under a forged browser
-                // does not inherit a sanction its own parent never earned.
-                || crate::ancestry::has_ancestor_matching(
-                    pid,
-                    crate::ancestry::read_proc,
-                    |id| crate::site_app::is_sanctioned(&id.cmdline, id.evidence(), apps),
-                )
+                // does not inherit a sanction its own parent never earned. Only
+                // the runtime's own real binary shares it: anything else the
+                // window opens (a link handler's program) is an ordinary app.
+                || (crate::site_app::is_real_runtime_binary(exe.as_deref(), exe_uid)
+                    && crate::ancestry::has_ancestor_matching(
+                        pid,
+                        crate::ancestry::read_proc,
+                        |id| spared(&id.cmdline, id.evidence_for(home), id.start_time),
+                    ))
         });
 
         // Which blocked identity, if any, this process is an instance of.
@@ -5931,6 +5960,7 @@ mod inventory_budget_tests {
         // The impostor: a genuine, root-owned bwrap running the governed app
         // id — indistinguishable from a system flatpak by the process alone.
         let impostor = crate::focus::FocusedProcess {
+            home: None,
             cmdline: vec!["/usr/bin/bwrap".into(), "org.kde.gcompris".into()],
             exe: Some("/usr/bin/bwrap".into()),
             exe_uid: Some(0),
