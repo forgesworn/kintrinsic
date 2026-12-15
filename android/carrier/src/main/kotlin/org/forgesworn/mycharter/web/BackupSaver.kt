@@ -20,8 +20,13 @@ class BackupSaver<U>(
     /** Writes the bytes to the picked document, throwing on any failure. */
     private val write: (doc: U, bytes: ByteArray) -> Unit,
     /** Deletes a document picked for a save that is no longer held, so no
-     *  empty "backup" file is left behind. */
+     *  empty "backup" file is left behind. Only ever called for a document
+     *  [size] says is empty. */
     private val discard: (doc: U) -> Unit = {},
+    /** The document's size in bytes, or null when it cannot be told. The
+     *  guardian may have picked an existing backup to overwrite, so anything
+     *  not known to be empty is left alone. */
+    private val size: (doc: U) -> Long? = { null },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private var pending: ByteArray? = null
@@ -52,9 +57,13 @@ class BackupSaver<U>(
         expireStalePick()
         val bytes = pending
         if (bytes == null) {
-            // Nothing held (a restart, or a pick that already timed out): the
-            // picker has created an empty file, which must not pass for a backup.
-            if (doc != null) runCatching { discard(doc) }
+            // Nothing held (a restart, or a pick that already timed out). An
+            // empty file the picker created must not pass for a backup; a
+            // document with anything in it may be an earlier backup, and stays.
+            // Nothing was saved, and the state says so rather than keeping an
+            // earlier outcome.
+            if (doc != null) discardIfEmpty(doc)
+            finish("failed", "Nothing was saved: the backup was no longer held when the file was picked. Save it again.")
             return
         }
         if (doc == null) {
@@ -65,9 +74,13 @@ class BackupSaver<U>(
             write(doc, bytes)
             finish("saved", null)
         } catch (_: Throwable) {
-            runCatching { discard(doc) }
+            discardIfEmpty(doc)
             finish("failed", "Couldn't write the file.")
         }
+    }
+
+    private fun discardIfEmpty(doc: U) {
+        if (runCatching { size(doc) }.getOrNull() == 0L) runCatching { discard(doc) }
     }
 
     /** `{"phase":"idle|picking|saved|cancelled|failed","error":string|null}` */
