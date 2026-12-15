@@ -302,6 +302,8 @@ pub fn update_health(rec: Option<&AttemptRecord>, installed: u64) -> Option<Upda
         attempts: r.attempts,
         since_unix: r.since_unix,
         last_error: r.last_error.clone(),
+        terminal: None,
+        retry_at_unix: None,
     })
 }
 
