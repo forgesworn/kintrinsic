@@ -5584,7 +5584,7 @@ fn audit_str(k: AuditKind) -> String {
 
 /// Wrap a rendered plan with a short content-hash revision so Kotlin can apply
 /// it idempotently (only re-program the VpnService when the plan changes).
-fn wrap_plan(plan: &charter_webpolicy::DnsFilterPlan) -> String {
+pub(crate) fn wrap_plan(plan: &charter_webpolicy::DnsFilterPlan) -> String {
     let plan_json = serde_json::to_string(plan).unwrap_or_default();
     let digest = charter_crypto::sha256(plan_json.as_bytes());
     let revision = digest[..4]

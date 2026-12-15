@@ -1,0 +1,58 @@
+{
+  "vectors": [
+    {
+      "hosts": {
+        "chat.example.com": false,
+        "eu.chat.example.com": false,
+        "example.com": true,
+        "mail.example.com": true,
+        "other.example": false
+      },
+      "name": "allowlist_deny_beats_a_broader_allow_by_suffix",
+      "plan": "{\"revision\":\"6eb57364\",\"plan\":{\"mode\":\"allowlist\",\"allowDomains\":[\"example.com\"],\"blockDomains\":[\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[\"example.com\"],\"parentDeny\":[\"chat.example.com\"],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    },
+    {
+      "hosts": {
+        "chat.example.com": false,
+        "eu.chat.example.com": false,
+        "example.com": true,
+        "notchat.example.com": true
+      },
+      "name": "blocklist_deny_beats_a_broader_allow_by_suffix",
+      "plan": "{\"revision\":\"d5fe1e3c\",\"plan\":{\"mode\":\"blocklist\",\"allowDomains\":[],\"blockDomains\":[\"chat.example.com\",\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[\"example.com\"],\"parentDeny\":[\"chat.example.com\"],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    },
+    {
+      "hosts": {
+        "example.com": false,
+        "games.school.example.com": false,
+        "mail.example.com": false,
+        "maths.school.example.com": true,
+        "school.example.com": true
+      },
+      "name": "narrower_allow_beats_a_broader_deny",
+      "plan": "{\"revision\":\"d871e408\",\"plan\":{\"mode\":\"blocklist\",\"allowDomains\":[],\"blockDomains\":[\"example.com\",\"games.school.example.com\",\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[\"school.example.com\"],\"parentDeny\":[\"example.com\",\"games.school.example.com\"],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    },
+    {
+      "hosts": {
+        "example.com": false,
+        "sub.example.com": false
+      },
+      "name": "deny_wins_a_tie_with_allow",
+      "plan": "{\"revision\":\"e55126cd\",\"plan\":{\"mode\":\"allowlist\",\"allowDomains\":[],\"blockDomains\":[\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[],\"parentDeny\":[\"example.com\"],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    },
+    {
+      "hosts": {
+        "kids.example.com": false
+      },
+      "name": "parent_deny_beats_a_curators_narrower_allow",
+      "plan": "{\"revision\":\"e55126cd\",\"plan\":{\"mode\":\"allowlist\",\"allowDomains\":[],\"blockDomains\":[\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[],\"parentDeny\":[\"example.com\"],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    },
+    {
+      "hosts": {
+        "bad.example.com": true
+      },
+      "name": "parent_allow_beats_a_curators_narrower_block",
+      "plan": "{\"revision\":\"89da28ba\",\"plan\":{\"mode\":\"blocklist\",\"allowDomains\":[],\"blockDomains\":[\"use-application-dns.net\"],\"blockCategories\":[],\"allowExceptions\":[\"example.com\"],\"parentDeny\":[],\"safeSearch\":true,\"youtubeRestrict\":\"off\",\"rewrites\":[{\"host\":\"www.google.com\",\"answer\":\"forcesafesearch.google.com\"},{\"host\":\"www.bing.com\",\"answer\":\"strict.bing.com\"},{\"host\":\"duckduckgo.com\",\"answer\":\"safe.duckduckgo.com\"}]}}"
+    }
+  ]
+}

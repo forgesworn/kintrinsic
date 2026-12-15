@@ -17,7 +17,10 @@ sealed class DnsDecision {
  *   1. rewrite (forced SafeSearch / YouTube) — even in locked/allowlist modes a
  *      rewrite target is a controlled host, so honoring it first is safe and
  *      keeps search working under a tight policy;
- *   2. explicit exception (parent-allow) — overrides a block;
+ *   2. the guardian's own lists: the longest suffix match among parent-deny
+ *      and parent-allow decides, and a deny wins a tie (the shared
+ *      `parent_verdict` rule), so a denied subdomain of an allowed site is
+ *      blocked and an allowed subdomain of a denied one passes;
  *   3. mode: locked ⇒ block; allowlist ⇒ pass only allow-listed (+subdomains);
  *      blocklist ⇒ block listed (+subdomains); unrestricted ⇒ pass.
  * Any unrecognized mode fails CLOSED (block) — future-proofing against version
@@ -41,7 +44,11 @@ class DnsResolver(private val plan: DnsPlan) {
     fun decide(q: DnsQuestion): DnsDecision {
         val name = q.name.lowercase()
         rewrites[name]?.let { return DnsDecision.Rewrite(it) }
-        if (matches(name, plan.allowExceptions)) return DnsDecision.PassThrough
+        when (parentVerdict(name)) {
+            true -> return DnsDecision.PassThrough
+            false -> return DnsDecision.Block
+            null -> {}
+        }
         if (guardsBypass && matches(name, DOH_ENDPOINTS)) return DnsDecision.Block
         return when (plan.mode) {
             "locked" -> DnsDecision.Block
@@ -51,6 +58,27 @@ class DnsResolver(private val plan: DnsPlan) {
             else -> DnsDecision.Block // unknown mode -> fail closed (version skew)
         }
     }
+
+    /** The guardian's answer for `name`: false when a parent-deny entry is
+     *  the longest match (a tie goes to the deny), true when a strictly
+     *  longer parent-allow entry matches, null when neither list does. */
+    private fun parentVerdict(name: String): Boolean? {
+        val deny = longestMatch(name, plan.parentDeny)
+        val allow = longestMatch(name, plan.allowExceptions)
+        return when {
+            deny != null && allow != null -> allow > deny
+            deny != null -> false
+            allow != null -> true
+            else -> null
+        }
+    }
+
+    /** Length of the longest entry in `set` that `name` equals or is a
+     *  subdomain of, or null when none is. */
+    private fun longestMatch(name: String, set: List<String>): Int? =
+        set.map { it.lowercase() }
+            .filter { name == it || name.endsWith(".$it") }
+            .maxOfOrNull { it.length }
 
     /** True if `name` equals or is a subdomain of any entry in `set`. */
     private fun matches(name: String, set: List<String>): Boolean =

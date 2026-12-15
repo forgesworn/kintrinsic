@@ -614,11 +614,19 @@ object CharterCore {
         val safeSearch: Boolean,
         val youtubeRestrict: String,
         val rewrites: List<DnsRewrite>,
+        /** The guardian's denies, weighed against [allowExceptions] by the
+         *  longest suffix match; a deny wins a tie. Default empty: a plan
+         *  built here without it denies nothing extra. */
+        val parentDeny: List<String> = emptyList(),
     )
 
     /** Parse the current DNS plan; null when not paired (blank) or malformed. */
-    fun dnsPlan(nowUnix: Long = System.currentTimeMillis() / 1000): DnsPlan? {
-        val raw = jni().charterDnsPlan(nowUnix)
+    fun dnsPlan(nowUnix: Long = System.currentTimeMillis() / 1000): DnsPlan? =
+        parseDnsPlan(jni().charterDnsPlan(nowUnix))
+
+    /** Parse a `{"revision":…,"plan":{…}}` DNS plan; null when blank, a
+     *  locked plan when malformed. */
+    fun parseDnsPlan(raw: String): DnsPlan? {
         if (raw.isBlank()) return null
         return try {
             val root = JSONObject(raw)
@@ -642,6 +650,7 @@ object CharterCore {
                 safeSearch = p.optBoolean("safeSearch", true),
                 youtubeRestrict = p.optString("youtubeRestrict", "off"),
                 rewrites = rewrites,
+                parentDeny = list("parentDeny"),
             )
         } catch (_: Throwable) {
             // Fail-closed: an unparseable plan is treated as locked by the resolver.
