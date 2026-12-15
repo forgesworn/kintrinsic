@@ -20,12 +20,15 @@ pub mod app_lock;
 pub mod app_rules;
 pub mod apps_policy;
 pub mod atomic_file;
+pub mod audio_hold;
+pub mod clock_anchor;
 #[cfg(feature = "real")]
 pub mod dbus_service;
 pub mod dbus_surface;
 pub mod device_limits;
 pub mod enactors;
 pub mod enforcer_runtime;
+pub mod escape_sweep;
 pub mod exec_guard;
 #[cfg(feature = "real")]
 pub mod focus;
@@ -37,6 +40,7 @@ pub mod pair_commit;
 pub mod pair_listener;
 pub mod pair_token;
 pub mod pairing_setup;
+pub mod proc_facts;
 pub mod release_check;
 #[cfg(feature = "real")]
 pub mod runtime;
@@ -44,6 +48,7 @@ pub mod self_update;
 pub mod site_app;
 pub mod state_file;
 pub mod status_seq;
+pub mod term_watch;
 pub mod times_routing;
 pub mod usage_save_guard;
 pub mod version;

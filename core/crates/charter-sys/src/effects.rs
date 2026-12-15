@@ -56,6 +56,17 @@ impl<T: FlatpakOps + ?Sized> FlatpakOps for std::sync::Arc<T> {
 pub trait TrustDb: Send + Sync {
     /// Trust an executable by its sha256 hex.
     async fn trust_hash(&self, sha256_hex: &str) -> SysResult<()>;
+    /// Trust the executable stored at `path` (a ward's own copy of
+    /// `sha256_hex`). Defaults to [`trust_hash`](Self::trust_hash).
+    async fn trust_path(&self, path: &str, sha256_hex: &str) -> SysResult<()> {
+        let _ = path;
+        self.trust_hash(sha256_hex).await
+    }
+    /// Withdraw the trust given to `path`. Defaults to nothing to withdraw.
+    async fn untrust_path(&self, path: &str) -> SysResult<()> {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Share a `TrustDb` behind an `Arc`.
@@ -63,6 +74,12 @@ pub trait TrustDb: Send + Sync {
 impl<T: TrustDb + ?Sized> TrustDb for std::sync::Arc<T> {
     async fn trust_hash(&self, sha256_hex: &str) -> SysResult<()> {
         (**self).trust_hash(sha256_hex).await
+    }
+    async fn trust_path(&self, path: &str, sha256_hex: &str) -> SysResult<()> {
+        (**self).trust_path(path, sha256_hex).await
+    }
+    async fn untrust_path(&self, path: &str) -> SysResult<()> {
+        (**self).untrust_path(path).await
     }
 }
 
@@ -161,6 +178,57 @@ pub trait ApprovedExecStore: Send + Sync {
     async fn list(&self) -> SysResult<Vec<String>>;
     /// Remove a stored binary + its launcher.
     async fn remove(&self, sha256_hex: &str) -> SysResult<()>;
+
+    // ---- per-ward storage. An approval serves only the ward it was granted
+    // to; `None` as an owner is a shared entry from before approvals were
+    // kept per ward. The defaults fall back to the shared store, for a store
+    // with no notion of wards (the mocks of other platforms).
+
+    /// Where `uid`'s copy of `sha256_hex` is kept: the path that is trusted.
+    fn ward_bin_path(&self, uid: u32, sha256_hex: &str) -> String {
+        format!("/var/lib/charter/approved/{uid}/{sha256_hex}/run")
+    }
+    /// Whether `uid`'s store already holds `sha256_hex`.
+    async fn contains_for(&self, uid: u32, sha256_hex: &str) -> SysResult<bool> {
+        let _ = uid;
+        self.contains(sha256_hex).await
+    }
+    /// [`admit_from_file`](Self::admit_from_file) into `uid`'s own store.
+    async fn admit_for(
+        &self,
+        uid: u32,
+        src: &std::fs::File,
+        src_path: &str,
+        expected_sha256: &str,
+        meta: &AdmitMeta,
+    ) -> SysResult<()> {
+        let _ = uid;
+        self.admit_from_file(src, src_path, expected_sha256, meta)
+            .await
+    }
+    /// A launcher for `uid`'s copy, shown to that ward only.
+    async fn launcher_for(&self, uid: u32, sha256_hex: &str, name: &str) -> SysResult<()> {
+        let _ = uid;
+        self.launcher(sha256_hex, name).await
+    }
+    /// Re-apply the store's modes (an upgrade may find older ones). Returns
+    /// the shared entries from before per-ward storage, left where they are.
+    async fn reassert(&self) -> SysResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Every stored program with its owner.
+    async fn list_owned(&self) -> SysResult<Vec<(Option<u32>, String)>> {
+        Ok(self.list().await?.into_iter().map(|h| (None, h)).collect())
+    }
+    /// Remove one program and its launcher. Returns the binary's path, whose
+    /// trust is then withdrawn.
+    async fn withdraw(&self, owner: Option<u32>, sha256_hex: &str) -> SysResult<String> {
+        self.remove(sha256_hex).await?;
+        Ok(match owner {
+            Some(uid) => self.ward_bin_path(uid, sha256_hex),
+            None => format!("/var/lib/charter/approved/{sha256_hex}/run"),
+        })
+    }
 }
 
 /// Share an `ApprovedExecStore` behind an `Arc`.
@@ -204,6 +272,34 @@ impl<S: ApprovedExecStore + ?Sized> ApprovedExecStore for std::sync::Arc<S> {
     }
     async fn remove(&self, sha256_hex: &str) -> SysResult<()> {
         (**self).remove(sha256_hex).await
+    }
+    fn ward_bin_path(&self, uid: u32, sha256_hex: &str) -> String {
+        (**self).ward_bin_path(uid, sha256_hex)
+    }
+    async fn contains_for(&self, uid: u32, sha256_hex: &str) -> SysResult<bool> {
+        (**self).contains_for(uid, sha256_hex).await
+    }
+    async fn admit_for(
+        &self,
+        uid: u32,
+        src: &std::fs::File,
+        src_path: &str,
+        expected: &str,
+        meta: &AdmitMeta,
+    ) -> SysResult<()> {
+        (**self).admit_for(uid, src, src_path, expected, meta).await
+    }
+    async fn launcher_for(&self, uid: u32, sha256_hex: &str, name: &str) -> SysResult<()> {
+        (**self).launcher_for(uid, sha256_hex, name).await
+    }
+    async fn reassert(&self) -> SysResult<Vec<String>> {
+        (**self).reassert().await
+    }
+    async fn list_owned(&self) -> SysResult<Vec<(Option<u32>, String)>> {
+        (**self).list_owned().await
+    }
+    async fn withdraw(&self, owner: Option<u32>, sha256_hex: &str) -> SysResult<String> {
+        (**self).withdraw(owner, sha256_hex).await
     }
 }
 
@@ -410,6 +506,7 @@ mod mock {
     #[derive(Default)]
     pub struct MockTrustDb {
         trusted: Mutex<Vec<String>>,
+        paths: Mutex<Vec<String>>,
         fail: Mutex<bool>,
         fail_times: Mutex<usize>,
     }
@@ -419,6 +516,10 @@ mod mock {
         }
         pub fn trusted(&self) -> Vec<String> {
             self.trusted.lock().expect("lock").clone()
+        }
+        /// The paths trusted through `trust_path` and not withdrawn.
+        pub fn trusted_paths(&self) -> Vec<String> {
+            self.paths.lock().expect("lock").clone()
         }
         /// Make the next (and all) `trust_hash` calls fail (fail-closed test).
         pub fn set_fail(&self, fail: bool) {
@@ -451,6 +552,18 @@ mod mock {
                 .push(sha256_hex.to_string());
             Ok(())
         }
+        async fn trust_path(&self, path: &str, sha256_hex: &str) -> SysResult<()> {
+            self.trust_hash(sha256_hex).await?;
+            let mut paths = self.paths.lock().expect("lock");
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.to_string());
+            }
+            Ok(())
+        }
+        async fn untrust_path(&self, path: &str) -> SysResult<()> {
+            self.paths.lock().expect("lock").retain(|p| p != path);
+            Ok(())
+        }
     }
 
     /// Mock approved-exec store: an in-memory source fs + store + launchers, a
@@ -461,6 +574,8 @@ mod mock {
         store: Mutex<Vec<String>>,                       // sha256 hexes
         launchers: Mutex<Vec<(String, String, String)>>, // (sha256, name, desktop)
         noexec: Mutex<bool>,
+        owned: Mutex<Vec<(Option<u32>, String)>>, // (owner, sha256)
+        reasserted: Mutex<usize>,
     }
     impl MockApprovedExecStore {
         pub fn new() -> Self {
@@ -491,6 +606,25 @@ mod mock {
         /// The launcher desktop entries written, as `(sha256, name, desktop)`.
         pub fn launchers(&self) -> Vec<(String, String, String)> {
             self.launchers.lock().expect("lock").clone()
+        }
+        /// Every stored program with its owner.
+        pub fn owned(&self) -> Vec<(Option<u32>, String)> {
+            self.owned.lock().expect("lock").clone()
+        }
+        /// Place a shared entry from before per-ward storage.
+        pub fn put_shared(&self, sha256_hex: &str) {
+            self.store
+                .lock()
+                .expect("lock")
+                .push(sha256_hex.to_string());
+            self.owned
+                .lock()
+                .expect("lock")
+                .push((None, sha256_hex.to_string()));
+        }
+        /// How many times the modes were re-asserted.
+        pub fn reasserted(&self) -> usize {
+            *self.reasserted.lock().expect("lock")
         }
     }
     #[async_trait]
@@ -533,8 +667,75 @@ mod mock {
                 // Nothing is stored on mismatch.
                 return Err(crate::error::SysError::Conflict("hash mismatch".into()));
             }
-            self.store.lock().expect("lock").push(actual);
+            self.store.lock().expect("lock").push(actual.clone());
+            self.owned.lock().expect("lock").push((None, actual));
             Ok(())
+        }
+        async fn contains_for(&self, uid: u32, sha256_hex: &str) -> SysResult<bool> {
+            Ok(self
+                .owned
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|(o, h)| *o == Some(uid) && h == sha256_hex))
+        }
+        async fn admit_for(
+            &self,
+            uid: u32,
+            src: &std::fs::File,
+            src_path: &str,
+            expected_sha256: &str,
+            meta: &AdmitMeta,
+        ) -> SysResult<()> {
+            self.admit_from_file(src, src_path, expected_sha256, meta)
+                .await?;
+            let mut owned = self.owned.lock().expect("lock");
+            // `admit` recorded it as shared: it is this ward's.
+            if let Some(e) = owned
+                .iter_mut()
+                .rev()
+                .find(|(o, h)| o.is_none() && h == expected_sha256)
+            {
+                e.0 = Some(uid);
+            }
+            Ok(())
+        }
+        async fn launcher_for(&self, uid: u32, sha256_hex: &str, name: &str) -> SysResult<()> {
+            let escaped = desktop_escape(name);
+            let path = self.ward_bin_path(uid, sha256_hex);
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName={escaped}\nExec={path}\nTryExec={path}\n"
+            );
+            self.launchers
+                .lock()
+                .expect("lock")
+                .push((sha256_hex.to_string(), escaped, desktop));
+            Ok(())
+        }
+        async fn reassert(&self) -> SysResult<Vec<String>> {
+            *self.reasserted.lock().expect("lock") += 1;
+            Ok(self
+                .owned
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(o, _)| o.is_none())
+                .map(|(_, h)| h.clone())
+                .collect())
+        }
+        async fn list_owned(&self) -> SysResult<Vec<(Option<u32>, String)>> {
+            Ok(self.owned())
+        }
+        async fn withdraw(&self, owner: Option<u32>, sha256_hex: &str) -> SysResult<String> {
+            let mut owned = self.owned.lock().expect("lock");
+            owned.retain(|(o, h)| !(*o == owner && h == sha256_hex));
+            if !owned.iter().any(|(_, h)| h == sha256_hex) {
+                self.store.lock().expect("lock").retain(|h| h != sha256_hex);
+            }
+            Ok(match owner {
+                Some(uid) => self.ward_bin_path(uid, sha256_hex),
+                None => format!("/var/lib/charter/approved/{sha256_hex}/run"),
+            })
         }
         async fn launcher(&self, sha256_hex: &str, name: &str) -> SysResult<()> {
             let escaped = desktop_escape(name);
@@ -552,6 +753,10 @@ mod mock {
         }
         async fn remove(&self, sha256_hex: &str) -> SysResult<()> {
             self.store.lock().expect("lock").retain(|h| h != sha256_hex);
+            self.owned
+                .lock()
+                .expect("lock")
+                .retain(|(_, h)| h != sha256_hex);
             self.launchers
                 .lock()
                 .expect("lock")
@@ -1180,6 +1385,16 @@ mod real {
     // ---- fapolicyd (trust db + denial watch) ------------------------------
 
     /// `fapolicyd-cli --file add <path> --trust-file charter` argv.
+    fn trust_delete_argv(path: &str) -> Vec<String> {
+        vec![
+            "--file".into(),
+            "delete".into(),
+            path.into(),
+            "--trust-file".into(),
+            "charter".into(),
+        ]
+    }
+
     fn trust_add_argv(path: &str) -> Vec<String> {
         vec![
             "--file".into(),
@@ -1213,8 +1428,22 @@ mod real {
     #[async_trait]
     impl TrustDb for RealTrustDb {
         async fn trust_hash(&self, sha256_hex: &str) -> SysResult<()> {
-            let path = approved_bin_path(sha256_hex);
-            let add = run_ok("fapolicyd-cli", &trust_add_argv(&path))?;
+            self.trust_path(&approved_bin_path(sha256_hex), sha256_hex)
+                .await
+        }
+        async fn untrust_path(&self, path: &str) -> SysResult<()> {
+            let del = run_ok("fapolicyd-cli", &trust_delete_argv(path))?;
+            // Already absent is withdrawn.
+            let _ = del;
+            let upd = run_ok("fapolicyd-cli", &["--update".into()])?;
+            if upd.status.success() {
+                Ok(())
+            } else {
+                Err(SysError::Io("fapolicyd reload failed".into()))
+            }
+        }
+        async fn trust_path(&self, path: &str, _sha256_hex: &str) -> SysResult<()> {
+            let add = run_ok("fapolicyd-cli", &trust_add_argv(path))?;
             if !add.status.success() {
                 return Err(SysError::Io(format!(
                     "fapolicyd trust add failed: {}",
@@ -1346,26 +1575,100 @@ mod real {
             self.freeze_file(target).exists()
         }
     }
-    /// Root-owned content-addressed exec store. A binary lives at
-    /// `<base>/approved/<sha256>/run` and its launcher at
-    /// `<base>/applications/<sha256>.desktop`. `admit` re-hashes the **copied**
+    /// Root-owned content-addressed exec store. A ward's approved binary lives
+    /// at `<base>/approved/<uid>/<sha256>/run` and its launcher at
+    /// `/usr/share/applications/charter-approved-<uid>-<sha256>.desktop`, where
+    /// the ward's menu looks (`<base>/applications` for tests), with `TryExec=`
+    /// so no other account's menu shows it. `admit` re-hashes the **copied**
     /// bytes (TOCTOU close) and stores under the sha256 filename — `meta.name`
     /// is validated and only ever reaches the desktop-entry `Name=`, never a
     /// path. The production root is `/var/lib/charter`, matching the fapolicyd
-    /// allow-anchor and the `charter-setup` 0700 dir.
+    /// allow-anchor.
+    ///
+    /// An entry from before per-ward storage, `<base>/approved/<sha256>/run`,
+    /// is left where it is and keeps working for every ward: which ward it was
+    /// granted to was never recorded.
     ///
     /// `harden` (on for `Default`, off for `with_base` tests) drives the
-    /// root-only belt-and-braces: store binaries read-only and `chattr +i`
-    /// immutable so the managed user cannot tamper with or unlink them. These
-    /// are best-effort (ignored when unprivileged) and VM-verified.
+    /// root-only belt-and-braces: `approved/` is traversable but not listable
+    /// (0711); `approved/<uid>/` is root's 0700 with an ACL letting that ward
+    /// alone traverse it (not list it), so no sibling can reach the entry
+    /// whatever their groups; each entry and binary is root-owned 0755, so
+    /// the ward can run what was approved but change none of it, and the
+    /// binary is `chattr +i` immutable. `chattr` is best-effort (ignored when
+    /// unprivileged); a filesystem without ACLs refuses the admit.
     pub struct RealApprovedExecStore {
         base: PathBuf,
+        apps: PathBuf,
         harden: bool,
     }
+    fn is_sha_hex(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// The `system.posix_acl_access` value for a root-owned directory that
+    /// `uid` alone may traverse: owner rwx, `uid` --x, group and other none,
+    /// mask --x (version 2; entries of tag, perm, id, little-endian).
+    pub(crate) fn ward_acl_xattr(uid: u32) -> Vec<u8> {
+        const UNDEFINED: u32 = u32::MAX;
+        let entries: [(u16, u16, u32); 5] = [
+            (0x01, 7, UNDEFINED), // ACL_USER_OBJ
+            (0x02, 1, uid),       // ACL_USER
+            (0x04, 0, UNDEFINED), // ACL_GROUP_OBJ
+            (0x10, 1, UNDEFINED), // ACL_MASK
+            (0x20, 0, UNDEFINED), // ACL_OTHER
+        ];
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        }
+        v
+    }
+
+    const ACL_ACCESS: &std::ffi::CStr = c"system.posix_acl_access";
+
+    fn set_ward_acl(dir: &Path, uid: u32) -> SysResult<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| SysError::Conflict("path has a NUL".into()))?;
+        let v = ward_acl_xattr(uid);
+        // SAFETY: valid C strings and a buffer of the length given.
+        let rc = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                ACL_ACCESS.as_ptr(),
+                v.as_ptr().cast(),
+                v.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let e = std::io::Error::last_os_error();
+            // Retrying cannot help on a filesystem without ACLs, so say what
+            // would, rather than fail the same way for ever.
+            Err(match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP) => SysError::Unsupported(format!(
+                    "{} is on a filesystem without ACL support, so an approved program \
+                     cannot be kept to one child",
+                    dir.display()
+                )),
+                _ => io_err("set the ward store's ACL", e),
+            })
+        }
+    }
+
+    /// Where an approved program's launcher goes: a directory every desktop
+    /// menu reads (and charterd's unit can write).
+    const APPROVED_LAUNCHER_DIR: &str = "/usr/share/applications";
     impl Default for RealApprovedExecStore {
         fn default() -> Self {
             Self {
                 base: CHARTER_BASE.into(),
+                apps: APPROVED_LAUNCHER_DIR.into(),
                 harden: true,
             }
         }
@@ -1374,22 +1677,85 @@ mod real {
         /// Test/override constructor: redirect the store root and skip the
         /// root-only hardening (so headless tests run unprivileged + clean up).
         pub fn with_base(base: impl Into<PathBuf>) -> Self {
+            let base = base.into();
             Self {
-                base: base.into(),
+                apps: base.join("applications"),
+                base,
                 harden: false,
+            }
+        }
+        /// [`with_base`](Self::with_base) with the modes applied, so a test
+        /// can check what another uid may do with the result.
+        #[cfg(test)]
+        fn with_base_hardened(base: impl Into<PathBuf>) -> Self {
+            Self {
+                harden: true,
+                ..Self::with_base(base)
             }
         }
         fn store_dir(&self) -> PathBuf {
             self.base.join("approved")
         }
         fn apps_dir(&self) -> PathBuf {
-            self.base.join("applications")
+            self.apps.clone()
         }
         fn bin_path(&self, sha256_hex: &str) -> PathBuf {
             self.store_dir().join(sha256_hex).join("run")
         }
         fn launcher_path(&self, sha256_hex: &str) -> PathBuf {
-            self.apps_dir().join(format!("{sha256_hex}.desktop"))
+            self.apps_dir()
+                .join(format!("charter-approved-{sha256_hex}.desktop"))
+        }
+        fn ward_dir(&self, uid: u32) -> PathBuf {
+            self.store_dir().join(uid.to_string())
+        }
+        fn ward_bin(&self, uid: u32, sha256_hex: &str) -> PathBuf {
+            self.ward_dir(uid).join(sha256_hex).join("run")
+        }
+        fn ward_launcher_path(&self, uid: u32, sha256_hex: &str) -> PathBuf {
+            self.apps_dir()
+                .join(format!("charter-approved-{uid}-{sha256_hex}.desktop"))
+        }
+        /// `approved/<uid>/`: root's, 0700, and (hardened) an ACL giving that
+        /// ward alone search permission. Created before anything goes in it.
+        fn prepare_ward_dir(&self, uid: u32) -> SysResult<()> {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            let dir = self.ward_dir(uid);
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io_err("create ward store", e)),
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| io_err("chmod ward store", e))?;
+            if self.harden {
+                set_ward_acl(&dir, uid)?;
+            }
+            Ok(())
+        }
+        /// Set `path`'s mode, lifting and restoring `chattr +i` around it
+        /// (an immutable file refuses chmod, even to root).
+        fn set_mode(&self, path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || meta.permissions().mode() & 0o7777 == mode {
+                return;
+            }
+            let file = meta.is_file();
+            if file {
+                self.set_immutable(path, false);
+            }
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+            if file {
+                self.set_immutable(path, true);
+            }
+        }
+        /// Entry 0755, binary 0755 (immutable).
+        fn assert_entry_modes(&self, entry: &Path) {
+            self.set_mode(entry, 0o755);
+            self.set_mode(&entry.join("run"), 0o755);
         }
         /// Best-effort `chattr +i/-i` (root-only; ignored otherwise).
         fn set_immutable(&self, path: &Path, immutable: bool) {
@@ -1397,7 +1763,11 @@ mod real {
                 return;
             }
             let flag = if immutable { "+i" } else { "-i" };
-            let _ = Command::new("chattr").arg(flag).arg(path).status();
+            let _ = Command::new("chattr")
+                .arg(flag)
+                .arg(path)
+                .stderr(std::process::Stdio::null())
+                .status();
         }
 
         /// The path-taking route. It goes through [`open_candidate`], which
@@ -1426,7 +1796,7 @@ mod real {
             meta: &AdmitMeta,
         ) -> SysResult<()> {
             let f = open_candidate(Path::new(src_path))?;
-            self.admit_from(&f, expected_sha256, meta)
+            self.admit_from(&f, expected_sha256, meta, None)
         }
         /// The one admit body. Its source is ALWAYS a descriptor: either the
         /// one the exec guard opened under `openat2(RESOLVE_BENEATH)`, or the
@@ -1437,6 +1807,7 @@ mod real {
             src: &fs::File,
             expected_sha256: &str,
             meta: &AdmitMeta,
+            owner: Option<u32>,
         ) -> SysResult<()> {
             // Validate the display name BEFORE anything reaches the filesystem.
             validate_display_name(&meta.name)
@@ -1449,6 +1820,13 @@ mod real {
             candidate_size_fd(src)?;
             let store_dir = self.store_dir();
             fs::create_dir_all(&store_dir).map_err(|e| io_err("create_dir_all approved", e))?;
+            if self.harden {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o711));
+            }
+            if let Some(uid) = owner {
+                self.prepare_ward_dir(uid)?;
+            }
             // Stage the copy under the store dir (same filesystem as the final
             // path, so the rename is atomic) and hash it as it lands.
             let staging = staging_path(&store_dir);
@@ -1480,7 +1858,10 @@ mod real {
                 let _ = fs::remove_file(&staging); // nothing stored
                 return Err(SysError::Conflict("hash mismatch".into()));
             }
-            let dst = self.bin_path(&actual);
+            let dst = match owner {
+                Some(uid) => self.ward_bin(uid, &actual),
+                None => self.bin_path(&actual),
+            };
             if let Some(parent) = dst.parent() {
                 if let Err(e) = fs::create_dir_all(parent) {
                     let _ = fs::remove_file(&staging);
@@ -1491,13 +1872,119 @@ mod real {
                 let _ = fs::remove_file(&staging);
                 return Err(io_err("rename admitted binary", e));
             }
-            // Root-only hardening: owner read+exec only, then immutable.
+            // Hardening: the ward may reach and run this entry, never list,
+            // write or replace anything; then immutable.
             if self.harden {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o500));
+                if let Some(entry) = dst.parent() {
+                    let _ = fs::set_permissions(entry, fs::Permissions::from_mode(0o755));
+                }
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             }
             self.set_immutable(&dst, true);
             Ok(())
+        }
+        fn launcher_for_impl(&self, uid: u32, sha256_hex: &str, name: &str) -> SysResult<()> {
+            let escaped = desktop_escape(name);
+            let exec = self.ward_bin(uid, sha256_hex);
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName={escaped}\nExec={0}\nTryExec={0}\n",
+                exec.display()
+            );
+            atomic_write(
+                &self.ward_launcher_path(uid, sha256_hex),
+                desktop.as_bytes(),
+            )
+        }
+        /// Re-apply every mode in the store; returns the shared entries from
+        /// before per-ward storage.
+        fn reassert_impl(&self) -> SysResult<Vec<String>> {
+            let store = self.store_dir();
+            let rd = match fs::read_dir(&store) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+                Err(e) => return Err(io_err("read_dir approved", e)),
+            };
+            if self.harden {
+                self.set_mode(&store, 0o711);
+            }
+            let mut shared = Vec::new();
+            for entry in rd.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let path = entry.path();
+                if let Ok(uid) = name.parse::<u32>() {
+                    if self.harden {
+                        // One store that will not take its modes must not
+                        // leave the others unrepaired.
+                        if let Err(e) = self.prepare_ward_dir(uid) {
+                            eprintln!("charterd: approved programs of uid {uid}: {e}");
+                        }
+                    }
+                    for e in fs::read_dir(&path).into_iter().flatten().flatten() {
+                        if self.harden {
+                            self.assert_entry_modes(&e.path());
+                        }
+                    }
+                } else if is_sha_hex(&name) && path.join("run").is_file() {
+                    if self.harden {
+                        self.assert_entry_modes(&path);
+                    }
+                    shared.push(name);
+                }
+            }
+            shared.sort();
+            Ok(shared)
+        }
+        fn list_owned_impl(&self) -> SysResult<Vec<(Option<u32>, String)>> {
+            let mut out: Vec<(Option<u32>, String)> =
+                self.list_impl()?.into_iter().map(|h| (None, h)).collect();
+            let rd = match fs::read_dir(self.store_dir()) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+                Err(e) => return Err(io_err("read_dir approved", e)),
+            };
+            for entry in rd.flatten() {
+                let Some(uid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                for e in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                    if let Some(h) = e.file_name().to_str().filter(|h| is_sha_hex(h)) {
+                        if e.path().join("run").is_file() {
+                            out.push((Some(uid), h.to_string()));
+                        }
+                    }
+                }
+            }
+            out.sort();
+            Ok(out)
+        }
+        fn withdraw_impl(&self, owner: Option<u32>, sha256_hex: &str) -> SysResult<String> {
+            if !is_sha_hex(sha256_hex) {
+                return Err(SysError::Conflict("not a sha256".into()));
+            }
+            let Some(uid) = owner else {
+                self.remove_impl(sha256_hex)?;
+                return Ok(self.bin_path(sha256_hex).to_string_lossy().into_owned());
+            };
+            let bin = self.ward_bin(uid, sha256_hex);
+            self.set_immutable(&bin, false);
+            match fs::remove_dir_all(self.ward_dir(uid).join(sha256_hex)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("remove approved", e)),
+            }
+            match fs::remove_file(self.ward_launcher_path(uid, sha256_hex)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("remove launcher", e)),
+            }
+            Ok(bin.to_string_lossy().into_owned())
         }
         fn launcher_impl(&self, sha256_hex: &str, name: &str) -> SysResult<()> {
             let escaped = desktop_escape(name);
@@ -1518,7 +2005,7 @@ mod real {
             for entry in rd {
                 let entry = entry.map_err(|e| io_err("dir entry", e))?;
                 if entry.path().join("run").is_file() {
-                    if let Some(name) = entry.file_name().to_str() {
+                    if let Some(name) = entry.file_name().to_str().filter(|n| is_sha_hex(n)) {
                         out.push(name.to_string());
                     }
                 }
@@ -1570,7 +2057,37 @@ mod real {
             expected_sha256: &str,
             meta: &AdmitMeta,
         ) -> SysResult<()> {
-            self.admit_from(src, expected_sha256, meta)
+            self.admit_from(src, expected_sha256, meta, None)
+        }
+        fn ward_bin_path(&self, uid: u32, sha256_hex: &str) -> String {
+            self.ward_bin(uid, sha256_hex)
+                .to_string_lossy()
+                .into_owned()
+        }
+        async fn contains_for(&self, uid: u32, sha256_hex: &str) -> SysResult<bool> {
+            Ok(self.ward_bin(uid, sha256_hex).is_file())
+        }
+        async fn admit_for(
+            &self,
+            uid: u32,
+            src: &fs::File,
+            _src_path: &str,
+            expected_sha256: &str,
+            meta: &AdmitMeta,
+        ) -> SysResult<()> {
+            self.admit_from(src, expected_sha256, meta, Some(uid))
+        }
+        async fn launcher_for(&self, uid: u32, sha256_hex: &str, name: &str) -> SysResult<()> {
+            self.launcher_for_impl(uid, sha256_hex, name)
+        }
+        async fn reassert(&self) -> SysResult<Vec<String>> {
+            self.reassert_impl()
+        }
+        async fn list_owned(&self) -> SysResult<Vec<(Option<u32>, String)>> {
+            self.list_owned_impl()
+        }
+        async fn withdraw(&self, owner: Option<u32>, sha256_hex: &str) -> SysResult<String> {
+            self.withdraw_impl(owner, sha256_hex)
         }
         async fn launcher(&self, sha256_hex: &str, name: &str) -> SysResult<()> {
             self.launcher_impl(sha256_hex, name)
@@ -2232,6 +2749,53 @@ mod real {
             assert!(matches!(err, SysError::NotFound));
         }
 
+        /// An approved program must be runnable by the ward, who is not its
+        /// owner: the store traversable, the entry and binary readable and
+        /// executable by others, and none of it writable by them.
+        #[test]
+        fn a_hardened_store_is_runnable_by_another_uid() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = tmp("exec-hardened");
+            let ops = RealApprovedExecStore::with_base_hardened(&base);
+            let src = base.join("src.sh");
+            fs::create_dir_all(&base).unwrap();
+            let script = b"#!/bin/sh\necho approved-ok\n";
+            fs::write(&src, script).unwrap();
+            let sha = sha_hex(script);
+            let meta = AdmitMeta {
+                name: "Game".into(),
+                size: script.len() as u64,
+                origin: None,
+            };
+            block_on(ops.admit(src.to_str().unwrap(), &sha, &meta)).unwrap();
+            let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let store = base.join("approved");
+            let entry = store.join(&sha);
+            let run = entry.join("run");
+            assert_eq!(mode(&store), 0o711, "traversable, not listable");
+            assert_eq!(mode(&entry), 0o755);
+            assert_eq!(mode(&run), 0o755);
+            // Another uid: execute on every directory, read+execute on the
+            // binary, write on none.
+            assert_eq!(mode(&store) & 0o007, 0o001);
+            assert_eq!(mode(&entry) & 0o007, 0o005);
+            assert_eq!(mode(&run) & 0o007, 0o005);
+            // And it really runs, as whoever this test runs as; as root,
+            // also as an unprivileged account.
+            let out = Command::new(&run).output().unwrap();
+            assert_eq!(out.stdout, b"approved-ok\n");
+            if unsafe { libc::geteuid() } == 0 {
+                let out = Command::new("runuser")
+                    .args(["-u", "nobody", "--"])
+                    .arg(&run)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.stdout, b"approved-ok\n");
+            }
+            block_on(ops.remove(&sha)).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+
         #[test]
         fn approved_launcher_then_remove() {
             let base = tmp("exec-launch");
@@ -2248,7 +2812,9 @@ mod real {
             block_on(ops.admit(src.to_str().unwrap(), &sha, &meta)).unwrap();
             block_on(ops.launcher(&sha, "SuperTuxKart")).unwrap();
 
-            let desktop = base.join("applications").join(format!("{sha}.desktop"));
+            let desktop = base
+                .join("applications")
+                .join(format!("charter-approved-{sha}.desktop"));
             let body = fs::read_to_string(&desktop).unwrap();
             assert!(body.contains("Name=SuperTuxKart"));
             // Exec= points at the stored sha256 path, never the display name.
@@ -2259,6 +2825,112 @@ mod real {
             assert!(!block_on(ops.contains(&sha)).unwrap());
             assert!(!desktop.exists());
             block_on(ops.remove(&sha)).unwrap(); // no-op
+        }
+
+        /// One ward's approval is theirs alone: kept under `approved/<uid>/`,
+        /// which only that ward may traverse (an ACL, not their group), with
+        /// a launcher no other account's menu shows.
+        #[test]
+        fn an_approval_is_kept_for_its_ward_alone() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = tmp("exec-ward");
+            let ops = RealApprovedExecStore::with_base_hardened(&base);
+            fs::create_dir_all(&base).unwrap();
+            let script = b"#!/bin/sh\necho ward-ok\n";
+            let src = base.join("src.sh");
+            fs::write(&src, script).unwrap();
+            let sha = sha_hex(script);
+            let meta = AdmitMeta {
+                name: "Game".into(),
+                size: script.len() as u64,
+                origin: None,
+            };
+            // The ward is this test's own uid, so the copy can be run here.
+            let uid = unsafe { libc::geteuid() };
+            let file = fs::File::open(&src).unwrap();
+            match block_on(ops.admit_for(uid, &file, "src.sh", &sha, &meta)) {
+                Err(SysError::Io(m)) if m.contains("ACL") => {
+                    eprintln!("skipped: no ACLs on the temp filesystem ({m})");
+                    let _ = fs::remove_dir_all(&base);
+                    return;
+                }
+                r => r.unwrap(),
+            }
+            assert!(block_on(ops.contains_for(uid, &sha)).unwrap());
+            assert!(!block_on(ops.contains_for(uid + 1, &sha)).unwrap());
+            assert!(!block_on(ops.contains(&sha)).unwrap(), "not shared");
+            let ward = base.join("approved").join(uid.to_string());
+            let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            // Group bits show the ACL mask: --x; others nothing.
+            assert_eq!(mode(&ward), 0o710);
+            let mut buf = vec![0u8; 128];
+            let c = std::ffi::CString::new(ward.to_str().unwrap()).unwrap();
+            let n = unsafe {
+                libc::getxattr(
+                    c.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            assert!(n > 0);
+            buf.truncate(n as usize);
+            assert_eq!(buf, ward_acl_xattr(uid));
+            let run = PathBuf::from(ops.ward_bin_path(uid, &sha));
+            assert_eq!(run, ward.join(&sha).join("run"));
+            assert_eq!(Command::new(&run).output().unwrap().stdout, b"ward-ok\n");
+
+            block_on(ops.launcher_for(uid, &sha, "Game")).unwrap();
+            let desktop = base
+                .join("applications")
+                .join(format!("charter-approved-{uid}-{sha}.desktop"));
+            let body = fs::read_to_string(&desktop).unwrap();
+            assert!(body.contains(&format!("TryExec={}", run.display())));
+            assert_eq!(
+                block_on(ops.list_owned()).unwrap(),
+                vec![(Some(uid), sha.clone())]
+            );
+
+            // Withdrawn: the copy and its launcher go; the path is returned
+            // for its trust to be withdrawn too.
+            let gone = block_on(ops.withdraw(Some(uid), &sha)).unwrap();
+            assert_eq!(gone, run.to_string_lossy());
+            assert!(!run.exists());
+            assert!(!desktop.exists());
+            assert!(block_on(ops.list_owned()).unwrap().is_empty());
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        /// An approval from before this upgrade (0500, store 0700) is made
+        /// runnable again at start, and reported as shared, left in place.
+        #[test]
+        fn reassert_repairs_an_older_store_and_reports_shared_entries() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = tmp("exec-reassert");
+            let store = base.join("approved");
+            let sha = sha_hex(b"old");
+            let entry = store.join(&sha);
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("run"), b"old").unwrap();
+            let set = |p: &std::path::Path, m: u32| {
+                fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap()
+            };
+            set(&entry.join("run"), 0o500);
+            set(&entry, 0o700);
+            set(&store, 0o700);
+            let ops = RealApprovedExecStore::with_base_hardened(&base);
+            assert_eq!(block_on(ops.reassert()).unwrap(), vec![sha.clone()]);
+            let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&store), 0o711);
+            assert_eq!(mode(&entry), 0o755);
+            assert_eq!(mode(&entry.join("run")), 0o755);
+            assert_eq!(
+                block_on(ops.list_owned()).unwrap(),
+                vec![(None, sha.clone())]
+            );
+            block_on(ops.withdraw(None, &sha)).unwrap();
+            assert!(!entry.exists());
+            let _ = fs::remove_dir_all(&base);
         }
 
         // ---- OS-query ports: pure cores ----------------------------------

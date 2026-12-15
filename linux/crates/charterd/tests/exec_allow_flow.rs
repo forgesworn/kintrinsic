@@ -50,6 +50,17 @@ fn exec_grant(name: &str, sha_hex: &str, size: u64) -> VerifiedGrant {
     verify_grant(&ev, &p, &store).unwrap()
 }
 
+const WARD: u32 = 1001;
+
+/// The enactor, with every bound path taken as `WARD`'s.
+fn enactor<S, T>(store: S, trust: T) -> ExecAllowEnactor<S, T>
+where
+    S: charter_sys::effects::ApprovedExecStore + 'static,
+    T: charter_sys::effects::TrustDb,
+{
+    ExecAllowEnactor::with_owner(store, trust, Box::new(|_| Some(WARD)))
+}
+
 fn ctx(path: &str) -> EnactContext {
     EnactContext {
         source_path: Some(path.to_string()),
@@ -88,7 +99,7 @@ async fn admit_hashes_copied_bytes_not_source_reread() {
     let store = Arc::new(MockApprovedExecStore::new());
     let path = real_source(&store, "tamper", b"v1");
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let grant = exec_grant("Game", &sha_hex(b"v1"), 2);
     // The source is swapped between inspect and admit — the copied bytes now
     // hash differently, so admit refuses and stores NOTHING.
@@ -104,7 +115,7 @@ async fn admit_stores_under_sha_filename_and_escapes_name() {
     let store = Arc::new(MockApprovedExecStore::new());
     let path = real_source(&store, "sha-name", b"the binary");
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let sha = sha_hex(b"the binary");
     let grant = exec_grant("Super Game", &sha, 10);
     enactor.enact(&grant, &ctx(&path)).await.unwrap();
@@ -116,9 +127,60 @@ async fn admit_stores_under_sha_filename_and_escapes_name() {
     let (lsha, lname, desktop) = &launchers[0];
     assert_eq!(lsha, &sha);
     assert_eq!(lname, "Super Game");
-    // Exec points at the store sha path, NOT the display name.
-    assert!(desktop.contains(&format!("/var/lib/charter/approved/{sha}/run")));
+    // Exec points at the ward's store sha path, NOT the display name.
+    assert!(desktop.contains(&format!("/var/lib/charter/approved/{WARD}/{sha}/run")));
     assert!(!desktop.contains("app.bin"));
+}
+
+/// One child's approval does not serve a sibling: it is kept, trusted and
+/// launched for the asking ward only, and the store's modes are re-asserted
+/// on every enact.
+#[tokio::test]
+async fn an_approval_is_the_asking_wards_alone() {
+    const SIBLING: u32 = 1002;
+    let store = Arc::new(MockApprovedExecStore::new());
+    let trust = Arc::new(MockTrustDb::new());
+    let sha = sha_hex(b"shared game");
+    let path = real_source(&store, "per-ward", b"shared game");
+    let ward = enactor(store.clone(), trust.clone());
+    ward.enact(&exec_grant("Game", &sha, 11), &ctx(&path))
+        .await
+        .unwrap();
+    assert_eq!(store.owned(), vec![(Some(WARD), sha.clone())]);
+    assert_eq!(
+        trust.trusted_paths(),
+        vec![format!("/var/lib/charter/approved/{WARD}/{sha}/run")]
+    );
+    assert!(store.launchers()[0].2.contains("TryExec="));
+    assert_eq!(store.reasserted(), 1);
+
+    // The sibling's grant for the same bytes gets their own copy.
+    let sibling =
+        ExecAllowEnactor::with_owner(store.clone(), trust.clone(), Box::new(|_| Some(SIBLING)));
+    let out = sibling
+        .enact(&exec_grant("Game", &sha, 11), &ctx(&path))
+        .await
+        .unwrap();
+    assert_eq!(out.detail.as_deref(), Some("approved"));
+    assert_eq!(
+        store.owned(),
+        vec![(Some(WARD), sha.clone()), (Some(SIBLING), sha.clone())]
+    );
+
+    // A path no ward's home holds is nobody's approval.
+    let nobody = ExecAllowEnactor::with_owner(store.clone(), trust.clone(), Box::new(|_| None));
+    let err = nobody
+        .enact(&exec_grant("Game", &sha, 11), &ctx(&path))
+        .await
+        .unwrap_err();
+    assert!(err.is_terminal());
+
+    // Released: every approval, its launcher and its trust go.
+    store.put_shared(&sha_hex(b"old"));
+    let n = charterd::enactors::exec_allow::withdraw_all(store.as_ref(), trust.as_ref()).await;
+    assert_eq!(n, 3);
+    assert!(store.owned().is_empty());
+    assert!(trust.trusted_paths().is_empty());
 }
 
 #[tokio::test]
@@ -126,7 +188,7 @@ async fn name_traversal_rejected() {
     let store = Arc::new(MockApprovedExecStore::new());
     let path = real_source(&store, "badname", b"x");
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let grant = exec_grant("../../etc/cron.d/evil", &sha_hex(b"x"), 1);
     let err = enactor.enact(&grant, &ctx(&path)).await.unwrap_err();
     assert!(err.is_terminal());
@@ -142,7 +204,7 @@ async fn trust_failure_leaves_binary_untrusted() {
     let path = real_source(&store, "untrusted", b"x");
     let trust = Arc::new(MockTrustDb::new());
     trust.set_fail(true);
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let grant = exec_grant("Game", &sha_hex(b"x"), 1);
     let err = enactor.enact(&grant, &ctx(&path)).await.unwrap_err();
     // Fail-closed: stored but UNTRUSTED (cannot execute); transient (retryable).
@@ -175,7 +237,7 @@ async fn a_fifo_at_the_bound_path_fails_the_enact_instead_of_wedging_the_tick() 
     store.put_source(&path, b"never read");
 
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let grant = exec_grant("Game", &sha_hex(b"never read"), 10);
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -208,7 +270,7 @@ async fn a_symlink_swapped_in_after_submit_is_refused_at_enact() {
     store.put_source(&path, b"other bytes");
 
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store.clone(), trust.clone());
+    let enactor = enactor(store.clone(), trust.clone());
     let grant = exec_grant("Game", &sha_hex(b"other bytes"), 11);
     let err = enactor.enact(&grant, &ctx(&path)).await.unwrap_err();
 
@@ -225,7 +287,7 @@ async fn a_symlink_swapped_in_after_submit_is_refused_at_enact() {
 async fn missing_source_path_binding_is_terminal() {
     let store = Arc::new(MockApprovedExecStore::new());
     let trust = Arc::new(MockTrustDb::new());
-    let enactor = ExecAllowEnactor::new(store, trust);
+    let enactor = enactor(store, trust);
     let grant = exec_grant("Game", &sha_hex(b"x"), 1);
     let err = enactor
         .enact(&grant, &EnactContext::default())
@@ -369,7 +431,7 @@ fn build_loop(
     let guardian = TestGuardian::new();
     let transport = charterd::MockTransport::new(guardian.pubkey(), PubKey::from_bytes([0x42; 32]));
     let mut reg = EnactorRegistry::new();
-    reg.register(Box::new(ExecAllowEnactor::new(store, trust)));
+    reg.register(Box::new(enactor(store, trust)));
     let broker = Broker::new(
         sys,
         transport,

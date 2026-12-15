@@ -6,6 +6,11 @@
 //! consumed-id was already burned at verify; a transient enact failure may only
 //! retry the in-memory verified grant.
 //!
+//! An approval is the asking ward's alone: stored under their uid, trusted at
+//! that path, with a launcher only their menu shows. The ward is the one whose
+//! home holds the bound path (the guard proved it beneath the caller's own
+//! home). Every enact, and the daemon's start, re-asserts the store's modes.
+//!
 //! What the reqId binds is the guard's **resolved** path, and the enactor
 //! re-opens it through the same `openat2` door the guard used
 //! ([`crate::exec_guard::open_bound_candidate`]) rather than by name — on the
@@ -54,13 +59,58 @@ pub fn sanitize_name_from_path(path: &str) -> String {
 pub struct ExecAllowEnactor<S: ApprovedExecStore, T: TrustDb> {
     store: Arc<S>,
     trust: T,
+    /// Whose approval a bound source path is.
+    owner_of: OwnerOf,
+}
+
+/// Resolves the ward a bound source path belongs to.
+pub type OwnerOf = Box<dyn Fn(&str) -> Option<u32> + Send + Sync>;
+
+/// The account whose home directory holds `path`, from a passwd document:
+/// exactly one non-root account with a real home must contain it, or no
+/// one's approval can be told and `None` is returned.
+pub fn ward_for_source(passwd: &str, path: &str) -> Option<u32> {
+    let mut found = None;
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        let (Some(uid), Some(home)) = (f.get(2).and_then(|u| u.parse::<u32>().ok()), f.get(5))
+        else {
+            continue;
+        };
+        let home = home.trim_end_matches('/');
+        if uid == 0 || home.is_empty() {
+            continue;
+        }
+        let within = path
+            .strip_prefix(home)
+            .is_some_and(|rest| rest.starts_with('/'));
+        if within {
+            if found.is_some_and(|u| u != uid) {
+                return None;
+            }
+            found = Some(uid);
+        }
+    }
+    found
 }
 
 impl<S: ApprovedExecStore + 'static, T: TrustDb> ExecAllowEnactor<S, T> {
+    /// The ward is read from `/etc/passwd` at each enact.
     pub fn new(store: S, trust: T) -> Self {
+        Self::with_owner(
+            store,
+            trust,
+            Box::new(|path| {
+                let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+                ward_for_source(&passwd, path)
+            }),
+        )
+    }
+    pub fn with_owner(store: S, trust: T, owner_of: OwnerOf) -> Self {
         ExecAllowEnactor {
             store: Arc::new(store),
             trust,
+            owner_of,
         }
     }
     pub fn store(&self) -> &S {
@@ -119,6 +169,13 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
             .as_deref()
             .ok_or_else(|| EnactError::Terminal("no source path bound to reqId".into()))?;
         let sha = params.sha256.to_hex();
+        let ward = (self.owner_of)(source_path)
+            .ok_or_else(|| EnactError::Terminal("cannot tell whose approval this is".into()))?;
+
+        // An upgrade may have left older modes on the store.
+        if let Err(e) = self.store.reassert().await {
+            eprintln!("charterd: could not re-assert the approved store's modes: {e}");
+        }
 
         // M8: resume-safe enact. Admit only if not already stored, then ALWAYS
         // (re)assert trust + launcher (both idempotent). The old code returned
@@ -126,7 +183,7 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
         // trust failure short-circuited and left the binary stored-but-untrusted.
         let already = self
             .store
-            .contains(&sha)
+            .contains_for(ward, &sha)
             .await
             .map_err(|e| EnactError::Transient(e.to_string()))?;
         if !already {
@@ -163,7 +220,7 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
                 // The store's admit is `async` by trait shape but does no IO
                 // await; driving it here keeps the bytes on this thread.
                 tokio::runtime::Handle::current()
-                    .block_on(store.admit_from_file(&file, &bound, &sha_for_admit, &meta))
+                    .block_on(store.admit_for(ward, &file, &bound, &sha_for_admit, &meta))
                     .map_err(admit_error)
             })
             .await;
@@ -183,13 +240,13 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
         // UNTRUSTED, so it cannot execute. Transient (retry the in-memory grant);
         // on retry `already` is true so admit is skipped but trust still runs.
         self.trust
-            .trust_hash(&sha)
+            .trust_path(&self.store.ward_bin_path(ward, &sha), &sha)
             .await
             .map_err(|e| EnactError::Transient(format!("trust failed: {e}")))?;
 
         // Drop the launcher (Name= is desktop-escaped; Exec= is the store path).
         self.store
-            .launcher(&sha, &params.name)
+            .launcher_for(ward, &sha, &params.name)
             .await
             .map_err(|e| EnactError::Transient(e.to_string()))?;
 
@@ -197,6 +254,37 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
             detail: Some(if already { "re-asserted" } else { "approved" }.into()),
         })
     }
+}
+
+/// Withdraw one approval (`owner` `None`: a shared entry from before
+/// per-ward storage): the copy, its launcher and its trust.
+pub async fn withdraw_approval<S: ApprovedExecStore + ?Sized, T: TrustDb + ?Sized>(
+    store: &S,
+    trust: &T,
+    owner: Option<u32>,
+    sha256_hex: &str,
+) -> Result<(), SysError> {
+    let path = store.withdraw(owner, sha256_hex).await?;
+    trust.untrust_path(&path).await
+}
+
+/// Withdraw every approval (the guardian released this device). Returns how
+/// many were withdrawn; one that fails is logged and the rest go on.
+pub async fn withdraw_all<S: ApprovedExecStore + ?Sized, T: TrustDb + ?Sized>(
+    store: &S,
+    trust: &T,
+) -> usize {
+    let Ok(all) = store.list_owned().await else {
+        return 0;
+    };
+    let mut done = 0;
+    for (owner, sha) in all {
+        match withdraw_approval(store, trust, owner, &sha).await {
+            Ok(()) => done += 1,
+            Err(e) => eprintln!("charterd: could not withdraw approved program {sha}: {e}"),
+        }
+    }
+    done
 }
 
 /// Why building an exec.allow request failed (no request is published).
@@ -322,9 +410,90 @@ pub async fn plan_exec_allow<S: ApprovedExecStore>(
     Ok((params, req.source_path))
 }
 
+/// Outstanding requests a caller may have before an `exec.allow` is refused
+/// without hashing anything: the broker's own per-caller cap, checked first
+/// so a flood is turned away before it costs a read of the file.
+pub const EXEC_PRECHECK_MAX_PENDING: usize = 8;
+
+/// Whether a caller with `outstanding` unanswered requests is refused up
+/// front.
+pub fn too_many_pending(outstanding: usize) -> bool {
+    outstanding >= EXEC_PRECHECK_MAX_PENDING
+}
+
+/// One `exec.allow` inspection per caller uid at a time: hashing reads up to
+/// the whole file, so concurrent calls from one ward must not multiply it.
+#[derive(Default, Clone)]
+pub struct InspectGate {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+}
+
+/// Held while a caller's inspection runs; frees the slot on drop.
+pub struct InspectPass {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+    uid: u32,
+}
+
+impl InspectGate {
+    /// The caller's slot, or `None` if one of their inspections is running.
+    pub fn try_enter(&self, uid: u32) -> Option<InspectPass> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.insert(uid).then(|| InspectPass {
+            busy: std::sync::Arc::clone(&self.busy),
+            uid,
+        })
+    }
+}
+
+impl Drop for InspectPass {
+    fn drop(&mut self) {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.uid);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ward_is_the_one_whose_home_holds_the_path() {
+        let passwd = "root:x:0:0::/root:/bin/bash\n\
+                      kid:x:1001:1001::/srv/wards/kid:/bin/bash\n\
+                      kidder:x:1002:1002::/srv/wards/kidder/:/bin/bash\n\
+                      svc:x:999:999::/:/usr/sbin/nologin\n";
+        assert_eq!(
+            ward_for_source(passwd, "/srv/wards/kid/Game.AppImage"),
+            Some(1001)
+        );
+        assert_eq!(ward_for_source(passwd, "/srv/wards/kidder/a/b"), Some(1002));
+        assert_eq!(ward_for_source(passwd, "/root/x"), None);
+        assert_eq!(ward_for_source(passwd, "/tmp/x"), None);
+        // Two accounts sharing a home: nobody's approval can be told.
+        let shared = "a:x:1001:1001::/srv/wards/a:/bin/sh\nb:x:1003:1003::/srv/wards/a:/bin/sh\n";
+        assert_eq!(ward_for_source(shared, "/srv/wards/a/x"), None);
+    }
+
+    #[test]
+    fn one_inspection_per_caller_at_a_time() {
+        let gate = InspectGate::default();
+        let pass = gate.try_enter(1001).expect("first is let in");
+        assert!(gate.try_enter(1001).is_none(), "a second waits its turn");
+        assert!(
+            gate.try_enter(1002).is_some(),
+            "another caller is not held up"
+        );
+        drop(pass);
+        assert!(gate.try_enter(1001).is_some(), "freed on drop");
+    }
+
+    #[test]
+    fn a_caller_at_the_pending_cap_is_refused_before_hashing() {
+        assert!(!too_many_pending(EXEC_PRECHECK_MAX_PENDING - 1));
+        assert!(too_many_pending(EXEC_PRECHECK_MAX_PENDING));
+    }
 
     #[test]
     fn name_from_path_is_sanitized() {

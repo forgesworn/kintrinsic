@@ -196,6 +196,12 @@ pub async fn signal_pump(
 pub struct CharterInterface {
     broker: Option<Arc<RealBroker>>,
     snapshots: TimeLeftSnapshots,
+    /// The pairing's subject (hex); `None` when unpaired.
+    subject_hex: Option<String>,
+    /// `limits.d`, where each child's account is bound to a subject.
+    limits_dir: String,
+    /// One `exec.allow` inspection per caller at a time.
+    inspecting: crate::enactors::exec_allow::InspectGate,
 }
 
 impl CharterInterface {
@@ -325,6 +331,19 @@ impl CharterInterface {
         // refuses outright, having no managed tree to check the path against.
         let caller = caller_uid(conn, &hdr).await;
 
+        // The request is filed under the caller's OWN binding: an account
+        // bound to another child, or to none, is refused rather than sent,
+        // approved and credited in the paired child's name.
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let configs = crate::device_limits::load_child_configs(&self.limits_dir);
+        let caller_subject =
+            caller.and_then(|uid| crate::device_limits::subject_for_uid(&passwd, &configs, uid));
+        crate::device_limits::check_ask_subject(
+            caller_subject.as_deref(),
+            self.subject_hex.as_deref().unwrap_or_default(),
+        )
+        .map_err(zbus::fdo::Error::Failed)?;
+
         // §Times: a typed `time.extend` may only name a time this daemon
         // offers this caller right now — checked against the caller's own
         // snapshot (the same `TimesView.ask` their lock card and tray read)
@@ -346,21 +365,46 @@ impl CharterInterface {
                 zbus::fdo::Error::Failed("couldn't identify the requesting user".into())
             })?;
             // A caller may only admit paths under THEIR OWN managed tree.
-            let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
             let managed_root = home_for_uid(&passwd, uid).ok_or_else(|| {
                 zbus::fdo::Error::Failed("no home directory for the requesting user".into())
             })?;
-            // Guard + inspect. A rejection (confused-deputy / unreadable / not a
-            // regular file / bad hash) fails the call — no broken request is
-            // published.
-            let (params, path) = plan_exec_allow(
-                &params,
-                uid,
-                &RealApprovedExecStore::default(),
-                &managed_root,
-                &RealProbeExec,
-            )
+            // Cheap refusals first: a caller already at the broker's pending
+            // cap, or with an inspection still running, is turned away before
+            // anything is read. Hashing can read the whole file.
+            let outstanding = broker
+                .list_for(uid, usize::MAX)
+                .iter()
+                .filter(|r| !r.state.is_terminal())
+                .count();
+            if crate::enactors::exec_allow::too_many_pending(outstanding) {
+                return Err(zbus::fdo::Error::Failed(
+                    "too many requests waiting for your guardian — wait for an answer or try \
+                     again later"
+                        .into(),
+                ));
+            }
+            let pass = self.inspecting.try_enter(uid).ok_or_else(|| {
+                zbus::fdo::Error::Failed(
+                    "still checking your last program — try again in a moment".into(),
+                )
+            })?;
+            // Guard + inspect, on the blocking pool so a large file never
+            // starves the async workers the enforcement loop runs on. A
+            // rejection (confused-deputy / unreadable / not a regular file /
+            // bad hash) fails the call — no broken request is published.
+            let handle = tokio::runtime::Handle::current();
+            let (params, path) = tokio::task::spawn_blocking(move || {
+                let _pass = pass;
+                handle.block_on(plan_exec_allow(
+                    &params,
+                    uid,
+                    &RealApprovedExecStore::default(),
+                    &managed_root,
+                    &RealProbeExec,
+                ))
+            })
             .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
             (params, Some(path))
         } else {
@@ -500,8 +544,16 @@ impl CharterInterface {
 pub async fn serve(
     broker: Option<Arc<RealBroker>>,
     snapshots: TimeLeftSnapshots,
+    subject_hex: Option<String>,
+    limits_dir: String,
 ) -> zbus::Result<zbus::Connection> {
-    let iface = CharterInterface { broker, snapshots };
+    let iface = CharterInterface {
+        broker,
+        snapshots,
+        subject_hex,
+        limits_dir,
+        inspecting: Default::default(),
+    };
     zbus::connection::Builder::system()?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, iface)?

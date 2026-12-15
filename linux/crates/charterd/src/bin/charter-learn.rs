@@ -83,16 +83,15 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(1)
 }
 
-/// The invoking user's home. `$HOME` is the normal answer; the passwd database
-/// is the fallback for a desktop session that somehow launched without it.
+/// The invoking user's home, from the passwd database: the warden checks the
+/// profile against that, never `$HOME`. `$HOME` is only the fallback.
 fn home_dir() -> Option<String> {
-    if let Some(h) = std::env::var_os("HOME") {
-        let h = h.to_string_lossy().into_owned();
-        if !h.is_empty() {
-            return Some(h);
-        }
+    if let Some(h) = self_uid().and_then(passwd_home) {
+        return Some(h);
     }
-    passwd_home(self_uid()?)
+    std::env::var_os("HOME")
+        .map(|h| h.to_string_lossy().into_owned())
+        .filter(|h| !h.is_empty())
 }
 
 /// Our own real uid, read from `/proc/self/status` rather than `getuid(2)` —

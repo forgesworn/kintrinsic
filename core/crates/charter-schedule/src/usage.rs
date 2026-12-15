@@ -119,6 +119,10 @@ pub struct UsageLedger {
     /// otherwise via [`set_clock_trusted`](Self::set_clock_trusted).
     #[serde(skip)]
     clock_trusted: bool,
+    /// Whether a forward step of the clock may still be only partly undone
+    /// ([`set_keep_pre_roll`](Self::set_keep_pre_roll)).
+    #[serde(skip)]
+    keep_pre_roll: bool,
     /// The day-keyed counters each day roll set aside since the clock was
     /// last confirmed (R2-1), oldest first. A forward firmware trip rolls the
     /// day and zeroes the counters; when the kernel later vouches for the
@@ -275,7 +279,12 @@ fn chain_restores<T: PreRoll>(trusted: bool, chain: &[T], stored: &str, current:
 /// Remove and fold together every entry keyed `current` or later.
 fn take_restorable<T: PreRoll>(chain: &mut Vec<T>, current: &str) -> Option<T> {
     let mut out: Option<T> = None;
-    for e in chain.drain(..).filter(|e| e.key() >= current) {
+    // Entries of earlier days stay: the caller closes the chain if the clock
+    // is known to be right.
+    let (taken, kept) = chain.drain(..).partition(|e| e.key() >= current);
+    *chain = kept;
+    let taken: Vec<T> = taken;
+    for e in taken {
         match out.as_mut() {
             Some(o) => o.merge(&e),
             None => {
@@ -341,6 +350,7 @@ impl UsageLedger {
             bucket_today_secs: BTreeMap::new(),
             bucket_week_secs: BTreeMap::new(),
             clock_trusted: false,
+            keep_pre_roll: false,
             pre_roll_days: Vec::new(),
             pre_roll_weeks: Vec::new(),
         }
@@ -353,6 +363,17 @@ impl UsageLedger {
     /// before each tick's credits; it is not persisted.
     pub fn set_clock_trusted(&mut self, trusted: bool) {
         self.clock_trusted = trusted;
+    }
+
+    /// Say whether a forward step of the clock may still be only partly
+    /// undone. A clock that came back from +10 days to +9 looks like one that
+    /// is right again, so while this is set a trusted clock may move the key
+    /// back and restore what belongs to that day, but nothing else leaves the
+    /// pre-roll chain and every roll still adds to it: a later return to the
+    /// real day then finds that day's counters. Not persisted; never calling
+    /// it keeps the plain rule.
+    pub fn set_keep_pre_roll(&mut self, keep: bool) {
+        self.keep_pre_roll = keep;
     }
 
     /// Whether a stored key `ahead` days in front of the computed one should
@@ -454,7 +475,7 @@ impl UsageLedger {
                 chargeable_minutes_today: std::mem::take(&mut self.chargeable_minutes_today),
                 bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
             };
-            if !self.clock_trusted {
+            if !self.clock_trusted || self.keep_pre_roll {
                 push_pre_roll(&mut self.pre_roll_days, old);
             }
         } else if chain_restores(self.clock_trusted, &self.pre_roll_days, &self.day_key, &dk) {
@@ -487,7 +508,7 @@ impl UsageLedger {
             // unparseable key): re-anchor, keep the counters.
             self.day_key = dk.clone();
         }
-        if self.clock_trusted && self.day_key == dk {
+        if self.clock_trusted && !self.keep_pre_roll && self.day_key == dk {
             // The clock vouches for the day the counters are on: the chain
             // is closed.
             self.pre_roll_days.clear();
@@ -500,7 +521,7 @@ impl UsageLedger {
                 out_of_hours_nights_week: std::mem::take(&mut self.out_of_hours_nights_week),
                 bucket_week_secs: std::mem::take(&mut self.bucket_week_secs),
             };
-            if !self.clock_trusted {
+            if !self.clock_trusted || self.keep_pre_roll {
                 push_pre_roll(&mut self.pre_roll_weeks, old);
             }
         } else if chain_restores(
@@ -523,7 +544,7 @@ impl UsageLedger {
         } else if self.drop_back(days_ahead(&self.week_key, &wk), 7) {
             self.week_key = wk.clone();
         }
-        if self.clock_trusted && self.week_key == wk {
+        if self.clock_trusted && !self.keep_pre_roll && self.week_key == wk {
             self.pre_roll_weeks.clear();
         }
         // A night the excursion counted a second time (out-of-hours use on

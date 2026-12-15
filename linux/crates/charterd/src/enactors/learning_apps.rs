@@ -358,7 +358,11 @@ mod tests {
         // The exact command line focus::classify and the sweep both match on.
         let argv =
             crate::site_app::sanctioned_argv(&manifest.runtime, &manifest.app, "/home/robin");
-        assert!(crate::site_app::is_sanctioned(&argv, Some(0), &[khan()]));
+        assert!(crate::site_app::is_sanctioned(
+            &argv,
+            crate::site_app::genuine_for(&argv),
+            &[khan()]
+        ));
         assert!(argv.contains(
             &"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE khanacademy.org, \
 EXCLUDE *.khanacademy.org, EXCLUDE kastatic.org, EXCLUDE *.kastatic.org"
@@ -421,11 +425,13 @@ EXCLUDE *.khanacademy.org, EXCLUDE kastatic.org, EXCLUDE *.kastatic.org"
         let w = crate::site_app::sanctioned_argv("/usr/bin/chromium", &wikipedia, "/home/robin");
         assert_ne!(k, w);
         assert_eq!(
-            crate::site_app::sanctioned_app_id(&k, Some(0), &apps).as_deref(),
+            crate::site_app::sanctioned_app_id(&k, crate::site_app::genuine_for(&k), &apps)
+                .as_deref(),
             Some("khan-academy")
         );
         assert_eq!(
-            crate::site_app::sanctioned_app_id(&w, Some(0), &apps).as_deref(),
+            crate::site_app::sanctioned_app_id(&w, crate::site_app::genuine_for(&w), &apps)
+                .as_deref(),
             Some("wikipedia")
         );
     }
@@ -475,7 +481,11 @@ EXCLUDE *.khanacademy.org, EXCLUDE kastatic.org, EXCLUDE *.kastatic.org"
         assert!(argv.contains(
             &"--user-data-dir=/home/robin/.local/share/charter/learn/khan-academy".to_string()
         ));
-        assert!(crate::site_app::is_sanctioned(&argv, Some(0), &[khan()]));
+        assert!(crate::site_app::is_sanctioned(
+            &argv,
+            crate::site_app::genuine_for(&argv),
+            &[khan()]
+        ));
     }
 
     #[test]
@@ -496,6 +506,10 @@ EXCLUDE *.khanacademy.org, EXCLUDE kastatic.org, EXCLUDE *.kastatic.org"
         let manifest: LaunchManifest = serde_json::from_str(&fs.manifests["khan-academy"]).unwrap();
         let argv =
             crate::site_app::sanctioned_argv(&manifest.runtime, &manifest.app, "/home/robin");
-        assert!(crate::site_app::is_sanctioned(&argv, Some(0), &[khan()]));
+        assert!(crate::site_app::is_sanctioned(
+            &argv,
+            crate::site_app::genuine_for(&argv),
+            &[khan()]
+        ));
     }
 }

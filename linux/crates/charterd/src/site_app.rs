@@ -19,7 +19,12 @@
 //! The **resolver pin is the security boundary**; the `--class` marker is only
 //! the meter. A ward can read the world-readable `.desktop` file and retype the
 //! command themselves — and that is fine, because reproducing a sanctioned
-//! command line yields a sanctioned sandbox and nothing else. Mixing one app's
+//! command line *on the real, untouched runtime binary* yields a sanctioned
+//! sandbox and nothing else. The argv alone proves nothing: `exec -a` can put
+//! it on any program, and an `LD_PRELOAD` library can hand the real browser a
+//! different argument vector while `/proc/<pid>/cmdline` still shows this one.
+//! So a sanction also needs the kernel's view of the process (see
+//! [`RuntimeEvidence`]). Mixing one app's
 //! class with another's pin yields the other app's sandbox. No combination of
 //! Kintrinsic-rendered pins reaches an unpinned network.
 //!
@@ -45,11 +50,24 @@
 //! miserable way to find that out. Multiset equality is exactly as strict:
 //! identical multisets admit no extra flag.
 //!
-//! `--user-data-dir` is checked for **presence and uniqueness only**, never
-//! value. Its job is to stop an already-open session swallowing the `--app`
-//! launch (which silently discards the pin); it is not a boundary, and not
-//! comparing it means this module needs no knowledge of the child's home
-//! directory, so the predicate stays pure and `focus::classify` stays testable.
+//! `--user-data-dir` must be exactly that app's own profile under the ward's
+//! home ([`profile_dir`]), so a launch cannot borrow another app's profile or
+//! one prepared elsewhere. `--no-proxy-server` and `--disable-extensions` are
+//! part of the shape: a proxy the ward configures would resolve names the pin
+//! refuses, and an extension is the ward's code inside the window.
+//!
+//! The sanction is refused to a process being traced (a debugger could rewrite
+//! what the browser does after the check). From the sweep, a descendant of a
+//! sanctioned window is spared only if it is itself the runtime's real,
+//! root-owned binary (a renderer); anything else it opens, such as a program a
+//! link handler starts, is an ordinary app.
+//!
+//! What remains: the sanction proves the binary and its launch line, not what
+//! the browser then does. A ward with their own DNS server and a certificate
+//! the machine trusts could answer a pinned name with their own content, and a
+//! tracer that rewrites the argv and detaches before the next look is not
+//! seen. Neither is closed here: no machine-wide Chromium policy is written and
+//! `ptrace_scope` is left alone, as both would bind the guardian's account too.
 
 use charter_proto::{LearningApp, LearningAppKind};
 
@@ -109,6 +127,18 @@ pub fn class_marker(id: &str) -> String {
 /// `--user-data-dir` is added by the shim, which is the only part that needs to
 /// know the invoking user's home.
 pub fn fixed_flags(app: &LearningApp) -> Vec<String> {
+    let mut v = legacy_flags(app);
+    v.extend(HARDENING_FLAGS.iter().map(|f| f.to_string()));
+    v
+}
+
+/// Flags a launch carries beyond the pin: no proxy (the ward's proxy settings
+/// would resolve what the pin refuses) and no extensions.
+pub const HARDENING_FLAGS: [&str; 2] = ["--no-proxy-server", "--disable-extensions"];
+
+/// The shape launchers rendered before [`HARDENING_FLAGS`]: a window already
+/// open from one is spared until it is closed, but never free time.
+fn legacy_flags(app: &LearningApp) -> Vec<String> {
     vec![
         format!("--app={}", app.url.as_deref().unwrap_or_default()),
         class_marker(&app.id),
@@ -126,22 +156,108 @@ pub fn sanctioned_argv(runtime: &str, app: &LearningApp, home: &str) -> Vec<Stri
     argv
 }
 
+/// What the kernel says about a process, beyond its (forgeable) argv.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeEvidence<'a> {
+    /// The resolved executable path (`/proc/<pid>/exe`).
+    pub exe: Option<&'a str>,
+    /// The owner of that executable, read through the magic link.
+    pub exe_uid: Option<u32>,
+    /// `Some(true)` when no `LD_*` variable is in its environment, every
+    /// executable file mapping is owned by root and nothing traces it; `None`
+    /// when unreadable.
+    pub untampered: Option<bool>,
+    /// The home of the ward the process runs as; `None` when unknown, which
+    /// sanctions nothing.
+    pub home: Option<&'a str>,
+}
+
+/// The real binaries each known runtime path runs as. Chrome's wrapper
+/// `exec -a`s `/opt/google/chrome/chrome`; Debian-family Chromium runs from
+/// `/usr/lib/chromium`.
+pub fn real_binaries(runtime: &str) -> &'static [&'static str] {
+    match runtime {
+        "/usr/bin/chromium" => &["/usr/lib/chromium/chromium", "/usr/bin/chromium"],
+        "/usr/bin/chromium-browser" => &[
+            "/usr/lib/chromium-browser/chromium-browser",
+            "/usr/lib/chromium/chromium",
+            "/usr/bin/chromium-browser",
+        ],
+        "/usr/bin/google-chrome-stable" => &["/opt/google/chrome/chrome"],
+        _ => &[],
+    }
+}
+
+/// Test evidence for a genuine, untouched launch of `argv`'s runtime.
+/// The home is the one `argv`'s profile flag names.
+#[cfg(test)]
+pub fn genuine_for(argv: &[String]) -> RuntimeEvidence<'_> {
+    RuntimeEvidence {
+        exe: argv
+            .first()
+            .and_then(|rt| real_binaries(rt).first().copied()),
+        exe_uid: Some(0),
+        untampered: Some(true),
+        home: argv.iter().find_map(|t| {
+            let dir = t.strip_prefix("--user-data-dir=")?;
+            dir.find("/.local/share/charter/learn/").map(|i| &dir[..i])
+        }),
+    }
+}
+
+/// Whether `exe` is one of the runtimes' real binaries, root-owned: what a
+/// renderer of a sanctioned window must be to share its sanction.
+pub fn is_real_runtime_binary(exe: Option<&str>, exe_uid: Option<u32>) -> bool {
+    exe_uid == Some(0)
+        && exe.is_some_and(|e| {
+            KNOWN_RUNTIMES
+                .iter()
+                .any(|rt| real_binaries(rt).contains(&e))
+        })
+}
+
+/// Whether a `status` document shows no tracer; `None` without the line.
+pub fn status_untraced(status: &str) -> Option<bool> {
+    let v = status.lines().find_map(|l| l.strip_prefix("TracerPid:"))?;
+    Some(v.trim() == "0")
+}
+
+/// Whether a NUL-separated environment carries no `LD_*` variable.
+pub fn environ_is_clean(environ: &[u8]) -> bool {
+    !environ.split(|b| *b == 0).any(|v| v.starts_with(b"LD_"))
+}
+
+/// The address range of every executable, file-backed mapping in a `maps`
+/// document, as `/proc/<pid>/map_files/` names it. Anonymous (JIT) and
+/// pseudo mappings (`[vdso]`) are not files and are skipped.
+pub fn exec_file_mappings(maps: &str) -> Vec<&str> {
+    maps.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let range = f.next()?;
+            let perms = f.next()?;
+            let (_off, _dev, inode) = (f.next()?, f.next()?, f.next()?);
+            let path = f.next()?;
+            (perms.as_bytes().get(2) == Some(&b'x') && inode != "0" && path.starts_with('/'))
+                .then_some(range)
+        })
+        .collect()
+}
+
 /// Which site app, if any, this command line is a sanctioned launch of.
 ///
-/// `exe_uid` is the owning uid of the RESOLVED exe file backing this process
-/// (not the process's own owner) — root-owned (`0`) is required, because
-/// `argv0`/`cmdline` are attacker-controlled in a way the exe file's
-/// ownership is not: `exec -a /usr/bin/chromium ~/patched-chromium <exact
-/// sanctioned flags>` puts a Kintrinsic-recognised runtime path at `argv[0]`
-/// while actually running an arbitrary, ward-owned binary. Without this
-/// check that forgery classified as `Learning` (free time) AND was spared by
-/// the sweep (it uses this very same predicate) — an unlimited, unfiltered,
-/// unkillable browser, strictly worse than the bare launcher-rename bypass
-/// this feature exists to close. A HAND-TYPED but otherwise identical launch
-/// of the REAL, root-owned runtime is unaffected and still sanctioned — this
-/// checks WHICH BINARY is actually running, never how the launch was typed
-/// (that decided design point, and the resolver-pin-is-the-boundary
-/// invariant above, are both unchanged).
+/// The argv is attacker-controlled; `ev` is not. All three must hold:
+/// * the resolved exe is the known real binary for the runtime named in
+///   argv0 (so `exec -a /usr/bin/chromium <any root-owned program>` fails);
+/// * that file is root-owned (so a ward's own copy fails);
+/// * the process is untampered: no `LD_*` in its environment, no
+///   executable mapping of a file root does not own (so an `LD_PRELOAD` that
+///   rewrites the real browser's arguments fails), and no tracer;
+/// * `--user-data-dir` is that app's own profile under the ward's home.
+///
+/// Unreadable evidence fails. A HAND-TYPED but otherwise identical launch of
+/// the real runtime is still sanctioned: this checks what is running, never
+/// how the launch was typed.
 ///
 /// `None` for anything else — including a bare browser, a forged marker, a
 /// forged/impersonated runtime, and a launch of an app that is not currently
@@ -151,27 +267,47 @@ pub fn sanctioned_argv(runtime: &str, app: &LearningApp, home: &str) -> Vec<Stri
 /// window is.
 pub fn sanctioned_app_id(
     cmdline: &[String],
-    exe_uid: Option<u32>,
+    ev: RuntimeEvidence<'_>,
     apps: &[LearningApp],
+) -> Option<String> {
+    launch_of(cmdline, ev, apps, fixed_flags)
+}
+
+/// [`sanctioned_app_id`] for the shape launchers rendered before the
+/// hardening flags. Only ever used to spare a window opened before this
+/// daemon started; it is never free time.
+pub fn legacy_app_id(
+    cmdline: &[String],
+    ev: RuntimeEvidence<'_>,
+    apps: &[LearningApp],
+) -> Option<String> {
+    launch_of(cmdline, ev, apps, legacy_flags)
+}
+
+fn launch_of(
+    cmdline: &[String],
+    ev: RuntimeEvidence<'_>,
+    apps: &[LearningApp],
+    shape: fn(&LearningApp) -> Vec<String>,
 ) -> Option<String> {
     let (argv0, rest) = cmdline.split_first()?;
     if !KNOWN_RUNTIMES.contains(&argv0.as_str()) {
         return None;
     }
-    // THE RUNTIME MUST BE ENFORCEMENT-GRADE — see the doc comment above.
-    if exe_uid != Some(0) {
+    // THE RUNTIME MUST BE THE REAL, UNTOUCHED BINARY — see the doc comment.
+    if ev.exe_uid != Some(0) || ev.untampered != Some(true) {
+        return None;
+    }
+    if !ev.exe.is_some_and(|e| real_binaries(argv0).contains(&e)) {
         return None;
     }
     // Exactly one profile flag: none means an already-open session can swallow
     // the launch and drop the pin; two is an attempt to confuse the comparison.
-    if rest
-        .iter()
-        .filter(|t| t.starts_with("--user-data-dir="))
-        .count()
-        != 1
-    {
+    let mut profiles = rest.iter().filter(|t| t.starts_with("--user-data-dir="));
+    let (Some(profile), None) = (profiles.next(), profiles.next()) else {
         return None;
-    }
+    };
+    let home = ev.home?;
     let mut got: Vec<&str> = rest
         .iter()
         .map(String::as_str)
@@ -180,9 +316,12 @@ pub fn sanctioned_app_id(
     got.sort_unstable();
 
     for app in apps.iter().filter(|a| a.kind == LearningAppKind::Site) {
-        let mut want: Vec<String> = fixed_flags(app);
+        let mut want: Vec<String> = shape(app);
         want.sort();
-        if got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| *g == w.as_str()) {
+        if got.len() == want.len()
+            && got.iter().zip(&want).all(|(g, w)| *g == w.as_str())
+            && *profile == format!("--user-data-dir={}", profile_dir(home, &app.id))
+        {
             return Some(app.id.clone());
         }
     }
@@ -190,9 +329,9 @@ pub fn sanctioned_app_id(
 }
 
 /// Whether this command line is a sanctioned launch of any app in force. See
-/// [`sanctioned_app_id`] for what `exe_uid` gates and why.
-pub fn is_sanctioned(cmdline: &[String], exe_uid: Option<u32>, apps: &[LearningApp]) -> bool {
-    sanctioned_app_id(cmdline, exe_uid, apps).is_some()
+/// [`sanctioned_app_id`] for what `ev` gates and why.
+pub fn is_sanctioned(cmdline: &[String], ev: RuntimeEvidence<'_>, apps: &[LearningApp]) -> bool {
+    sanctioned_app_id(cmdline, ev, apps).is_some()
 }
 
 /// Whether this command line is a Chromium-family runtime Kintrinsic manages —
@@ -284,7 +423,88 @@ mod tests {
     /// Root-owned: the enforcement-grade signal every "real launch" test in
     /// this module uses, so it isn't accidentally exercising the new C2 gate
     /// (see `a_forged_user_owned_runtime_...` below for that).
-    const ROOT: Option<u32> = Some(0);
+    const ROOT: RuntimeEvidence<'static> = RuntimeEvidence {
+        exe: Some("/usr/lib/chromium/chromium"),
+        exe_uid: Some(0),
+        untampered: Some(true),
+        home: Some(HOME),
+    };
+
+    /// The genuine evidence for a given runtime path.
+    fn genuine(rt: &str) -> RuntimeEvidence<'static> {
+        RuntimeEvidence {
+            exe: real_binaries(rt).first().copied(),
+            ..ROOT
+        }
+    }
+
+    #[test]
+    fn the_launch_carries_no_proxy_and_no_extensions() {
+        let argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
+        assert!(argv.iter().any(|a| a == "--no-proxy-server"));
+        assert!(argv.iter().any(|a| a == "--disable-extensions"));
+        // Without them (an older launcher's shape) it is not sanctioned, only
+        // recognised as that older shape.
+        let old: Vec<String> = argv
+            .iter()
+            .filter(|a| !HARDENING_FLAGS.contains(&a.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(sanctioned_app_id(&old, ROOT, &[khan()]), None);
+        assert_eq!(
+            legacy_app_id(&old, ROOT, &[khan()]).as_deref(),
+            Some("khan-academy")
+        );
+        assert_eq!(legacy_app_id(&argv, ROOT, &[khan()]), None);
+    }
+
+    #[test]
+    fn the_profile_must_be_that_apps_own_under_the_wards_home() {
+        let argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
+        // Another ward's home, or an unknown one.
+        let other = RuntimeEvidence {
+            home: Some("/srv/wards/other"),
+            ..ROOT
+        };
+        assert_eq!(sanctioned_app_id(&argv, other, &[khan()]), None);
+        let unknown = RuntimeEvidence { home: None, ..ROOT };
+        assert_eq!(sanctioned_app_id(&argv, unknown, &[khan()]), None);
+        // Another app's profile, or one somewhere else.
+        for dir in [profile_dir(HOME, "wikipedia"), format!("{HOME}/prepared")] {
+            let mut forged = argv.clone();
+            let last = forged.len() - 1;
+            forged[last] = format!("--user-data-dir={dir}");
+            assert_eq!(
+                sanctioned_app_id(&forged, ROOT, &[khan(), wikipedia()]),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_traced_process_is_not_untouched() {
+        assert_eq!(status_untraced("Name:\tx\nTracerPid:\t0\n"), Some(true));
+        assert_eq!(status_untraced("TracerPid:\t4242\n"), Some(false));
+        assert_eq!(status_untraced("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn only_the_real_runtime_binary_shares_a_windows_sanction() {
+        assert!(is_real_runtime_binary(
+            Some("/usr/lib/chromium/chromium"),
+            Some(0)
+        ));
+        assert!(is_real_runtime_binary(
+            Some("/opt/google/chrome/chrome"),
+            Some(0)
+        ));
+        assert!(!is_real_runtime_binary(
+            Some("/usr/lib/chromium/chromium"),
+            Some(1001)
+        ));
+        assert!(!is_real_runtime_binary(Some("/usr/bin/evince"), Some(0)));
+        assert!(!is_real_runtime_binary(None, Some(0)));
+    }
 
     #[test]
     fn what_the_shim_launches_is_what_the_checker_accepts() {
@@ -302,7 +522,7 @@ mod tests {
         for rt in KNOWN_RUNTIMES {
             let argv = sanctioned_argv(rt, &khan(), HOME);
             assert!(
-                is_sanctioned(&argv, ROOT, &[khan()]),
+                is_sanctioned(&argv, genuine(rt), &[khan()]),
                 "{rt} should be accepted"
             );
         }
@@ -334,11 +554,70 @@ mod tests {
     #[test]
     fn a_forged_user_owned_runtime_with_perfect_flags_is_rejected() {
         let argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
-        assert!(!is_sanctioned(&argv, Some(1002), &[khan()]));
-        assert_eq!(sanctioned_app_id(&argv, Some(1002), &[khan()]), None);
+        let ward_owned = RuntimeEvidence {
+            exe_uid: Some(1002),
+            ..ROOT
+        };
+        assert!(!is_sanctioned(&argv, ward_owned, &[khan()]));
+        assert_eq!(sanctioned_app_id(&argv, ward_owned, &[khan()]), None);
         // Unknown ownership (the exe link/metadata could not be read) must
         // fail the SAME way — an unreadable fact is never treated as root.
-        assert!(!is_sanctioned(&argv, None, &[khan()]));
+        let unknown = RuntimeEvidence {
+            exe_uid: None,
+            ..ROOT
+        };
+        assert!(!is_sanctioned(&argv, unknown, &[khan()]));
+    }
+
+    /// `exec -a /usr/bin/chromium <some root-owned program> <exact flags>`:
+    /// root-owned, but not the runtime's real binary.
+    #[test]
+    fn a_different_root_owned_program_wearing_the_argv_is_rejected() {
+        let argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
+        for exe in [
+            Some("/usr/bin/python3"),
+            Some("/opt/google/chrome/chrome"),
+            None,
+        ] {
+            let ev = RuntimeEvidence { exe, ..ROOT };
+            assert!(!is_sanctioned(&argv, ev, &[khan()]), "{exe:?}");
+        }
+    }
+
+    /// The real browser with a preloaded library, or with unreadable
+    /// evidence, is not sanctioned.
+    #[test]
+    fn a_preloaded_or_unverifiable_runtime_is_rejected() {
+        let argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
+        for untampered in [Some(false), None] {
+            let ev = RuntimeEvidence { untampered, ..ROOT };
+            assert!(!is_sanctioned(&argv, ev, &[khan()]));
+        }
+    }
+
+    #[test]
+    fn ld_variables_in_the_environment_are_tampering() {
+        assert!(environ_is_clean(b"HOME=/x\0PATH=/usr/bin\0"));
+        assert!(environ_is_clean(b""));
+        assert!(!environ_is_clean(b"HOME=/x\0LD_PRELOAD=/tmp/x.so\0"));
+        assert!(!environ_is_clean(b"LD_AUDIT=/tmp/a.so"));
+        assert!(environ_is_clean(b"OLD_PRELOAD=1\0"));
+    }
+
+    #[test]
+    fn only_executable_file_mappings_are_listed() {
+        let maps = "\
+55d0-55e0 r--p 00000000 08:02 131 /usr/lib/chromium/chromium
+55e0-55f0 r-xp 00010000 08:02 131 /usr/lib/chromium/chromium
+7f00-7f10 r-xp 00000000 08:02 999 /var/tmp/evil.so
+7f20-7f30 rwxp 00000000 00:00 0 
+7f40-7f50 r-xp 00000000 00:00 0 [vdso]
+7f60-7f70 r-xp 00000000 08:02 77 /usr/lib/x86_64-linux-gnu/libc.so.6
+";
+        assert_eq!(
+            exec_file_mappings(maps),
+            vec!["55e0-55f0", "7f00-7f10", "7f60-7f70"]
+        );
     }
 
     /// The decided design point, preserved exactly: reproducing the
@@ -460,18 +739,17 @@ mod tests {
         assert!(!is_sanctioned(&argv, ROOT, &[khan()]));
     }
 
-    /// The profile path is not a boundary — the pin is. Accepting any value is
-    /// deliberate, and is what keeps this predicate free of home-directory
-    /// lookups (see module docs).
+    /// A profile anywhere but the app's own under the ward's home is refused:
+    /// a prepared profile could carry settings the launch line does not.
     #[test]
-    fn any_profile_path_is_accepted() {
+    fn a_profile_elsewhere_is_refused() {
         let mut argv = sanctioned_argv("/usr/bin/chromium", &khan(), HOME);
         let i = argv
             .iter()
             .position(|t| t.starts_with("--user-data-dir="))
             .unwrap();
         argv[i] = "--user-data-dir=/tmp/somewhere-else".to_string();
-        assert!(is_sanctioned(&argv, ROOT, &[khan()]));
+        assert!(!is_sanctioned(&argv, ROOT, &[khan()]));
     }
 
     /// A future Chromium that reorders its own argv must not un-sanction a

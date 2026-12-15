@@ -990,7 +990,105 @@ async fn thaw_all(sys: &RealSystem, roster: &ManagedRoster, lock: &mut LockState
         }
     }
     lock.kill();
+    lock.frozen.clear();
     let _ = sys.vt().set_vt_switching(true).await;
+    let thawed = lock.audio.thawed();
+    if !thawed.is_empty() {
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        for uid in thawed {
+            resume_ward_audio(&passwd, uid);
+        }
+    }
+}
+
+/// Suspend a ward's sinks before their slice is frozen, so a playing card
+/// does not loop its last buffer. Bounded to
+/// [`crate::audio_hold::SUSPEND_BUDGET`]; no session is a quiet no-op.
+async fn suspend_ward_audio(passwd: &str, uid: u32) {
+    let Some(gid) = crate::audio_hold::primary_gid(passwd, uid) else {
+        return;
+    };
+    if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + crate::audio_hold::SUSPEND_BUDGET;
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::audio_hold::set_sinks_suspended(
+            &crate::audio_hold::BoundedRunner,
+            uid,
+            gid,
+            true,
+            deadline,
+        )
+    })
+    .await;
+}
+
+/// Resume a ward's sinks after a thaw, without holding up the tick.
+fn resume_ward_audio(passwd: &str, uid: u32) {
+    let Some(gid) = crate::audio_hold::primary_gid(passwd, uid) else {
+        return;
+    };
+    if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + crate::audio_hold::SUSPEND_BUDGET;
+    drop(tokio::task::spawn_blocking(move || {
+        crate::audio_hold::set_sinks_suspended(
+            &crate::audio_hold::BoundedRunner,
+            uid,
+            gid,
+            false,
+            deadline,
+        )
+    }));
+}
+
+/// Every locked tick: a playback stream still running for a frozen ward is
+/// their sound server looping its buffer. The root-installed server is killed
+/// (systemd restarts it after the thaw); any other owner is logged once.
+async fn stop_looping_audio(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
+    if locked.is_empty() {
+        return;
+    }
+    let locked = locked.to_vec();
+    let found = tokio::task::spawn_blocking(move || {
+        let proc_root = std::path::Path::new("/proc");
+        let mut found = Vec::new();
+        for ward in locked {
+            for (verdict, f, killed) in crate::audio_hold::locked_tick(
+                std::path::Path::new("/proc/asound"),
+                proc_root,
+                ward,
+                |pid| {
+                    (
+                        crate::ancestry::read_exe_link(pid),
+                        crate::ancestry::exe_owner_uid(pid),
+                    )
+                },
+                |f| crate::proc_facts::kill_if_unchanged(proc_root, f),
+            ) {
+                found.push((ward, verdict, f.name, f.pid, killed));
+            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+    for (uid, verdict, name, pid, killed) in found {
+        if !log.first(uid, &format!("audio:{name}")) {
+            continue;
+        }
+        match (verdict, killed) {
+            (crate::audio_hold::OwnerVerdict::Kill, true) => eprintln!(
+                "charterd: stopped {name} (pid {pid}) looping sound for locked uid {uid}; \
+                 it restarts after the thaw"
+            ),
+            _ => eprintln!(
+                "charterd: {name} (pid {pid}) is still playing sound for locked uid {uid}; left alone"
+            ),
+        }
+    }
 }
 
 /// The running on-display lock and the aftermath state that travels with it.
@@ -1002,6 +1100,8 @@ struct LockState {
     /// reason changes (a closed window, then a guardian's stand-down) must be
     /// replaced, or it keeps offering an ask that cannot help.
     proc_stood_down: bool,
+    /// The "Ask for more time" environment `proc` was spawned with.
+    proc_ask: Vec<(&'static str, String)>,
     /// Set when a running lock comes down (its session may have just died);
     /// cleared once the glass is confirmed on (or moved to) a live VT.
     vt_heal_pending: bool,
@@ -1012,11 +1112,136 @@ struct LockState {
     /// Display-manager restarts attempted for the CURRENT downed lock — see
     /// [`VT_HEAL_MAX_DM_RESTARTS`].
     vt_dm_restarts: u8,
+    /// Which escaped processes have already been named in the journal.
+    escape_log: crate::escape_sweep::LogOnce,
+    /// Each ward's lock state as the audio hold last saw it.
+    audio: crate::audio_hold::AudioEdges,
+    /// Set by the running lock once it holds the keyboard and pointer.
+    holding: Arc<std::sync::atomic::AtomicBool>,
+    /// When a lock that cannot take the input may next be helped.
+    rescue: GrabRescue,
+    /// Wards whose slice this daemon has frozen (as last applied).
+    frozen: std::collections::BTreeSet<u32>,
+}
+
+/// Usage is not charged while the ward is frozen by charterd's own lock.
+fn charge_while_frozen(
+    activity: charter_schedule::Activity,
+    frozen: bool,
+) -> charter_schedule::Activity {
+    if frozen {
+        charter_schedule::Activity::FrozenByCharter
+    } else {
+        activity
+    }
+}
+
+/// The line `charter-lock` writes to stdout once it holds the input.
+const LOCK_HOLDING_LINE: &str = "holding-input";
+
+/// How long a freshly spawned lock gets to take the input before the freeze.
+const LOCK_HOLD_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a rescue thaws the slice for the lock to take the input.
+const RESCUE_THAW: Duration = Duration::from_millis(500);
+
+/// Read the lock's reports until it exits; flag when it holds input.
+fn watch_lock_reports(out: std::process::ChildStdout, holding: &std::sync::atomic::AtomicBool) {
+    use std::io::BufRead as _;
+    for line in std::io::BufReader::new(out).lines() {
+        match line {
+            Ok(l) if l.trim() == LOCK_HOLDING_LINE => {
+                holding.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Poll the lock's holding flag for up to `limit`.
+async fn wait_for_hold(lock: &LockState, limit: Duration) {
+    let until = std::time::Instant::now() + limit;
+    while !lock.holding.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Back-off between rescues of a lock that cannot take the input: each thaw
+/// lets the ward's apps run for [`RESCUE_THAW`], so a grab held on purpose
+/// must not buy a steady share of unfrozen time.
+#[derive(Default)]
+struct GrabRescue {
+    next: Option<std::time::Instant>,
+    gap: Duration,
+}
+
+impl GrabRescue {
+    const FIRST: Duration = Duration::from_secs(4);
+    const MAX: Duration = Duration::from_secs(60);
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.next.is_none_or(|t| now >= t)
+    }
+
+    /// Record a rescue at `now`; the next waits twice as long, up to a minute.
+    fn record(&mut self, now: std::time::Instant) {
+        self.gap = if self.gap.is_zero() {
+            Self::FIRST
+        } else {
+            (self.gap * 2).min(Self::MAX)
+        };
+        self.next = Some(now + self.gap);
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What to do about the running lock on a locked tick.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldStep {
+    /// It holds input: VT switching may go off.
+    LockVt,
+    /// It is up but cannot take input: thaw briefly so it can.
+    Rescue,
+    /// Leave VT switching on and wait.
+    Wait,
+}
+
+/// VT switching is disabled only once a lock reports it holds input; a lock
+/// that is up without it is rescued when the back-off allows.
+fn hold_step(alive: bool, holding: bool, rescue_due: bool) -> HoldStep {
+    match (alive, holding, rescue_due) {
+        (true, true, _) => HoldStep::LockVt,
+        (true, false, true) => HoldStep::Rescue,
+        _ => HoldStep::Wait,
+    }
+}
+
+/// Thaw the ward's slice for at most [`RESCUE_THAW`] so whichever of their
+/// apps holds the grab can let go and the lock can take it, then refreeze.
+async fn rescue_grab(sys: &RealSystem, uid: u32, lock: &mut LockState) {
+    lock.rescue.record(std::time::Instant::now());
+    let slice = managed_freeze_target(uid);
+    if !is_valid_freeze_target(&slice) || !sys.freezer().exists(&slice).await {
+        return;
+    }
+    eprintln!("charterd: the lock cannot take the input for uid {uid}; thawing briefly to let it");
+    let _ = sys.freezer().thaw(&slice).await;
+    wait_for_hold(lock, RESCUE_THAW).await;
+    if let Err(e) = sys.freezer().freeze(&slice).await {
+        eprintln!("charterd: refreeze {slice} failed: {e}");
+    }
 }
 
 impl LockState {
     /// Kill + reap the running lock, if any; reports whether one was up.
     fn kill(&mut self) -> bool {
+        self.holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match self.proc.take() {
             Some((_, mut old)) => {
                 let _ = old.kill();
@@ -1187,14 +1412,17 @@ fn lock_reason_of(d: &ChildDecision) -> Option<charter_schedule::LockReason> {
 /// Whether the lock already running is the right one for this child now: the
 /// same child, and showing the same kind of wall. A stand-down card and an
 /// ordinary one differ (no ask, other words), so a flip either way replaces the
-/// running card; the freeze holds throughout.
+/// running card; the freeze holds throughout. So does a change to what its
+/// "Ask for more time" offers (a guardian added or removed a named time), or
+/// the ward would pick a choice that no longer exists.
 fn running_lock_is_current(
-    running_uid: u32,
-    running_stood_down: bool,
+    running: (u32, bool, &[(&'static str, String)]),
     uid: u32,
     stood_down: bool,
+    ask_env: &[(&'static str, String)],
 ) -> bool {
-    running_uid == uid && running_stood_down == stood_down
+    let (running_uid, running_stood_down, running_ask) = running;
+    running_uid == uid && running_stood_down == stood_down && running_ask == ask_env
 }
 
 /// The environment that turns on the lock panel's "Ask for more time", as
@@ -1232,6 +1460,18 @@ fn lock_ask_env(
         env.push(("CHARTER_LOCK_ASK_DEFAULT", default.clone()));
     }
     env
+}
+
+/// Whether `uid`'s lock may offer "Ask for more time": paired, and the
+/// pairing is bound to this ward.
+fn may_ask(paired: bool, bound: Option<u32>, uid: u32) -> bool {
+    paired && bound == Some(uid)
+}
+
+/// Which ward an approved extension credits: the uid recorded as asking when
+/// that is a lockable ward, else (an older record) the pairing's ward.
+fn credit_uid(recorded: Option<u32>, lockable: impl Fn(u32) -> bool, bound: u32) -> u32 {
+    recorded.filter(|u| lockable(*u)).unwrap_or(bound)
 }
 
 /// A guardian's stand-down is the one lock no ask can lift (the cap applies
@@ -1284,6 +1524,9 @@ struct LockSpawnCtx<'a> {
     /// a child with no named time — the ask stays untyped, as before.
     asks: &'a std::collections::BTreeMap<u32, LockAsk>,
     paired: bool,
+    /// The ward the pairing is bound to: the only one offered "Ask for more
+    /// time" (another child's ask would reach the guardian in their name).
+    ask_uid: Option<u32>,
     /// `Some` (paired) → derive a per-lock challenge + expected code and hand
     /// both to `charter-lock`; `None` (device-only) → no offline unlock.
     ///
@@ -1293,6 +1536,172 @@ struct LockSpawnCtx<'a> {
     /// unlock on the device — it must live in exactly one place and be wiped
     /// when that place drops.
     unlock_conv_key: Option<&'a [u8; 32]>,
+}
+
+/// SIGKILL every process of a locked ward that runs outside their slice and
+/// that charterd did not start (see [`crate::escape_sweep`]), on the blocking
+/// pool. Each kill re-checks the process through a pidfd first.
+async fn kill_escapees(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
+    if locked.is_empty() {
+        return;
+    }
+    let locked = locked.to_vec();
+    let (killed, bounded) = tokio::task::spawn_blocking(move || {
+        let root = std::path::Path::new("/proc");
+        let warden = crate::escape_sweep::Warden::current();
+        crate::escape_sweep::sweep_until_quiet(
+            root,
+            &locked,
+            &warden,
+            crate::escape_sweep::MAX_PASSES,
+            crate::escape_sweep::PASS_BUDGET,
+            |f| crate::proc_facts::kill_if_unchanged(root, f),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    if bounded {
+        eprintln!(
+            "charterd: a locked child's processes outside their session were still appearing \
+             after {} sweeps ({} killed this tick); the next tick continues",
+            crate::escape_sweep::MAX_PASSES,
+            killed.len()
+        );
+    }
+    for (uid, name, pid) in killed {
+        if log.first(uid, &name) {
+            eprintln!(
+                "charterd: killed {name} (pid {pid}), run by locked uid {uid} outside their session; \
+                 further kills of it are not logged"
+            );
+        }
+    }
+}
+
+/// Spawn the lock for `d` unless the right one is already running. Returns
+/// whether a new lock was spawned.
+async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockState) -> bool {
+    let passwd = ctx.passwd;
+    let lock_bin = ctx.lock_bin;
+    let lock_infos = ctx.infos;
+    let stood_down = is_stand_down(d);
+    let ask_env = lock_ask_env(
+        may_ask(ctx.paired, ctx.ask_uid, d.uid),
+        stood_down,
+        user_for_uid(passwd, d.uid).as_deref(),
+        ctx.asks.get(&d.uid),
+    );
+    let already = match lock.proc.as_mut() {
+        Some((u, c))
+            if running_lock_is_current(
+                (*u, lock.proc_stood_down, &lock.proc_ask),
+                d.uid,
+                stood_down,
+                &ask_env,
+            ) =>
+        {
+            c.try_wait().map(|w| w.is_none()).unwrap_or(false)
+        }
+        _ => false,
+    };
+    if !already {
+        lock.kill();
+        let (title, detail) = lock_text(d);
+        // The schedule/usage block: a computed "come back at …" detail
+        // beats the static reason line, and the week's hours render
+        // beneath it (the child's "when can I go on next?").
+        let info = lock_infos.get(&d.uid);
+        // A dormant device overrides the HEADLINE too, not just the
+        // reason: it locks as `Schedule` (the grant routing needs that)
+        // but has no allowed hours to be outside of.
+        let title = info
+            .and_then(|i| i.title.as_deref())
+            .unwrap_or(title)
+            .to_string();
+        let detail = info
+            .and_then(|i| i.detail.as_deref())
+            .unwrap_or(detail)
+            .to_string();
+        let lines = info.map(|i| i.lines.join("\n")).unwrap_or_default();
+        // Resolve the locked child's REAL display + X credentials from
+        // their live session (DM-agnostic). Fall back to CHARTER_DISPLAY /
+        // ~/.Xauthority only if the session env is unreadable.
+        let (display, session_xauth) = match tokio::task::spawn_blocking(active_session_x)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((disp, xa)) => (disp, xa),
+            None => (
+                std::env::var("CHARTER_DISPLAY").unwrap_or_else(|_| ":0".into()),
+                None,
+            ),
+        };
+        let mut cmd = Command::new(lock_bin);
+        cmd.env("DISPLAY", &display)
+            .env("CHARTER_LOCK_UID", d.uid.to_string())
+            .env("CHARTER_LOCK_TITLE", title)
+            .env("CHARTER_LOCK_DETAIL", detail)
+            .env("CHARTER_LOCK_LINES", lines);
+        // Paired only: the panel's "Ask for more time" (the request
+        // publishes via `charter ask-for-more` run AS the child, so
+        // the CLI's dimension routing reads the child's own time-left).
+        // Never on a stand-down: no grant can lift it, so the button
+        // would contradict "talk to them to come back on". The
+        // guardian-code unlock below is a separate path and stays.
+        for (key, value) in &ask_env {
+            cmd.env(key, value);
+        }
+        // Offline guardian unlock (paired only): a FRESH per-lock
+        // CHALLENGE the guardian answers in Kintrinsic. Derive the
+        // EXPECTED 8-digit code from the guardian↔machine conversation
+        // key and hand both to the lock; the lock compares the typed
+        // code (constant-time) and pauses on a match — no network, no
+        // clock, no memorized secret. A fresh challenge per lock means a
+        // shoulder-surfed code never carries to the next lockout. If
+        // entropy is momentarily unavailable we omit it, so the lock
+        // falls back to its device-only escape (never a predictable
+        // challenge).
+        if let Some(conv_key) = ctx.unlock_conv_key {
+            if let Some(challenge) = random_challenge() {
+                let expected = charter_crypto::unlock::unlock_code(conv_key, &challenge);
+                cmd.env("CHARTER_LOCK_CHALLENGE", &challenge)
+                    .env("CHARTER_LOCK_UNLOCK_EXPECT", expected);
+            }
+        }
+        // Prefer the display's own Xorg `-auth` cookie (root-readable,
+        // always valid); fall back to the session env, then ~/.Xauthority.
+        // Resolving the Xorg `-auth` cookie scans /proc — off the
+        // executor too (`display` is cloned into the closure).
+        let display_for_auth = display.clone();
+        let xorg_auth =
+            tokio::task::spawn_blocking(move || xorg_auth_for_display(&display_for_auth))
+                .await
+                .ok()
+                .flatten();
+        let xauth = xorg_auth
+            .or(session_xauth)
+            .or_else(|| home_for_uid(passwd, d.uid).map(|h| format!("{h}/.Xauthority")));
+        if let Some(xa) = xauth {
+            cmd.env("XAUTHORITY", xa);
+        }
+        // The lock reports on stdout once it holds the keyboard and
+        // pointer; until then VT switching stays on.
+        cmd.stdout(std::process::Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(out) = child.stdout.take() {
+                let flag = Arc::clone(&holding);
+                std::thread::spawn(move || watch_lock_reports(out, &flag));
+            }
+            lock.proc = Some((d.uid, child));
+            lock.proc_stood_down = stood_down;
+            lock.proc_ask = ask_env;
+            lock.holding = holding;
+            return true;
+        }
+    }
+    false
 }
 
 /// Apply each child's freeze/thaw to **their** app.slice, and show/kill the
@@ -1308,9 +1717,38 @@ async fn apply_child_decisions(
     show_lock: bool,
 ) {
     let passwd = ctx.passwd;
-    let lock_bin = ctx.lock_bin;
-    let lock_infos = ctx.infos;
-    let mut active_locked: Option<&ChildDecision> = None;
+    let active_locked: Option<&ChildDecision> = decisions
+        .iter()
+        .rfind(|d| roster.is_lockable(d.uid) && d.active && d.locked);
+    // Before any lock is spawned, and every locked tick after: nothing of a
+    // locked ward's may run outside their frozen slice (a cron job could
+    // otherwise close the lock or hold the input grab).
+    let locked_wards: Vec<u32> = decisions
+        .iter()
+        .filter(|d| d.locked && d.uid != 0 && roster.is_lockable(d.uid))
+        .map(|d| d.uid)
+        .collect();
+    kill_escapees(&locked_wards, &mut lock.escape_log).await;
+    // Silence each ward's sound before the freeze lands on it, and give it
+    // back after a thaw.
+    for d in decisions.iter().filter(|d| roster.is_lockable(d.uid)) {
+        match lock.audio.observe(d.uid, d.locked) {
+            crate::audio_hold::AudioStep::Suspend => suspend_ward_audio(passwd, d.uid).await,
+            crate::audio_hold::AudioStep::Resume => resume_ward_audio(passwd, d.uid),
+            crate::audio_hold::AudioStep::Nothing => {}
+        }
+    }
+    // Bring the lock up, painted, BEFORE the freeze: an app frozen while it
+    // holds a grab (an open menu, a captured mouse) can never release it, and
+    // the lock could then never take the input. Wait a bounded time for it to
+    // report that it holds input, then freeze anyway.
+    if show_lock {
+        if let Some(d) = active_locked {
+            if ensure_lock(ctx, d, lock).await {
+                wait_for_hold(lock, LOCK_HOLD_WAIT).await;
+            }
+        }
+    }
     for d in decisions {
         // Defense-in-depth: only ever freeze/lock a charter-managed CHILD — never
         // the parent/admin/root/system (the policy list is already roster-filtered;
@@ -1330,17 +1768,25 @@ async fn apply_child_decisions(
         // Re-applying the same state is a kernel no-op, so this never thrashes.
         if is_valid_freeze_target(&slice) {
             match reconcile_freeze(d.locked, sys.freezer().exists(&slice).await) {
-                Some(FreezeAction::Freeze) => {
-                    if let Err(e) = sys.freezer().freeze(&slice).await {
+                Some(FreezeAction::Freeze) => match sys.freezer().freeze(&slice).await {
+                    Ok(_) => {
+                        lock.frozen.insert(d.uid);
+                    }
+                    Err(e) => {
+                        lock.frozen.remove(&d.uid);
                         eprintln!("charterd: freeze {slice} failed: {e}");
                     }
-                }
+                },
                 Some(FreezeAction::Thaw) => {
+                    lock.frozen.remove(&d.uid);
                     if let Err(e) = sys.freezer().thaw(&slice).await {
                         eprintln!("charterd: thaw {slice} failed: {e}");
                     }
                 }
-                None => {} // no live session -> nothing to freeze (not an error)
+                // no live session -> nothing to freeze (not an error)
+                None => {
+                    lock.frozen.remove(&d.uid);
+                }
             }
         }
         for eff in &d.effects {
@@ -1368,10 +1814,9 @@ async fn apply_child_decisions(
                 );
             }
         }
-        if d.active && d.locked {
-            active_locked = Some(d);
-        }
     }
+
+    stop_looping_audio(&locked_wards, &mut lock.escape_log).await;
 
     // FreezeOnly (show_lock=false): freeze/thaw is applied above, but the lock
     // screen + VT lock are never driven.
@@ -1381,109 +1826,30 @@ async fn apply_child_decisions(
 
     match active_locked {
         Some(d) => {
-            let stood_down = is_stand_down(d);
-            let already = match lock.proc.as_mut() {
-                Some((u, c))
-                    if running_lock_is_current(*u, lock.proc_stood_down, d.uid, stood_down) =>
-                {
-                    c.try_wait().map(|w| w.is_none()).unwrap_or(false)
+            let alive = lock
+                .proc
+                .as_mut()
+                .is_some_and(|(_, c)| matches!(c.try_wait(), Ok(None)));
+            let holding = lock.holding.load(std::sync::atomic::Ordering::SeqCst);
+            match hold_step(alive, holding, lock.rescue.due(std::time::Instant::now())) {
+                HoldStep::LockVt => {
+                    lock.rescue.reset();
+                    let _ = sys.vt().set_vt_switching(false).await;
                 }
-                _ => false,
-            };
-            if !already {
-                lock.kill();
-                let (title, detail) = lock_text(d);
-                // The schedule/usage block: a computed "come back at …" detail
-                // beats the static reason line, and the week's hours render
-                // beneath it (the child's "when can I go on next?").
-                let info = lock_infos.get(&d.uid);
-                // A dormant device overrides the HEADLINE too, not just the
-                // reason: it locks as `Schedule` (the grant routing needs that)
-                // but has no allowed hours to be outside of.
-                let title = info
-                    .and_then(|i| i.title.as_deref())
-                    .unwrap_or(title)
-                    .to_string();
-                let detail = info
-                    .and_then(|i| i.detail.as_deref())
-                    .unwrap_or(detail)
-                    .to_string();
-                let lines = info.map(|i| i.lines.join("\n")).unwrap_or_default();
-                // Resolve the locked child's REAL display + X credentials from
-                // their live session (DM-agnostic). Fall back to CHARTER_DISPLAY /
-                // ~/.Xauthority only if the session env is unreadable.
-                let (display, session_xauth) = match tokio::task::spawn_blocking(active_session_x)
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    Some((disp, xa)) => (disp, xa),
-                    None => (
-                        std::env::var("CHARTER_DISPLAY").unwrap_or_else(|_| ":0".into()),
-                        None,
-                    ),
-                };
-                let mut cmd = Command::new(lock_bin);
-                cmd.env("DISPLAY", &display)
-                    .env("CHARTER_LOCK_UID", d.uid.to_string())
-                    .env("CHARTER_LOCK_TITLE", title)
-                    .env("CHARTER_LOCK_DETAIL", detail)
-                    .env("CHARTER_LOCK_LINES", lines);
-                // Paired only: the panel's "Ask for more time" (the request
-                // publishes via `charter ask-for-more` run AS the child, so
-                // the CLI's dimension routing reads the child's own time-left).
-                // Never on a stand-down: no grant can lift it, so the button
-                // would contradict "talk to them to come back on". The
-                // guardian-code unlock below is a separate path and stays.
-                for (key, value) in lock_ask_env(
-                    ctx.paired,
-                    stood_down,
-                    user_for_uid(passwd, d.uid).as_deref(),
-                    ctx.asks.get(&d.uid),
-                ) {
-                    cmd.env(key, value);
+                HoldStep::Rescue => {
+                    rescue_grab(sys, d.uid, lock).await;
+                    let held = lock.holding.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = sys.vt().set_vt_switching(!held).await;
                 }
-                // Offline guardian unlock (paired only): a FRESH per-lock
-                // CHALLENGE the guardian answers in Kintrinsic. Derive the
-                // EXPECTED 8-digit code from the guardian↔machine conversation
-                // key and hand both to the lock; the lock compares the typed
-                // code (constant-time) and pauses on a match — no network, no
-                // clock, no memorized secret. A fresh challenge per lock means a
-                // shoulder-surfed code never carries to the next lockout. If
-                // entropy is momentarily unavailable we omit it, so the lock
-                // falls back to its device-only escape (never a predictable
-                // challenge).
-                if let Some(conv_key) = ctx.unlock_conv_key {
-                    if let Some(challenge) = random_challenge() {
-                        let expected = charter_crypto::unlock::unlock_code(conv_key, &challenge);
-                        cmd.env("CHARTER_LOCK_CHALLENGE", &challenge)
-                            .env("CHARTER_LOCK_UNLOCK_EXPECT", expected);
-                    }
-                }
-                // Prefer the display's own Xorg `-auth` cookie (root-readable,
-                // always valid); fall back to the session env, then ~/.Xauthority.
-                // Resolving the Xorg `-auth` cookie scans /proc — off the
-                // executor too (`display` is cloned into the closure).
-                let display_for_auth = display.clone();
-                let xorg_auth =
-                    tokio::task::spawn_blocking(move || xorg_auth_for_display(&display_for_auth))
-                        .await
-                        .ok()
-                        .flatten();
-                let xauth = xorg_auth
-                    .or(session_xauth)
-                    .or_else(|| home_for_uid(passwd, d.uid).map(|h| format!("{h}/.Xauthority")));
-                if let Some(xa) = xauth {
-                    cmd.env("XAUTHORITY", xa);
-                }
-                if let Ok(child) = cmd.spawn() {
-                    lock.proc = Some((d.uid, child));
-                    lock.proc_stood_down = stood_down;
+                // No lock holding input: VT switching stays on, so a console
+                // is always a way out of a screen nobody can use.
+                HoldStep::Wait => {
+                    let _ = sys.vt().set_vt_switching(true).await;
                 }
             }
-            let _ = sys.vt().set_vt_switching(false).await;
         }
         None => {
+            lock.rescue.reset();
             if lock.kill() {
                 // A lock was up last tick: its session may have just ended,
                 // stranding the glass on a dead VT (see heal_stranded_vt).
@@ -1551,8 +1917,9 @@ async fn apply_child_decisions(
 /// re-read here from the `/proc` entry, never trusted from elsewhere), so root
 /// and every other user's processes are untouchable. The `blocked_by_uid` map
 /// is already filtered to managed, lockable children by the caller. SIGTERM is
-/// best-effort (a failed signal is never fatal). Returns the `(uid, pkg, pid)`
-/// terminations for the caller to log.
+/// best-effort (a failed signal is never fatal) and can be ignored, so the
+/// `(uid, pkg, pid)` it returns go to [`crate::term_watch::TermWatch`], which
+/// escalates to SIGKILL and reports a close only once the process is gone.
 /// NUL-split `/proc/<pid>/cmdline`. Empty when the process has gone or has no
 /// cmdline at all (kernel threads) — both of which must read as "no identity"
 /// rather than as an empty-string identity that matches every bare `pkg`.
@@ -1613,6 +1980,21 @@ where
 /// runtime is Chrome and who also block Chrome must not thereby kill their
 /// educational windows — that would be the original problem in a new hat.
 #[allow(clippy::type_complexity)]
+/// When this daemon started, in clock ticks since boot (0 if unreadable,
+/// which spares no older window).
+fn daemon_start_time() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| start_time_of(std::process::id()).unwrap_or(0))
+}
+
+/// A process's start time (field 22 of `stat`).
+fn start_time_of(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| crate::proc_facts::parse_stat(&s))
+        .map(|(_, t)| t)
+}
+
 fn terminate_blocked_processes(
     blocked_by_uid: &std::collections::BTreeMap<u32, Vec<String>>,
     site_apps_by_uid: &std::collections::BTreeMap<u32, Vec<charter_proto::LearningApp>>,
@@ -1626,6 +2008,8 @@ fn terminate_blocked_processes(
         Ok(e) => e,
         Err(_) => return acted,
     };
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let daemon_started = daemon_start_time();
     for entry in entries.flatten() {
         // Only numeric /proc entries are pids.
         let pid: u32 = match entry.file_name().to_str().and_then(|n| n.parse().ok()) {
@@ -1675,20 +2059,40 @@ fn terminate_blocked_processes(
         // A sanctioned educational window is spared BOTH the implied lockdown
         // and any explicit rule naming the runtime binary — decided once, up
         // front, so the two paths can never disagree.
+        let home = crate::device_limits::home_for_uid(&passwd, uid);
+        let home = home.as_deref();
         let sanctioned = sites.is_some_and(|apps| {
+            let ev = crate::site_app::RuntimeEvidence {
+                exe: exe.as_deref(),
+                exe_uid,
+                untampered: crate::ancestry::runtime_untampered_if_runtime(pid, &cmdline),
+                home,
+            };
+            // A window from a launcher older than this daemon is spared until
+            // it is closed (never free time); one started since is not.
+            let spared = |cmdline: &[String],
+                          ev: crate::site_app::RuntimeEvidence<'_>,
+                          started: Option<u64>| {
+                crate::site_app::is_sanctioned(cmdline, ev, apps)
+                    || (started.is_some_and(|t| t <= daemon_started)
+                        && crate::site_app::legacy_app_id(cmdline, ev, apps).is_some())
+            };
             // The browser process itself…
-            crate::site_app::is_sanctioned(&cmdline, exe_uid, apps)
+            spared(&cmdline, ev, start_time_of(pid))
                 // …or a renderer/GPU child of one. Their argv is Chromium's own
                 // business and bears no resemblance to a launch line, so the
                 // only way to ask "is this an educational window?" is to ask
                 // whether an ancestor is — using THAT ancestor's own exe_uid,
                 // never this process's, so a renderer under a forged browser
-                // does not inherit a sanction its own parent never earned.
-                || crate::ancestry::has_ancestor_matching(
-                    pid,
-                    crate::ancestry::read_proc,
-                    |id| crate::site_app::is_sanctioned(&id.cmdline, id.exe_uid, apps),
-                )
+                // does not inherit a sanction its own parent never earned. Only
+                // the runtime's own real binary shares it: anything else the
+                // window opens (a link handler's program) is an ordinary app.
+                || (crate::site_app::is_real_runtime_binary(exe.as_deref(), exe_uid)
+                    && crate::ancestry::has_ancestor_matching(
+                        pid,
+                        crate::ancestry::read_proc,
+                        |id| spared(&id.cmdline, id.evidence_for(home), id.start_time),
+                    ))
         });
 
         // Which blocked identity, if any, this process is an instance of.
@@ -1899,6 +2303,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // iteration to reach it saves regardless of cadence.
     let mut ledgers_saved_this_run = false;
     let mut lock = LockState::default();
+    let mut term_watch = crate::term_watch::TermWatch::default();
     let lock_bin =
         std::env::var("CHARTER_LOCK_BIN").unwrap_or_else(|_| "/usr/bin/charter-lock".into());
 
@@ -2118,7 +2523,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // end of the match, so one line after "serving …" the name was gone and
     // every user surface (CLI, tray, the lock's ask) read "daemon unavailable"
     // while enforcement ran on, headless and silent.
-    let _dbus_conn = match serve(broker.clone(), time_left_snapshots.clone()).await {
+    let _dbus_conn = match serve(
+        broker.clone(),
+        time_left_snapshots.clone(),
+        brokered_subject_hex.clone(),
+        config.child_limits_dir.clone(),
+    )
+    .await
+    {
         Ok(conn) => {
             // The signal pump only exists when a broker emits request updates.
             if let (Some(b), Some(rx)) = (broker.clone(), signal_rx) {
@@ -2237,6 +2649,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // The suspended-time counter at the previous iteration: a jump means the
     // machine slept, so the local link retries at once on the new network.
     let mut last_suspended = sys.clock().suspended_secs();
+    // The wall clock against CLOCK_BOOTTIME, for spotting a stepped clock.
+    let mut clock_guard = crate::clock_anchor::ClockGuard::load(crate::clock_anchor::ANCHOR_PATH);
+    reassert_approved_store().await;
     // Tell systemd we are up before the first tick, so `WatchdogSec` starts
     // counting from a daemon that is actually looping.
     crate::watchdog::ping();
@@ -2272,6 +2687,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         // or the local link (S7). Checked every fast tick, so it is acted on
         // within one tick whichever way it came.
         if link_control.released() {
+            let n = crate::enactors::exec_allow::withdraw_all(
+                &RealApprovedExecStore::default(),
+                &RealTrustDb,
+            )
+            .await;
+            if n > 0 {
+                eprintln!("charterd: withdrew {n} approved program(s) on release");
+            }
             restart_after_release(poller.as_ref(), ward_link.as_deref());
             return Ok(());
         }
@@ -2304,8 +2727,17 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         }
         // N1: the usage ledgers may drop a far-future day key back only while
         // the kernel reports the clock NTP-synchronised. Read every tick: a
-        // read-only `adjtimex` is one cheap syscall.
-        multi.set_clock_trusted(sys.clock().wall_clock_synchronised());
+        // read-only `adjtimex` is one cheap syscall. Synchronised is not
+        // proof, though (a ward's own NTP server can step it): a forward step
+        // within a boot beyond a few minutes keeps it untrusted, across a
+        // reboot, until the clock comes back or a day of synchronised running.
+        let synced = sys.clock().wall_clock_synchronised();
+        let (clock_stepped, clock_line) = clock_guard.observe(now, synced);
+        if let Some(line) = clock_line {
+            eprintln!("{line}");
+        }
+        multi.set_clock_trusted(synced && !clock_stepped);
+        multi.set_keep_pre_roll(clock_guard.step_open());
 
         // Who may be frozen/locked this tick: charter-managed CHILDREN only —
         // never the parent/admin/root/system (the lock-out-recovery guarantee).
@@ -2595,20 +3027,27 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             multi.set_stand_down(uid, stand_down);
         }
 
+        // The ward the pairing is for: the only one whose lock offers an ask.
+        let bound_ward_uid = brokered_subject_hex
+            .as_deref()
+            .and_then(|sh| crate::device_limits::uid_for_subject(&passwd, &configs, sh));
+
         // 1b) Apply any guardian-approved time.extend grants the broker enacted to
         //     the brokered child's LIVE ledger (so an extension actually extends/
         //     unlocks them, not just the D-Bus readout). Mapped subject -> uid via
         //     the child config that charter-pair bound; only drained once the uid
         //     resolves, so a not-yet-set-up child never loses an extension.
-        if let Some(uid) = brokered_subject_hex.as_deref().and_then(|sh| {
-            configs
-                .iter()
-                .find(|(_, c)| c.subject.as_deref() == Some(sh))
-                .and_then(|(u, _)| uid_for_user(&passwd, u))
-        }) {
+        if let Some(bound_uid) = bound_ward_uid {
             let pending =
                 std::mem::take(&mut *extension_inbox.lock().unwrap_or_else(|e| e.into_inner()));
             for p in pending {
+                // Credit whoever the request record says asked, not whoever
+                // the pairing is for.
+                let recorded = broker
+                    .as_ref()
+                    .and_then(|b| b.status(&p.req_id).into_iter().next())
+                    .and_then(|r| r.caller_uid);
+                let uid = credit_uid(recorded, |u| roster.is_lockable(u), bound_uid);
                 // A per-group grant (`bucket_id` set) credits that bucket's
                 // own pool; a TYPED grant (§Times, `time_id` set) credits that
                 // named time's own pool — never Free's, which would unlock
@@ -2808,6 +3247,10 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             }
             last_activity = activity;
         }
+        // A ward we have frozen behind our own lock is not using the
+        // machine, whatever the screen says: their time is not charged.
+        let activity =
+            charge_while_frozen(activity, active.is_some_and(|u| lock.frozen.contains(&u)));
         let learning_apps = active
             .map(|uid| multi.learning_apps(uid))
             .unwrap_or_default();
@@ -3448,6 +3891,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                     infos: &lock_infos,
                     asks: &lock_asks,
                     paired: broker.is_some(),
+                    ask_uid: bound_ward_uid,
                     unlock_conv_key: unlock_conv_key.as_deref(),
                 },
                 &roster,
@@ -3531,6 +3975,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             // …and the site-app runtime lockdown, which needs the sweep even
             // when nothing is blocked: a child with educational windows in
             // force has Chromium demoted from browser to runtime.
+            let mut sigtermed = Vec::new();
             if !blocked_by_uid.is_empty() || !site_apps_by_uid.is_empty() {
                 let map = blocked_by_uid.clone();
                 let sites = site_apps_by_uid.clone();
@@ -3538,10 +3983,30 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                     tokio::task::spawn_blocking(move || terminate_blocked_processes(&map, &sites))
                         .await
                         .unwrap_or_default();
-                for (uid, pkg, pid) in acted {
-                    eprintln!(
-                        "charterd: per-app rule — terminated blocked {pkg} (pid {pid}) for uid {uid}"
-                    );
+                sigtermed = acted;
+            }
+            // Follow each SIGTERM through: killed if the sweep still finds it
+            // two ticks later, and reported closed only once it has gone.
+            let mut watch = std::mem::take(&mut term_watch);
+            let (events, watch) = tokio::task::spawn_blocking(move || {
+                let root = std::path::Path::new("/proc");
+                let events = watch.tick(root, &sigtermed, |f| {
+                    crate::proc_facts::kill_if_unchanged(root, f)
+                });
+                (events, watch)
+            })
+            .await
+            .unwrap_or_default();
+            term_watch = watch;
+            for ev in events {
+                match ev {
+                    crate::term_watch::TermEvent::Closed { uid, pkg, pid } => eprintln!(
+                        "charterd: per-app rule — closed blocked {pkg} (pid {pid}) for uid {uid}"
+                    ),
+                    crate::term_watch::TermEvent::Killed { uid, pkg, pid } => eprintln!(
+                        "charterd: per-app rule — blocked {pkg} (pid {pid}) for uid {uid} \
+                         ignored SIGTERM; sent SIGKILL"
+                    ),
                 }
             }
         } else {
@@ -4007,6 +4472,24 @@ fn link_state_dir(key_path: &str) -> std::path::PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/charter"))
+}
+
+/// At start: approvals made before an upgrade get the store's current modes,
+/// and any shared entry from before per-ward storage is named in the journal
+/// (it keeps working for every ward until withdrawn).
+async fn reassert_approved_store() {
+    use charter_sys::effects::ApprovedExecStore as _;
+    match RealApprovedExecStore::default().reassert().await {
+        Ok(shared) if !shared.is_empty() => eprintln!(
+            "charterd: {} approved program(s) from before per-child approvals stay \
+             available to every child, as it is not recorded whose they were ({}); \
+             `charterd --withdraw-approved <sha256>` withdraws one",
+            shared.len(),
+            shared.join(", ")
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("charterd: could not re-assert the approved store's modes: {e}"),
+    }
 }
 
 /// The guardian pressed Disconnect and the release authenticated (S7), on the
@@ -4530,14 +5013,130 @@ mod tests {
     }
 
     #[test]
+    fn only_the_bound_ward_is_offered_an_ask_and_the_asker_is_credited() {
+        use super::{credit_uid, may_ask};
+        assert!(may_ask(true, Some(1001), 1001));
+        assert!(!may_ask(true, Some(1001), 1002));
+        assert!(!may_ask(true, None, 1001));
+        assert!(!may_ask(false, Some(1001), 1001));
+        let lockable = |u: u32| u == 1001 || u == 1002;
+        assert_eq!(credit_uid(Some(1002), lockable, 1001), 1002);
+        assert_eq!(credit_uid(None, lockable, 1001), 1001);
+        assert_eq!(credit_uid(Some(0), lockable, 1001), 1001);
+    }
+
+    #[test]
+    fn a_ward_frozen_behind_the_lock_is_not_charged() {
+        use super::charge_while_frozen;
+        use charter_schedule::Activity;
+        assert_eq!(
+            charge_while_frozen(Activity::Active, true),
+            Activity::FrozenByCharter
+        );
+        assert!(!charge_while_frozen(Activity::Active, true).counts());
+        assert_eq!(
+            charge_while_frozen(Activity::Active, false),
+            Activity::Active
+        );
+        assert_eq!(charge_while_frozen(Activity::Idle, false), Activity::Idle);
+    }
+
+    #[test]
+    fn vt_switching_goes_off_only_once_the_lock_holds_input() {
+        use super::{hold_step, HoldStep};
+        assert_eq!(hold_step(true, true, false), HoldStep::LockVt);
+        assert_eq!(hold_step(true, false, false), HoldStep::Wait);
+        assert_eq!(hold_step(true, false, true), HoldStep::Rescue);
+        // No lock up: nothing to rescue, and VT switching stays on.
+        assert_eq!(hold_step(false, false, true), HoldStep::Wait);
+        assert_eq!(hold_step(false, true, true), HoldStep::Wait);
+    }
+
+    #[test]
+    fn grab_rescues_back_off_to_a_minute() {
+        use super::{Duration, GrabRescue};
+        let t0 = std::time::Instant::now();
+        let mut r = GrabRescue::default();
+        assert!(r.due(t0));
+        r.record(t0);
+        assert!(!r.due(t0 + Duration::from_secs(3)));
+        assert!(r.due(t0 + Duration::from_secs(4)));
+        let mut gaps = Vec::new();
+        for _ in 0..8 {
+            r.record(t0);
+            gaps.push(r.gap.as_secs());
+        }
+        assert_eq!(gaps, vec![8, 16, 32, 60, 60, 60, 60, 60]);
+        r.reset();
+        assert!(r.due(t0));
+    }
+
+    #[test]
+    fn the_holding_report_sets_the_flag() {
+        use super::{watch_lock_reports, Command};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo starting; echo holding-input"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        watch_lock_reports(child.stdout.take().unwrap(), &flag);
+        let _ = child.wait();
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
     fn a_running_lock_is_replaced_when_it_flips_to_or_from_a_stand_down() {
-        assert!(super::running_lock_is_current(1002, false, 1002, false));
-        assert!(super::running_lock_is_current(1002, true, 1002, true));
+        assert!(super::running_lock_is_current(
+            (1002, false, &[]),
+            1002,
+            false,
+            &[]
+        ));
+        assert!(super::running_lock_is_current(
+            (1002, true, &[]),
+            1002,
+            true,
+            &[]
+        ));
         // Schedule card up, then the stand-down lands (and the reverse).
-        assert!(!super::running_lock_is_current(1002, false, 1002, true));
-        assert!(!super::running_lock_is_current(1002, true, 1002, false));
+        assert!(!super::running_lock_is_current(
+            (1002, false, &[]),
+            1002,
+            true,
+            &[]
+        ));
+        assert!(!super::running_lock_is_current(
+            (1002, true, &[]),
+            1002,
+            false,
+            &[]
+        ));
         // Another child's lock is never this child's.
-        assert!(!super::running_lock_is_current(1003, false, 1002, false));
+        assert!(!super::running_lock_is_current(
+            (1003, false, &[]),
+            1002,
+            false,
+            &[]
+        ));
+        // A named time added or removed: the card's choices are refreshed.
+        let before = vec![("CHARTER_LOCK_ASK_TIMES", "free\tFree time".to_string())];
+        let after = vec![(
+            "CHARTER_LOCK_ASK_TIMES",
+            "free\tFree time\nhomework\tHomework".to_string(),
+        )];
+        assert!(super::running_lock_is_current(
+            (1002, false, &before),
+            1002,
+            false,
+            &before
+        ));
+        assert!(!super::running_lock_is_current(
+            (1002, false, &before),
+            1002,
+            false,
+            &after
+        ));
     }
 
     #[test]
@@ -5375,11 +5974,13 @@ mod inventory_budget_tests {
         // The impostor: a genuine, root-owned bwrap running the governed app
         // id — indistinguishable from a system flatpak by the process alone.
         let impostor = crate::focus::FocusedProcess {
+            home: None,
             cmdline: vec!["/usr/bin/bwrap".into(), "org.kde.gcompris".into()],
             exe: Some("/usr/bin/bwrap".into()),
             exe_uid: Some(0),
             cgroup: None,
             pid: 0,
+            untampered: Some(true),
         };
 
         // Seed timed out ⇒ unknown ⇒ the arm fails CLOSED.

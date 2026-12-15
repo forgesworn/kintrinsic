@@ -17,6 +17,11 @@
 fn main() {
     use charterd::runtime::{run, DaemonConfig};
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.ends_with("-approved")) {
+        std::process::exit(approved_command(&args));
+    }
+
     eprintln!("charterd: starting — broker spine for org.forgesworn.charterd");
 
     let mut config = DaemonConfig::default();
@@ -35,6 +40,74 @@ fn main() {
     if let Err(e) = rt.block_on(run(config)) {
         eprintln!("charterd: fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Root's local hold on approved programs, run in place of the daemon:
+/// `--list-approved` lists them as `<uid or shared> <sha256>`;
+/// `--withdraw-approved [<uid>] <sha256>` withdraws one (the copy, its
+/// launcher and its trust; no uid names a shared entry from before
+/// per-child approvals).
+#[cfg(feature = "real")]
+fn approved_command(args: &[String]) -> i32 {
+    use charter_sys::effects::{ApprovedExecStore as _, RealApprovedExecStore, RealTrustDb};
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("charterd: approved programs are root's to manage");
+        return 1;
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("charterd: {e}");
+            return 1;
+        }
+    };
+    let store = RealApprovedExecStore::default();
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    match (args[0].as_str(), rest.as_slice()) {
+        ("--list-approved", []) => match rt.block_on(store.list_owned()) {
+            Ok(all) => {
+                for (owner, sha) in all {
+                    let who = owner.map_or("shared".to_string(), |u| u.to_string());
+                    println!("{who} {sha}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("charterd: {e}");
+                1
+            }
+        },
+        ("--withdraw-approved", [sha]) | ("--withdraw-approved", [_, sha]) => {
+            let owner = match rest.as_slice() {
+                [uid, _] => match uid.parse::<u32>() {
+                    Ok(u) => Some(u),
+                    Err(_) => {
+                        eprintln!("charterd: not a uid: {uid}");
+                        return 2;
+                    }
+                },
+                _ => None,
+            };
+            match rt.block_on(charterd::enactors::exec_allow::withdraw_approval(
+                &store,
+                &RealTrustDb,
+                owner,
+                sha,
+            )) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("charterd: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "usage: charterd --list-approved | charterd --withdraw-approved [<uid>] <sha256>"
+            );
+            2
+        }
     }
 }
 

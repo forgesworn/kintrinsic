@@ -6,7 +6,8 @@
 //! `SessionControl::show_lock` when the schedule/budget enforcer locks; the
 //! daemon terminates the process to unlock (dropping the X connection releases
 //! the grab automatically). It composes with the cgroup freeze (apps stopped)
-//! and the VT lock (no `Ctrl+Alt+Fn` escape).
+//! and the VT lock (no `Ctrl+Alt+Fn` escape), which charterd applies only once
+//! this reports on stdout that it holds the input.
 //!
 //! x11rb speaks the X11 protocol in pure Rust (no libxcb/Xlib C deps), so this
 //! builds on the headless gate; the live grab/draw runs on the desktop (VM).
@@ -508,20 +509,27 @@ fn unlock_panel_text(u: &UnlockState, now: Instant) -> LockText {
 /// journal is the only forensic trail for "why did the box shut down").
 /// `CHARTER_LOCK_DRYRUN=1` logs the action without executing it, so the panel
 /// can be exercised on a live desktop session.
+///
+/// For "Ask for more time" the result comes back on the returned channel
+/// (`true` only when `charter` accepted the ask), so the panel confirms only
+/// an ask that was actually sent.
 fn perform(
     action: Action,
     uid: Option<u32>,
     ask_time: Option<&str>,
     ask_minutes: u32,
     dry_run: bool,
-) {
+) -> Option<std::sync::mpsc::Receiver<bool>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let report = (action == Action::AskMoreTime).then_some(rx);
     if let Some(argv) = action_argv(action, uid, ask_time, ask_minutes) {
         eprintln!(
             "charter-lock: click -> {action:?} ({argv:?}){}",
             if dry_run { " [dry-run]" } else { "" }
         );
         if dry_run {
-            return;
+            let _ = tx.send(true);
+            return report;
         }
         // Fire-and-forget: never block the lock's event loop on the action
         // (terminate-user against a frozen session can wait out logind's stop
@@ -544,12 +552,34 @@ fn perform(
         {
             Ok(mut child) => {
                 std::thread::spawn(move || {
-                    let _ = child.wait();
+                    let ok = child.wait().is_ok_and(|s| s.success());
+                    let _ = tx.send(ok);
                 });
             }
-            Err(e) => eprintln!("charter-lock: action {argv:?} failed to spawn: {e}"),
+            Err(e) => {
+                eprintln!("charter-lock: action {argv:?} failed to spawn: {e}");
+                let _ = tx.send(false);
+            }
         }
+    } else {
+        let _ = tx.send(false);
     }
+    report
+}
+
+/// Shown while an ask is on its way to `charter`.
+const ASK_SENDING: &str = "Sending your ask…";
+/// Shown once `charter` accepted it.
+const ASK_SENT: &str = "Asked! Your guardian will see it shortly.";
+/// Shown when it was not accepted; the button comes back.
+const ASK_FAILED: &str = "That ask didn't go through. Try again, or pick another time.";
+
+/// Settle an ask on the panel: drop the sending (or an earlier failure)
+/// line and say how it went. Returns whether the ask button comes back.
+fn settle_ask(lines: &mut Vec<String>, accepted: bool) -> bool {
+    lines.retain(|l| l != ASK_SENDING && l != ASK_FAILED);
+    lines.push(if accepted { ASK_SENT } else { ASK_FAILED }.to_string());
+    !accepted
 }
 
 fn main() {
@@ -764,53 +794,92 @@ fn overlay_window(conn: &RustConnection, root: Window) -> Option<Window> {
     )
 }
 
-/// Grab the keyboard AND pointer for the lock window, verifying each reply's
-/// `GrabStatus` (not just that the request was sent). A grab can transiently
-/// fail — another client momentarily holds one, or the window isn't yet viewable
-/// during a compositor/WM restart — so retry briefly. A partial grab (one of the
-/// two) is released before the next attempt so we never spin holding half the
-/// input. Returns an error if input can't be fully seized after the retries; the
-/// caller exits non-zero and charterd re-spawns the lock next tick, rather than
-/// leaving a decorative panel that doesn't capture input.
-fn seize_input(conn: &RustConnection, win: Window) -> Result<(), Box<dyn Error>> {
+/// Try once to grab the keyboard AND pointer for the lock window, verifying
+/// each reply's `GrabStatus` (not just that the request was sent). A partial
+/// grab (one of the two) is released, so we never sit holding half the input.
+/// `Ok(false)` while another client holds a grab: an app frozen with a menu
+/// open holds it until charterd thaws it briefly, so the caller keeps trying
+/// rather than exiting, with the panel already painted.
+fn try_seize(conn: &RustConnection, win: Window) -> Result<bool, Box<dyn Error>> {
     use x11rb::protocol::xproto::GrabStatus;
-    const ATTEMPTS: u32 = 10;
-    for attempt in 0..ATTEMPTS {
-        let kb = conn
-            .grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
-            .reply()?;
-        let ptr = conn
-            .grab_pointer(
-                true,
-                win,
-                EventMask::BUTTON_PRESS,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                win,
-                NONE,
-                CURRENT_TIME,
-            )?
-            .reply()?;
-        if kb.status == GrabStatus::SUCCESS && ptr.status == GrabStatus::SUCCESS {
-            return Ok(());
-        }
-        // Release whichever half succeeded before retrying.
-        if kb.status == GrabStatus::SUCCESS {
-            conn.ungrab_keyboard(CURRENT_TIME)?;
-        }
-        if ptr.status == GrabStatus::SUCCESS {
-            conn.ungrab_pointer(CURRENT_TIME)?;
-        }
-        conn.flush()?;
-        eprintln!(
-            "charter-lock: input grab attempt {}/{ATTEMPTS} failed (kb={:?}, ptr={:?}); retrying",
-            attempt + 1,
-            kb.status,
-            ptr.status,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let kb = conn
+        .grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
+        .reply()?;
+    let ptr = conn
+        .grab_pointer(
+            true,
+            win,
+            EventMask::BUTTON_PRESS,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            win,
+            NONE,
+            CURRENT_TIME,
+        )?
+        .reply()?;
+    if kb.status == GrabStatus::SUCCESS && ptr.status == GrabStatus::SUCCESS {
+        return Ok(true);
     }
-    Err("could not seize keyboard/pointer input after retries (another grab held?)".into())
+    if kb.status == GrabStatus::SUCCESS {
+        conn.ungrab_keyboard(CURRENT_TIME)?;
+    }
+    if ptr.status == GrabStatus::SUCCESS {
+        conn.ungrab_pointer(CURRENT_TIME)?;
+    }
+    conn.flush()?;
+    Ok(false)
+}
+
+/// The line charterd waits for on stdout before it disables VT switching.
+const HOLDING_LINE: &str = "holding-input";
+
+/// Tracks the input grab: says once when it is first held, and logs the
+/// first failure rather than every retry.
+#[derive(Default)]
+struct GrabState {
+    held: bool,
+    failures: u32,
+}
+
+impl GrabState {
+    /// Record one attempt. Returns the line to report when input was just
+    /// taken, and whether this failure is worth a log line.
+    fn note(&mut self, ok: bool) -> (Option<&'static str>, bool) {
+        if ok {
+            let first = !self.held;
+            self.held = true;
+            (first.then_some(HOLDING_LINE), false)
+        } else {
+            self.failures += 1;
+            (None, self.failures == 1)
+        }
+    }
+}
+
+/// One grab attempt, reported to charterd (stdout) and the journal (stderr).
+fn seize_step(
+    conn: &RustConnection,
+    win: Window,
+    grab: &mut GrabState,
+) -> Result<(), Box<dyn Error>> {
+    if grab.held {
+        return Ok(());
+    }
+    let ok = try_seize(conn, win)?;
+    match grab.note(ok) {
+        (Some(line), _) => {
+            use std::io::Write as _;
+            eprintln!("charter-lock: holding keyboard and pointer");
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+        (None, true) => eprintln!(
+            "charter-lock: another client holds the input; painted, and retrying until it is free"
+        ),
+        _ => {}
+    }
+    Ok(())
 }
 
 fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
@@ -867,13 +936,6 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
         win,
         &x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
     )?;
-
-    // Seize all input so nothing behind the lock can be reached. The grab reply
-    // STATUS must be checked — `?` alone only catches request I/O, not an
-    // AlreadyGrabbed/NotViewable/Frozen grab, and a lock that paints without
-    // actually holding the grab lets keystrokes reach the window behind it (a
-    // direct escape for a motivated ward). Fails hard if input can't be seized.
-    seize_input(&conn, win)?;
 
     let title_font = load_font("CHARTER_LOCK_FONT_BOLD", TITLE_TTF)?;
     let body_font = load_font("CHARTER_LOCK_FONT", BODY_TTF)?;
@@ -972,6 +1034,19 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
         Ok(())
     };
     paint(&canvas, true)?;
+    conn.flush()?;
+    // Paint first, then seize all input so nothing behind the lock can be
+    // reached. A grab another client holds is retried every loop below, with
+    // the reason already on screen; charterd keeps VT switching on until this
+    // reports that input is held.
+    let mut grab = GrabState::default();
+    for _ in 0..10 {
+        seize_step(&conn, win, &mut grab)?;
+        if grab.held {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // One-shot forensics: prove the panel's pixels landed on the overlay (the
     // journal is all we get to see from a frozen child session).
     if let Some(ov) = overlay {
@@ -987,6 +1062,8 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
         }
     }
     let mut last_tick = std::time::Instant::now();
+    // The outcome of an ask still being sent.
+    let mut ask_pending: Option<std::sync::mpsc::Receiver<bool>> = None;
     loop {
         while let Some(event) = conn.poll_for_event()? {
             match event {
@@ -1016,7 +1093,7 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                             paint(&canvas, true)?;
                             continue;
                         }
-                        perform(
+                        let report = perform(
                             action,
                             uid,
                             picker.time_arg(ask_sel.get()),
@@ -1024,11 +1101,12 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                             dry_run,
                         );
                         if action == Action::AskMoreTime {
-                            // One-shot: swap the primary for a confirmation
-                            // line so the child knows the ask is on its way.
+                            // Hide the button while it is sent; the outcome
+                            // (below) confirms it or brings the button back.
                             can_ask = false;
-                            text.lines
-                                .push("Asked! Your guardian will see it shortly.".into());
+                            ask_pending = report;
+                            text.lines.retain(|l| l != ASK_FAILED);
+                            text.lines.push(ASK_SENDING.into());
                             buttons =
                                 layout(dims.get().0, dims.get().1, text.lines.len() as u16, false);
                             canvas = compose(&text, &buttons);
@@ -1232,6 +1310,21 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                 _ => {}
             }
         }
+        seize_step(&conn, win, &mut grab)?;
+        let settled = match ask_pending.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(ok)) => Some(ok),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(false),
+            _ => None,
+        };
+        if let Some(ok) = settled {
+            ask_pending = None;
+            can_ask = settle_ask(&mut text.lines, ok);
+            if !unlock.as_ref().is_some_and(|u| u.active) && !recovery_notice {
+                buttons = layout(dims.get().0, dims.get().1, text.lines.len() as u16, can_ask);
+                canvas = compose(&text, &buttons);
+                paint(&canvas, true)?;
+            }
+        }
         if last_tick.elapsed() >= Duration::from_secs(1) {
             // While the unlock panel is up, recompose it each tick so the
             // rate-limit countdown ("wait Ns") ticks down live.
@@ -1282,6 +1375,38 @@ mod tests {
         // blank env is ignored, falls through to default
         let t = LockText::resolve(Some("   ".into()), None, None, &[]);
         assert_eq!(t.title, "Time's up for now");
+    }
+
+    #[test]
+    fn only_an_accepted_ask_is_confirmed_and_a_refused_one_can_be_retried() {
+        let mut lines = vec!["Time's up".to_string(), ASK_SENDING.to_string()];
+        assert!(settle_ask(&mut lines, false));
+        assert_eq!(lines, ["Time's up", ASK_FAILED]);
+        // A retry replaces the failure line rather than stacking it.
+        lines.push(ASK_SENDING.to_string());
+        assert!(!settle_ask(&mut lines, true));
+        assert_eq!(lines, ["Time's up", ASK_SENT]);
+    }
+
+    #[test]
+    fn a_failed_spawn_reports_the_ask_as_not_sent() {
+        // No CHARTER_LOCK_USER in a test run: the ask has no argv at all.
+        if std::env::var("CHARTER_LOCK_USER").is_ok() {
+            return;
+        }
+        let rx = perform(Action::AskMoreTime, Some(1001), None, 15, false).unwrap();
+        assert!(!rx.recv().unwrap());
+        assert!(perform(Action::NextAskTime, None, None, 15, false).is_none());
+    }
+
+    #[test]
+    fn the_grab_is_reported_once_and_a_failure_logged_once() {
+        let mut g = GrabState::default();
+        assert_eq!(g.note(false), (None, true));
+        assert_eq!(g.note(false), (None, false));
+        assert_eq!(g.note(true), (Some(HOLDING_LINE), false));
+        assert_eq!(g.note(true), (None, false));
+        assert_eq!(HOLDING_LINE, "holding-input");
     }
 
     #[test]
