@@ -13,7 +13,8 @@ on:
       - 'tsconfig.json'
       - 'eslint.config.*'
       - 'vitest.config.*'
-      - '.github/workflows/ci.yml'
+      - 'scripts/release/**'
+      - '.github/**'
   pull_request:
     branches: [main, dev]
     paths:
@@ -24,7 +25,8 @@ on:
       - 'tsconfig.json'
       - 'eslint.config.*'
       - 'vitest.config.*'
-      - '.github/workflows/ci.yml'
+      - 'scripts/release/**'
+      - '.github/**'
 
 # A newer push supersedes the run in flight — never pay for both.
 concurrency:
@@ -51,3 +53,4 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npx vitest run --coverage
+      - run: node --test scripts/release/*.test.mjs

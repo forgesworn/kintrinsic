@@ -7,8 +7,11 @@ version: 2
 # the cargo block below and orphan every Rust dependency again.
 #
 # Tiering:
-#   patch + minor  -> grouped, auto-merged on green CI
-#   major          -> individual PR, manual review
+#   npm dev-dependency patch + minor -> grouped, auto-merged on green CI
+#   everything else (cargo, production npm, actions, majors) -> manual review
+# Every ecosystem waits seven days after a release before it is proposed
+# (cooldown), so a compromised release is usually pulled before it reaches us.
+# Security updates ignore the cooldown.
 #   TS / Node / framework majors -> ignored here, upgraded deliberately
 
 updates:
@@ -20,6 +23,8 @@ updates:
       # minutes. Restore weekly when the repos go public and minutes are free.
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
@@ -53,6 +58,8 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
@@ -84,6 +91,8 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope

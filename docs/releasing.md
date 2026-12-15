@@ -148,6 +148,23 @@ produce byte-identical output from the same source. `--from-draft` is
 additive: it exists so a build that already happened in CI, under the
 `release` Environment's reviewer gate, doesn't need repeating by hand.
 
+## Dependency updates
+
+The shipped dependency set must not change without a person reading it.
+
+- Dependabot waits seven days after an upstream release before proposing it
+  (`cooldown`, every ecosystem). Security updates are not delayed.
+- Only npm development dependencies, patch or minor, from the `dev-minor`
+  group, are auto-merged, and only when the PR changes nothing but the root
+  `package.json` and `package-lock.json` and other checks have run and passed.
+  A PR that no other check runs on is left open with a notice.
+- Cargo updates, production npm dependencies, GitHub Actions and every major
+  are reviewed and merged by hand.
+- The draft release notes list the lockfile changes (added, removed and
+  changed packages in every committed `Cargo.lock` and `package-lock.json`)
+  since the previous tag of the same kind. Read them before publishing.
+- The release workflow restores no cache in any job.
+
 ## The apt repository
 
 Linux machines can track the `kintrinsic` package through a signed apt

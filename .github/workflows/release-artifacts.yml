@@ -454,6 +454,14 @@ jobs:
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
     steps:
+      # Full history and tags, to list lockfile changes since the last release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
       - name: Download the built artifact
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
@@ -497,6 +505,16 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # The shipped dependency set can change without a human reading a
+          # diff, so put the lockfile changes since the last tag in the notes.
+          PREFIX="${TAG%%-v*}"
+          PREV=$(git tag --list "${PREFIX}-v*" --sort=-v:refname | grep -vxF "$TAG" | head -n 1 || true)
+          LOCKS=$(node scripts/release/lockfile-changes.mjs "$PREV" "refs/tags/$TAG")
+          NOTES="Draft built by CI from $SHA. Do not publish from the GitHub UI: verify and publish with \`node scripts/release/publish-release.mjs --from-draft $TAG\` (see docs/releasing.md).
+
+          Read the lockfile changes below before publishing.
+
+          $LOCKS"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             IS_DRAFT=$(gh release view "$TAG" --repo "$REPO" --json isDraft -q .isDraft)
             if [ "$IS_DRAFT" != "true" ]; then
@@ -517,5 +535,5 @@ jobs:
           else
             gh release create "$TAG" dist/* --repo "$REPO" \
               --draft --title "$TAG" \
-              --notes "Draft built by CI from $SHA. Do not publish from the GitHub UI: verify and publish with \`node scripts/release/publish-release.mjs --from-draft $TAG\` (see docs/releasing.md)."
+              --notes "$NOTES"
           fi

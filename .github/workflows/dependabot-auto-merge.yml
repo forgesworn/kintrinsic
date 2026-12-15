@@ -1,8 +1,11 @@
 name: Dependabot auto-merge
 
-# Auto-merges dependabot PRs for patch/minor bumps once required checks pass.
-# Majors are never auto-merged -- they open a normal PR for deliberate review.
-# Security advisories always open their own PR and follow the same gate.
+# Auto-merges ONLY npm development-dependency bumps (patch or minor, from the
+# dev-minor group) once the other checks pass, and only when the PR touches
+# nothing but the root package.json and package-lock.json. Cargo, production
+# npm dependencies, GitHub Actions and majors are never auto-merged: they ship
+# in the daemon, the apps or the release chain, so a person reads them.
+# A PR that no other check runs on is left open, with a notice.
 #
 # Synced from forgesworn/.github/templates/dependabot/dependabot-auto-merge.yml.
 
@@ -29,14 +32,24 @@ jobs:
       #
       # So wait for the checks explicitly instead. Everything except this job's
       # own check run must finish, and all of it must pass, before we merge.
-      - name: Wait for CI, then merge patch/minor
-        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+      - name: Wait for CI, then merge npm dev patch/minor
+        if: >-
+          steps.meta.outputs.package-ecosystem == 'npm_and_yarn' &&
+          steps.meta.outputs.dependency-group == 'dev-minor' &&
+          (steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor')
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           SELF: ${{ github.job }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Belt and braces: only the root npm manifest and lockfile may change.
+          outside=$(gh pr diff "$PR_URL" --name-only | grep -vxE 'package\.json|package-lock\.json' || true)
+          if [ -n "$outside" ]; then
+            echo "::notice::not auto-merging, the PR touches other files: $outside"
+            exit 0
+          fi
+          empty=0
           # Poll rather than `gh pr checks --watch`: --watch also waits on THIS
           # job, which can never finish while it is waiting on itself.
           for _ in $(seq 1 120); do
@@ -47,6 +60,19 @@ jobs:
             if [ -n "$failed" ]; then
               echo "::error::not merging, these checks failed: $failed"
               exit 1
+            fi
+            if [ "$(jq 'length' <<<"$others")" = "0" ]; then
+              empty=$((empty + 1))
+              # No other check ever appeared (path filters skipped them all):
+              # nothing vouches for this PR, so leave it for a person.
+              if [ "$empty" -ge 6 ]; then
+                msg="no other checks ran on this PR, so it was not auto-merged. Review and merge it by hand."
+                echo "::notice::$msg"
+                echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            else
+              empty=0
             fi
             if [ "$pending" = "0" ] && [ "$(jq 'length' <<<"$others")" != "0" ]; then
               echo "all checks green, merging"
