@@ -1835,13 +1835,18 @@ events fall outside the filter the device sent (a relay that ignores
 **Flooded seconds.** `until` cannot split a second, so when one second holds
 more events than a relay serves in a page, the rest of that second cannot be
 paged to: junk stamped with the same second as a guardian's wrap could hide
-it. A page of one second alone holding 100 or more events (no relay's page
-cap is lower, and a guardian's wraps to one device never share a second that
-densely) marks that second **flooded** on that relay. The read still steps
-below it, so older events are read, but the second stays owed by that relay,
-which is then not read across the whole window. Later polls ask for it again
-with `since = until =` that second; once a page of it holds fewer than 100
-events it has been read. Each poll reports how many seconds were found
+it. A page of one second alone that brings nothing new marks that second
+**flooded** on that relay when the relay may have cut it short: it holds 100
+or more events (a guardian's wraps to one device never share a second that
+densely); or it holds as many as the largest page this relay was shown, in
+this read, to cut short (a page below it brought events it had room for),
+which covers a relay capping its pages below 100; or the step below it still
+brings events, which it had room for. A short last page with nothing below
+it never counts: a lone wrap in its own second is not a flood. The read
+still steps below a flooded second, so older events are read, but the second
+stays owed by that relay, which is then not read across the whole window.
+Later polls ask for it again with `since = until =` that second; once a page
+of it falls short of both bounds it has been read. Each poll reports how many seconds were found
 flooded (`PollCounts.flooded_seconds`).
 
 A relay read that ends at a page with nothing new, with no flooded second
