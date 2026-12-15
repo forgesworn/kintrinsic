@@ -367,3 +367,45 @@ async fn device_commands_sort_releases_and_screen_lock_resets_from_one_query() {
     assert_eq!(resets[0].0.id, reset.id);
     assert_eq!(t.poll_releases(0, NOW).await.unwrap().len(), 1);
 }
+
+/// Records every filter it is asked for.
+#[derive(Clone, Default)]
+struct RecordingRelay(std::sync::Arc<std::sync::Mutex<Vec<charter_sys::relay::Filter>>>);
+
+#[async_trait::async_trait]
+impl charter_sys::relay::RelayTransport for RecordingRelay {
+    async fn publish(
+        &self,
+        _relays: &[String],
+        _ev: NostrEvent,
+    ) -> Vec<(String, charter_sys::relay::PublishOutcome)> {
+        Vec::new()
+    }
+    async fn query(
+        &self,
+        _relays: &[String],
+        filter: charter_sys::relay::Filter,
+    ) -> Result<Vec<NostrEvent>, charter_sys::relay::RelayIoError> {
+        self.0.lock().unwrap().push(filter);
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn wrap_queries_ask_for_nothing_past_the_jitter_bound() {
+    let relay = RecordingRelay::default();
+    let t = CharterTransport::new(
+        relay.clone(),
+        ScriptedEntropy::new(7),
+        secret(0x11),
+        TestGuardian::new().pubkey(),
+        vec!["wss://r".into()],
+    );
+    let _ = t.poll_clauses(NOW - 10, NOW).await;
+    let _ = t.poll_pair_offers(NOW - 10, NOW).await;
+    let seen = relay.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for f in seen {
+        assert_eq!(f.until, Some(NOW + nip59::MAX_JITTER_SECS));
+    }
+}

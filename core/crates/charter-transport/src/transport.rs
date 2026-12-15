@@ -125,9 +125,10 @@ pub struct ReceivedPairOffer {
 }
 
 /// Default [`CharterTransport`] inbound cap: eight relays' worth of the
-/// per-relay fetch ceiling (`charter-sys` `MAX_EVENTS_PER_QUERY`, 1024), so a
-/// poll never discards a fetched event without looking at it.
-pub const DEFAULT_MAX_INBOUND: usize = 8 * 1024;
+/// per-relay fetch ceiling (`charter-sys` `MAX_EVENTS_PER_QUERY`, 1024, times
+/// its `MAX_PAGES_PER_QUERY`, 4), so a poll never discards a fetched event
+/// without looking at it.
+pub const DEFAULT_MAX_INBOUND: usize = 8 * 4 * 1024;
 
 /// The device transport. Holds the machine secret (for ECDH + sealing) and the
 /// pinned guardian pubkey + relays.
@@ -469,6 +470,8 @@ impl<R: RelayTransport, E: Entropy> CharterTransport<R, E> {
             kinds: vec![kinds::GIFT_WRAP],
             p_tags: vec![self.machine_pk],
             since: Some(since),
+            // Nothing past the jitter bound would open (see `open_wrap`).
+            until: Some(now.saturating_add(nip59::MAX_JITTER_SECS)),
             ..Default::default()
         };
         let wraps = self.relay.query(&self.relays, filter).await?;
@@ -510,6 +513,8 @@ impl<R: RelayTransport, E: Entropy> CharterTransport<R, E> {
             kinds: vec![kinds::GIFT_WRAP],
             p_tags: vec![self.machine_pk],
             since: Some(since),
+            // Nothing past the jitter bound would open (see `open_wrap`).
+            until: Some(now.saturating_add(nip59::MAX_JITTER_SECS)),
             ..Default::default()
         };
         let wraps = self.relay.query(&self.relays, filter).await?;

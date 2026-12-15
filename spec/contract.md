@@ -1765,6 +1765,12 @@ start and on its first poll after more than an hour without a successful one
 (a round in which at least one relay answered); otherwise `since = now - 2
 days`. A device therefore collects a clause sent while it was off or offline
 for up to 30 days. Older than that, it does not, and the guardian must resend.
+The query also carries `until = now + 2 days`, which the device enforces on
+what a relay returns: a wrap from further ahead would not open, and asking
+for one would let future-dated junk fill a relay's newest-first result for
+good. When a relay's result stops at the device's per-query ceiling, the
+device asks again `until` the oldest `created_at` it was given, a few pages
+deep, so a flood of newer junk cannot hide an older guardian wrap.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its
