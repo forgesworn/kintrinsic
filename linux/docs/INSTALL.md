@@ -76,6 +76,23 @@ It's safe to re-run. It takes the child out of `sudo`/`wheel`/`admin`/`adm`/
 `/etc/charter/charterd.env` (so the lock screen can reach their session), and
 starts the `charterd` service.
 
+Before it changes anything, setup checks that **another administrator can
+really sign in** (an account in `sudo`/`wheel`/`admin` with a password that is
+set, not locked and not expired, and a real shell). A disabled or expired
+account that is merely listed in `sudo` does not count, and setup stops. If
+anything fails part-way, the child's previous groups are put back, and the
+starting groups are recorded in `/var/lib/charter/setup-backup/<child>.groups`.
+
+Setup also stops the child using **cron and `at`**, whose jobs run outside the
+frozen session: their name is added to `/etc/cron.deny` and `/etc/at.deny` (or
+removed from `/etc/cron.allow` / `/etc/at.allow` where those exist; other
+accounts' entries are never touched). Any crontab or `at` jobs they already
+had are moved aside, root-only, to `/var/lib/charter/cron-guard/<child>/` and
+reported, not deleted. Put it all back with `sudo charter-setup --unmanage
+kid` (this undoes only the cron/`at` step; group memberships are restored as
+described under Full undo below). Upgrading the package applies the same
+guard to children set up by an earlier release.
+
 > ⚠ **rough edge:** the group change only takes effect on the child's
 > **next login**. If they're already logged in, Kintrinsic Setup offers to
 > end their session right there so the lockdown applies immediately —
@@ -351,6 +368,9 @@ undoing that means putting each one back, not just `sudo`.
 
 ```sh
 sudo systemctl disable --now charterd.service   # stop enforcing
+sudo charter-setup --unmanage kid               # give back cron / at
+# (the groups the child was in before setup are listed in
+#  /var/lib/charter/setup-backup/kid.groups)
 # Restore every group charter-setup strips (only add back the ones the
 # account actually had before setup — see the note above):
 sudo gpasswd -a kid sudo

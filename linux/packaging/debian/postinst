@@ -24,6 +24,16 @@ case "$1" in
                 /etc/apt/sources.list.d/kintrinsic.sources 2>/dev/null \
                 || echo "kintrinsic: warning: could not add the apt source; see https://kintrinsic.app/download" >&2
         fi
+        # Wards set up by an earlier release get the cron/at guard too (jobs
+        # there run outside the frozen slice). Idempotent, never fatal, and it
+        # only edits the ward's own entries; `charter-setup --unmanage <user>`
+        # reverses it.
+        if [ -x /usr/sbin/charter-setup ] && getent group charter-managed >/dev/null 2>&1; then
+            for ward in $(getent group charter-managed | cut -d: -f4 | tr ',' ' '); do
+                /usr/sbin/charter-setup --cron-guard "$ward" \
+                    || echo "kintrinsic: warning: could not restrict cron/at for $ward; run: charter-setup --cron-guard $ward" >&2
+            done
+        fi
         systemctl daemon-reload || true
         # Reload D-Bus so the system.d policy for org.forgesworn.charterd applies.
         systemctl reload dbus 2>/dev/null || systemctl reload dbus-broker 2>/dev/null || true
