@@ -88,13 +88,12 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
     try {
       const { decryptGuardianBackup } = await import("../signer/keyBackup");
       const backup = await decryptGuardianBackup(restoreBlob, pass);
-      const pk = await restoreGuardianKey(backup.secret);
+      // The v2 blob carries the household: it is staged and checked before
+      // the key switches, and nothing changes if either does not land.
+      const pk = await restoreGuardianKey(backup.secret, backup.stateJson ?? undefined);
       // They hold a backup of exactly this key — no reminder needed.
       markKeyBackedUp(pk);
       if (backup.stateJson) {
-        // The v2 blob carries the household — install it and boot from it.
-        const { importPersistedState } = await import("../store/store");
-        importPersistedState(backup.stateJson);
         setOk(`Restored guardian ${shortNpub(pk)} and your family — reloading.`);
         setTimeout(() => window.location.reload(), 1500);
       } else {

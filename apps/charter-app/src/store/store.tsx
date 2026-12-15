@@ -65,8 +65,8 @@ import type { DecisionContext, GiftOptions, InstallDecision, SignOutcome, Signer
 import { catalogLookup } from "../data/appCatalog";
 import {
   guardianPubkeyHex,
-  importGuardianKey,
   loadOrCreateGuardianKey,
+  stageGuardianKey,
 } from "../signer/guardianKey";
 import { resolveChildTarget } from "../signer/resolveChild";
 import {
@@ -279,12 +279,44 @@ let persistenceFrozen = false;
  *  freezes further persistence — the caller reloads the app so the store
  *  boots from the restored state. */
 export function importPersistedState(json: string): void {
-  const parsed: unknown = JSON.parse(json);
-  if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { children?: unknown }).children)) {
+  stageRestoredHousehold(json);
+}
+
+/**
+ * Write a restored household and read it back, with persistence frozen so the
+ * live state cannot write over it. Returns the undo, which puts the previous
+ * household back and unfreezes persistence. Throws, having undone everything,
+ * when the backup's household is unusable or did not land.
+ */
+function stageRestoredHousehold(json: string): () => void {
+  if (reviveState(json, makeEmpty() as CharterState).kind !== "ok") {
     throw new Error("that backup's family data is not usable");
   }
+  let previous: string | null = null;
+  try {
+    previous = localStorage.getItem(STORAGE_KEY);
+  } catch {
+    // Unreadable storage: the write below will fail too and be reported.
+  }
+  const undo = () => {
+    try {
+      if (previous === null) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, previous);
+    } catch {
+      // Nothing more to do: the old household is still in memory, and
+      // persistence (unfrozen below) writes it at the next change.
+    }
+    persistenceFrozen = false;
+  };
   persistenceFrozen = true;
-  localStorage.setItem(STORAGE_KEY, json);
+  try {
+    localStorage.setItem(STORAGE_KEY, json);
+    if (localStorage.getItem(STORAGE_KEY) !== json) throw new Error("read back differs");
+  } catch {
+    undo();
+    throw new Error("Couldn't save the restored family on this device (storage may be full). Nothing was changed.");
+  }
+  return undo;
 }
 
 /** True when the state really reached storage. The home-network inbox is only
@@ -880,8 +912,10 @@ export interface CharterContextValue {
   connectSigner: (kind: SignerKind) => Promise<void>;
   /** Turn on the local-key signer (this phone holds the guardian key). */
   enableLocalSigner: () => Promise<void>;
-  /** Recovery: install a restored guardian secret; returns its pubkey (hex). */
-  restoreGuardianKey: (secret: Uint8Array) => Promise<string>;
+  /** Recovery: install a restored guardian secret, and the backup's household
+   *  when given (the caller then reloads); returns the pubkey (hex). On any
+   *  failure the previous key and household stay, and it throws. */
+  restoreGuardianKey: (secret: Uint8Array, stateJson?: string) => Promise<string>;
   /** Pair the real Signet bunker from a `bunker://…` URI. */
   pairSignet: (bunkerUri: string) => Promise<void>;
   disconnectSigner: () => Promise<void>;
@@ -3417,16 +3451,36 @@ export function CharterProvider({ children }: { children: ReactNode }) {
   // switch to the local signer over it. The restored pubkey matches every
   // device this guardian already paired, so those pairings revive untouched —
   // no re-pairing. Returns the restored guardian pubkey (hex).
+  //
+  // Order matters: the household is staged and read back first, then the key
+  // is switched, then the signer opened over it. A failure at any step puts
+  // back the old key and household and unfreezes persistence.
   const restoreGuardianKey = useCallback(
-    async (secret: Uint8Array): Promise<string> => {
-      importGuardianKey(secret);
-      const next: SignerState = {
-        ...stateRef.current.signer,
-        kind: "local",
-        bunkerUri: undefined,
-      };
-      signer.current = buildSigner(next);
-      await signer.current.connect("local");
+    async (secret: Uint8Array, stateJson?: string): Promise<string> => {
+      const undoHousehold = stateJson !== undefined ? stageRestoredHousehold(stateJson) : () => {};
+      let key: ReturnType<typeof stageGuardianKey>;
+      try {
+        key = stageGuardianKey(secret);
+      } catch (e) {
+        undoHousehold();
+        throw e;
+      }
+      const previous = signer.current;
+      try {
+        const next: SignerState = {
+          ...stateRef.current.signer,
+          kind: "local",
+          bunkerUri: undefined,
+        };
+        signer.current = buildSigner(next);
+        await signer.current.connect("local");
+      } catch (e) {
+        signer.current = previous;
+        key.rollback();
+        undoHousehold();
+        throw e;
+      }
+      key.commit();
       dispatch({ type: "SET_SIGNER", signer: signer.current.status() });
       return guardianPubkeyHex();
     },
