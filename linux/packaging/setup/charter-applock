@@ -129,6 +129,20 @@ die() { log "$*"; exit 1; }
 # Pure helpers (exercised by tests/applock.sh without root).
 # ---------------------------------------------------------------------------
 
+# template_hash <template> — sha256 of the shipped rule template. Stamped into
+# every rendered file so a later release's changed template is noticed.
+template_hash() {
+    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+# rules_template_stale <rules file> <template> — the rendered file was not
+# made from the template now on disk (or carries no stamp: rendered by a
+# release before stamping existed).
+rules_template_stale() {
+    [ -f "$2" ] || return 1
+    [ "$(sed -n 's/^# template: //p' "$1" 2>/dev/null | head -n1)" != "$(template_hash "$2")" ]
+}
+
 # render_rules <template> <uid>...
 # The live rules file: every @WARD@ line once per `uid=N` and `auid=N`
 # selector, then the ward-free lines once.
@@ -137,6 +151,7 @@ render_rules() {
     local uid sel line
     printf '%s — do not edit; `charter-applock disarm` removes it.\n' "$GENERATED_TAG"
     printf '# wards (uid): %s\n' "$*"
+    printf '# template: %s\n' "$(template_hash "$template")"
     for uid in "$@"; do
         for sel in "uid=$uid" "auid=$uid"; do
             while IFS= read -r line || [ -n "$line" ]; do
@@ -708,6 +723,9 @@ cmd_status() {
     local ok=1 pid u uid gid home hits
     if [ -f "$RULES_DST" ] && rules_file_is_ours "$RULES_DST"; then
         echo "rules:      $RULES_DST (Kintrinsic)"
+        if rules_template_stale "$RULES_DST" "$RULES_TEMPLATE"; then
+            echo "rules:      armed with OLD rules (the installed template has changed) — run: sudo $PROG refresh"
+        fi
         local nwards=0
         while read -r u uid gid home; do
             [ -n "$u" ] || continue
@@ -1216,6 +1234,12 @@ cmd_refresh() {
         W_USER+=("$u"); W_UID+=("$uid"); W_GID+=("$gid"); W_HOME+=("$home")
         rules_cover_uid "$RULES_DST" "$uid" || NEW+=("$((${#W_USER[@]} - 1))")
     done < <(ward_list)
+    if [ "${#NEW[@]}" = 0 ] && rules_template_stale "$RULES_DST" "$RULES_TEMPLATE"; then
+        # Every ward is covered, but by rules from an older template (an
+        # upgrade changed it): render again for all of them, then verify.
+        echo "$PROG: the rule template changed since these rules were made; re-rendering for every ward."
+        for i in "${!W_USER[@]}"; do NEW+=("$i"); done
+    fi
     if [ "${#NEW[@]}" = 0 ]; then
         echo "$PROG: every ward is already covered."
         return 0

@@ -244,7 +244,10 @@ itself within a minute of starting.
 
 Adding another child with `charter-setup` while the lock is armed extends it
 to them (`charter-applock refresh`). Until that has happened, the guardian's
-app shows the lock as **not armed**. While it is armed, USB sticks and other
+app shows the lock as **not armed**. The rules file records a hash of the rule
+template it was made from; when an update ships a changed template, the
+package re-renders the armed rules (with the same verify-or-disarm check) and
+`charter-applock status` says "armed with OLD rules" until it has. While it is armed, USB sticks and other
 removable drives mount **noexec** for every account on the computer, yours
 included.
 
