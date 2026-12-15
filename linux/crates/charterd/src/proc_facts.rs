@@ -99,6 +99,24 @@ pub fn parse_stat(stat: &str) -> Option<(u32, u64)> {
     Some((ppid, start))
 }
 
+/// The state letter (field 3) of a `stat` line.
+pub fn parse_state(stat: &str) -> Option<char> {
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+/// Whether `pid` under `root` is a zombie: it has exited and only waits to
+/// be reaped, so there is nothing left to kill.
+pub fn is_zombie(root: &Path, pid: u32) -> bool {
+    std::fs::read_to_string(root.join(pid.to_string()).join("stat"))
+        .ok()
+        .and_then(|s| parse_state(&s))
+        == Some('Z')
+}
+
 /// The cgroup path from a `cgroup` document: the unified `0::` line, else the
 /// `name=systemd` line of a v1 hierarchy.
 pub fn parse_cgroup(doc: &str) -> Option<String> {
@@ -274,6 +292,17 @@ pub(crate) mod fake {
             std::fs::write(d.join("loginuid"), uid.unwrap_or(u32::MAX).to_string()).unwrap();
         }
 
+        /// Set a process's state letter (`Z`: a zombie).
+        pub fn set_state(&self, pid: u32, state: char) {
+            let f = self.dir.join(pid.to_string()).join("stat");
+            let stat = std::fs::read_to_string(&f).unwrap();
+            let at = stat.rfind(')').unwrap() + 2;
+            let mut out = stat[..at].to_string();
+            out.push(state);
+            out.push_str(&stat[at + 1..]);
+            std::fs::write(f, out).unwrap();
+        }
+
         /// Move a process to another cgroup.
         pub fn set_cgroup(&self, pid: u32, cgroup: &str) {
             let d = self.dir.join(pid.to_string());
@@ -298,6 +327,7 @@ mod tests {
         let fillers = vec!["0"; 17].join(" ");
         let line = format!("42 (evil) 1 2 3) S 7 {fillers} 99887\n");
         assert_eq!(parse_stat(&line), Some((7, 99887)));
+        assert_eq!(parse_state(&line), Some('S'));
     }
 
     #[test]

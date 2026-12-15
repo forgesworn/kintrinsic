@@ -4,7 +4,8 @@
 //! never frozen and can close or out-grab the lock. Every locked tick, and
 //! before the lock is spawned, such processes are killed, in passes repeated
 //! until two in a row find nothing (bounded in count and time). A pass that
-//! finds a process but is too late to kill it counts as finding one, and each
+//! finds a process but is too late to kill it counts as finding one; a zombie,
+//! or a process already killed this tick and not yet gone, does not. Each
 //! pass reads the newest pids first, so a job that forks and exits does not
 //! outrun the listing.
 //!
@@ -105,11 +106,14 @@ pub type Killed = (u32, String, u32);
 /// lockable wards by the caller; uid 0 is refused here too) and pass each to
 /// `kill`, which re-checks and signals. Newest pids first: a process that
 /// forks and exits is read as soon as it is listed. Returns every escapee
-/// found, with whether it was killed (it may have gone first).
+/// found, with whether it was killed (it may have gone first). A zombie, or
+/// a `(pid, start time)` in `killed` (killed earlier this tick, still
+/// dying), is not found again; each new kill is added to `killed`.
 pub fn sweep(
     root: &Path,
     locked: &[u32],
     warden: &Warden,
+    killed: &mut std::collections::HashSet<(u32, u64)>,
     mut kill: impl FnMut(&ProcFacts) -> bool,
 ) -> Vec<(Killed, bool)> {
     let wards: Vec<u32> = locked.iter().copied().filter(|u| *u != 0).collect();
@@ -126,6 +130,9 @@ pub fn sweep(
         let Some(ward) = wards.iter().copied().find(|w| f.uids.contains(w)) else {
             continue;
         };
+        if killed.contains(&(pid, f.start_time)) || proc_facts::is_zombie(root, pid) {
+            continue;
+        }
         // Cheap test first; the ancestry walk only for a candidate.
         if !is_escapee(&f, ward, warden, false) {
             continue;
@@ -133,8 +140,11 @@ pub fn sweep(
         if proc_facts::descends_from(root, pid, warden.pid) {
             continue;
         }
-        let killed = kill(&f);
-        out.push(((ward, f.name.clone(), pid), killed));
+        let done = kill(&f);
+        if done {
+            killed.insert((pid, f.start_time));
+        }
+        out.push(((ward, f.name.clone(), pid), done));
     }
     out
 }
@@ -161,8 +171,9 @@ pub fn sweep_until_quiet(
     let start = std::time::Instant::now();
     let mut all = Vec::new();
     let mut quiet = 0;
+    let mut killed = std::collections::HashSet::new();
     for _ in 0..max_passes {
-        let found = sweep(root, locked, warden, &mut kill);
+        let found = sweep(root, locked, warden, &mut killed, &mut kill);
         quiet = if found.is_empty() { quiet + 1 } else { 0 };
         all.extend(
             found
@@ -240,7 +251,7 @@ mod tests {
     fn only_the_locked_wards_processes_outside_their_slice_are_killed() {
         let p = tree();
         let mut asked = Vec::new();
-        let killed = sweep(p.root(), &[WARD], &warden(), |f| {
+        let killed = sweep(p.root(), &[WARD], &warden(), &mut Default::default(), |f| {
             asked.push(f.pid);
             true
         });
@@ -254,8 +265,8 @@ mod tests {
     #[test]
     fn nothing_is_killed_for_root_or_with_no_locked_ward() {
         let p = tree();
-        assert!(sweep(p.root(), &[], &warden(), |_| true).is_empty());
-        assert!(sweep(p.root(), &[0], &warden(), |_| true).is_empty());
+        assert!(sweep(p.root(), &[], &warden(), &mut Default::default(), |_| true).is_empty());
+        assert!(sweep(p.root(), &[0], &warden(), &mut Default::default(), |_| true).is_empty());
     }
 
     #[test]
@@ -263,7 +274,13 @@ mod tests {
         let p = FakeProc::new("saved");
         p.add_uids(60, 1, [2000, 2000, WARD], "/system.slice/cron.service", "x");
         p.set_loginuid(60, Some(WARD));
-        let killed = sweep(p.root(), &[WARD], &warden(), |_| true);
+        let killed = sweep(
+            p.root(),
+            &[WARD],
+            &warden(),
+            &mut Default::default(),
+            |_| true,
+        );
         assert_eq!(killed.len(), 1);
     }
 
@@ -301,10 +318,16 @@ mod tests {
         p.set_loginuid(68, None);
         // The ward's login uid in some other system cgroup.
         p.add(69, 1, WARD, "/system.slice/x.service", "x");
-        let mut pids: Vec<u32> = sweep(p.root(), &[WARD], &warden(), |_| true)
-            .iter()
-            .map(|(k, _)| k.2)
-            .collect();
+        let mut pids: Vec<u32> = sweep(
+            p.root(),
+            &[WARD],
+            &warden(),
+            &mut Default::default(),
+            |_| true,
+        )
+        .iter()
+        .map(|(k, _)| k.2)
+        .collect();
         pids.sort();
         assert_eq!(pids, vec![67, 68, 69]);
     }
@@ -420,12 +443,59 @@ mod tests {
     }
 
     #[test]
+    fn a_zombie_is_not_found() {
+        let p = FakeProc::new("zombie");
+        p.add(100, 1, WARD, "/system.slice/cron.service", "sh");
+        p.set_state(100, 'Z');
+        assert!(sweep(
+            p.root(),
+            &[WARD],
+            &warden(),
+            &mut Default::default(),
+            |_| true
+        )
+        .is_empty());
+        let (killed, bounded) =
+            sweep_until_quiet(p.root(), &[WARD], &warden(), 16, PASS_BUDGET, |_| true);
+        assert!(killed.is_empty() && !bounded);
+    }
+
+    /// A killed process is still listed until the kernel has torn it down:
+    /// that is not a new find, so the sweep still ends.
+    #[test]
+    fn a_process_killed_this_tick_and_still_listed_does_not_keep_the_sweep_going() {
+        let p = FakeProc::new("dying");
+        p.add(100, 1, WARD, "/system.slice/cron.service", "sh");
+        let mut asked = 0;
+        let (killed, bounded) =
+            sweep_until_quiet(p.root(), &[WARD], &warden(), 16, PASS_BUDGET, |_| {
+                asked += 1;
+                true
+            });
+        assert_eq!((killed.len(), asked, bounded), (1, 1, false));
+        // The same pid with a later start time is a new process.
+        let stat = p.root().join("100").join("stat");
+        let line = std::fs::read_to_string(&stat).unwrap();
+        std::fs::write(&stat, line.replace(" 1100\n", " 2100\n")).unwrap();
+        let mut seen = std::collections::HashSet::from([(100, 1100)]);
+        let found = sweep(p.root(), &[WARD], &warden(), &mut seen, |_| true);
+        assert_eq!(found.len(), 1);
+        assert!(seen.contains(&(100, 2100)));
+    }
+
+    #[test]
     fn the_newest_process_is_read_first() {
         let p = FakeProc::new("newest");
         for pid in [9, 100, 31] {
             p.add(pid, 1, WARD, "/system.slice/cron.service", "sh");
         }
-        let found = sweep(p.root(), &[WARD], &warden(), |_| true);
+        let found = sweep(
+            p.root(),
+            &[WARD],
+            &warden(),
+            &mut Default::default(),
+            |_| true,
+        );
         let pids: Vec<u32> = found.iter().map(|(k, _)| k.2).collect();
         assert_eq!(pids, vec![100, 31, 9]);
     }
