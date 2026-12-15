@@ -30,8 +30,16 @@ case "$1" in
         # reverses it, and a ward released that way is not guarded again here.
         if [ -x /usr/sbin/charter-setup ] && getent group charter-managed >/dev/null 2>&1; then
             for ward in $(getent group charter-managed | cut -d: -f4 | tr ',' ' '); do
-                /usr/sbin/charter-setup --cron-guard-auto "$ward" \
-                    || echo "kintrinsic: warning: could not restrict cron/at for $ward; run: charter-setup --cron-guard $ward" >&2
+                rc=0
+                /usr/sbin/charter-setup --cron-guard-auto "$ward" || rc=$?
+                [ "$rc" = 0 ] && continue
+                echo "kintrinsic: warning: could not restrict cron/at for $ward; run: charter-setup --cron-guard $ward" >&2
+                if [ "$rc" = 75 ]; then
+                    # Another setup holds the lock: waiting again for each
+                    # ward would only hold up dpkg.
+                    echo "kintrinsic: warning: another setup is still running; run the same for any other managed account once it has finished" >&2
+                    break
+                fi
             done
         fi
         # An armed app lock keeps the rules it was rendered with. If this

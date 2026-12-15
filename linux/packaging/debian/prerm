@@ -12,7 +12,7 @@ case "$1" in
         # a purge keeps (see postrm).
         if [ "$1" = remove ] && [ -x /usr/sbin/charter-setup ]; then
             /usr/sbin/charter-setup --undo-cron-all \
-                || echo "kintrinsic: warning: some cron/at jobs could not be restored; they are saved in /var/lib/charter/cron-guard/" >&2
+                || echo "kintrinsic: warning: cron/at access or jobs could not be fully restored; saved jobs are in /var/lib/charter/cron-guard/, and a managed account may still be listed in /etc/cron.deny or /etc/at.deny (remove its line to undo that)" >&2
         fi
         # Removing Kintrinsic must not leave the machine-wide Firefox / DNS
         # restrictions it wrote behind either. Only on remove (an upgrade

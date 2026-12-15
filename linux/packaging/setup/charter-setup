@@ -337,7 +337,8 @@ _optout_file() { printf '%s/%s.optout' "$(_cron_state_dir)" "$1"; }
 # before it reads the starting state, so two runs cannot undo each other.
 # Root-owned, under /run.
 SETUP_LOCK="$SETUP_ROOT/run/kintrinsic-setup.lock"
-SETUP_LOCK_WAIT_SECS=120
+SETUP_LOCK_WAIT_SECS="${SETUP_LOCK_WAIT_SECS:-120}"
+EX_LOCK_HELD=75   # the package's own run gave up waiting for the lock
 
 # take_setup_lock [wait]: hold SETUP_LOCK until this run ends. Fails at once
 # if another run holds it; with `wait` (the package's own runs), waits, but not
@@ -352,7 +353,8 @@ take_setup_lock() {
 
 # say <message>: to stderr and the log, never fatal (the terminal may be gone).
 say() {
-    { printf 'charter-setup: %s\n' "$*" >&2; } 2>/dev/null || true
+    # stdout to the real stderr first, then printf's own complaints away.
+    printf 'charter-setup: %s\n' "$*" >&2 2>/dev/null || true
     if command -v logger >/dev/null 2>&1; then
         logger -t charter-setup -- "$*" >/dev/null 2>&1 || true
     fi
@@ -689,7 +691,7 @@ if [ -n "$CRON_MODE" ]; then
         exit 1
     fi
     case "$CRON_MODE" in
-        apply-auto|undo-all) take_setup_lock wait || fail "another charter-setup still holds $SETUP_LOCK; nothing was changed." ;;
+        apply-auto|undo-all) take_setup_lock wait || { say "another charter-setup still holds $SETUP_LOCK; nothing was changed."; exit "$EX_LOCK_HELD"; } ;;
         *) take_setup_lock || fail "another charter-setup is running right now. Nothing was changed; run this again once it has finished." ;;
     esac
     if [ "$CRON_MODE" = undo-all ]; then

@@ -87,7 +87,7 @@ done
 for prog in nm-applet blueman-applet; do
     printf '#!/bin/sh\n' > "$TMP/wardhome/.local/bin/$prog"; chmod 0755 "$TMP/wardhome/.local/bin/$prog"
 done
-printf '[Seat:*]\n#session-wrapper=/no\nsession-wrapper=%s --x\n' "$TMP/sys/bin/login-wrapper" > "$TMP/sys/lightdm/50.conf"
+printf '[Seat:*]\n#session-wrapper=/no\nsession-wrapper=%s --x' "$TMP/sys/bin/login-wrapper" > "$TMP/sys/lightdm/50.conf"
 printf '[Seat:*]\nsession-wrapper=%s\n' "$TMP/sys/bin/blueman-applet" > "$TMP/own/evil.conf"
 printf '[Desktop Entry]\nExec=desktop-session\n' > "$TMP/sys/xsessions/desk.desktop"
 printf '[Desktop Entry]\nExec=nm-applet\n' > "$TMP/sys/autostart/nm-applet.desktop"

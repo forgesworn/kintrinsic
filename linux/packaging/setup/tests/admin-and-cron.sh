@@ -410,6 +410,8 @@ holder=$!
 for _ in $(seq 1 50); do [ "$(lock_free)" = held ] && break; sleep 0.1; done
 ( SETUP_LOCK_WAIT_SECS=1; take_setup_lock wait ) 2>/dev/null; rc=$?
 check "the package's wait for the lock ends" is "$rc" 1
+env -u DISPLAY PATH="$STUB:$PATH" SETUP_LOCK_WAIT_SECS=1 CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" --cron-guard-auto "$ME" > "$WORK/out" 2>&1; rc=$?
+check "and the package can tell that from a failure" bash -c "[ $rc -eq 75 ] && grep -q 'still holds' '$WORK/out'"
 kill "$holder"; wait "$holder" 2>/dev/null
 
 echo

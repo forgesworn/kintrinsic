@@ -379,7 +379,8 @@ session_wrappers() {
     for dir in "${LIGHTDM_CONF_DIRS[@]}"; do
         for f in "$dir"/*.conf; do
             [ -f "$f" ] && trusted_path "$f" || continue
-            while read -r prog _; do
+            # The last line may have no newline.
+            while read -r prog _ || [ -n "$prog" ]; do
                 resolve_system_prog "$prog"
             done < <(sed -n 's/^[[:space:]]*session-wrapper[[:space:]]*=[[:space:]]*//p' "$f")
         done
