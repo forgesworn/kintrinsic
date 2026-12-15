@@ -220,11 +220,28 @@ cron_guard_undo "$ME"
 id() { if [ "$1" = -nG ]; then cat "$GROUPS_NOW"; else command id "$@"; fi; }
 gpasswd() { case "$1" in -a) printf '%s ' "$3" >> "$GROUPS_NOW" ;; -d) sed -i "s/\\b$3\\b//" "$GROUPS_NOW" ;; esac; }
 groupdel() { :; }
-echo "kid charter-managed" > "$GROUPS_NOW"            # a re-run: already managed, adm stripped by it
-PRE_GROUPS="kid charter-managed adm"; ROLLBACK_ARMED=1; CRON_STATE_SKIP=0; CREATED_MANAGED_GROUP=0
+# A re-run, its starting point read the way setup reads it: the first run
+# stripped sudo (its backup says so) and made charter-managed; adm was given
+# back by hand since, and this run strips it again before failing.
+mkdir -p "$WORK/var/lib/charter/setup-backup"
+echo "kid sudo adm" > "$WORK/var/lib/charter/setup-backup/kid.groups"
+printf 'sudo:x:27:dad\ncharter-managed:x:990:kid\n' > "$WORK/etc/group"
+printf 'added\tcron.deny\nadded\tat.deny\n' > "$(_state_file kid)"
+echo "kid charter-managed adm" > "$GROUPS_NOW"
+MANAGED_USER=kid; PRE_GROUPS=""; CRON_STATE_SKIP=""; CREATED_MANAGED_GROUP=1
+record_starting_point
+check "a re-run's starting point is the account now, and the record's length now" \
+    is "$PRE_GROUPS|$CRON_STATE_SKIP|$CREATED_MANAGED_GROUP" "kid charter-managed adm|2|0"
+gpasswd -d kid adm                                     # this run's change
+ROLLBACK_ARMED=1
 rollback_setup 2>/dev/null
 check "re-run rollback re-adds only what this run stripped" bash -c "grep -qw adm '$GROUPS_NOW' && ! grep -qw sudo '$GROUPS_NOW'"
 check "re-run rollback keeps the earlier charter-managed membership" bash -c "grep -qw charter-managed '$GROUPS_NOW'"
+check "re-run rollback keeps the earlier run's cron record" is "$(wc -l < "$(_state_file kid)" | tr -d ' ')" 2
+rm -f "$(_state_file kid)"
+printf 'sudo:x:27:dad\n' > "$WORK/etc/group"
+record_starting_point
+check "a first run notes that it makes charter-managed" is "$CREATED_MANAGED_GROUP" 1
 
 echo
 echo "== rollback after SIGHUP: stderr gone, set -e on =="
