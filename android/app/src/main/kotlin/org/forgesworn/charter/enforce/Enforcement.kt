@@ -368,8 +368,10 @@ interface RestrictionOps {
      * middle of must still be cleaned up by the next one. Each key is cleared
      * on its own, only where it is set (all of them when the state will not
      * read); the report's `failed` is what the platform refused, to retry.
+     * With [keepInstallLock] the install-lock keys are left as they are: the
+     * tick has already set them, and a paired phone keeps them.
      */
-    fun clearBaseline(): PostureReport
+    fun clearBaseline(keepInstallLock: Boolean = false): PostureReport
     fun isRestrictionActive(key: String): Boolean
 
     /**
@@ -919,6 +921,18 @@ internal val RESTRICTIONS_CLEARED_ON_RELEASE = BASELINE_RESTRICTIONS + listOf(
     UserManager.DISALLOW_CONFIG_BLUETOOTH,
 ) + LOCKED_RESTRICTIONS
 
+/** The install lock: set and lifted only by [RestrictionOps.setInstallLock]. */
+internal val INSTALL_LOCK_RESTRICTIONS = listOf(
+    UserManager.DISALLOW_INSTALL_APPS,
+    UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+)
+
+/** What clearing the baseline clears: everything Kintrinsic sets, less the
+ *  install lock when it is to stay. */
+internal fun baselineClearKeys(keepInstallLock: Boolean): List<String> =
+    if (keepInstallLock) RESTRICTIONS_CLEARED_ON_RELEASE - INSTALL_LOCK_RESTRICTIONS.toSet()
+    else RESTRICTIONS_CLEARED_ON_RELEASE
+
 class DpmRestrictionOps(
     private val dpm: DevicePolicyManager,
     private val admin: ComponentName,
@@ -1001,10 +1015,7 @@ class DpmRestrictionOps(
      * Owner's own silent session was never unknown-sources-gated, which is why
      * [ApkInstallOps] still lifts `DISALLOW_INSTALL_APPS` alone.
      */
-    private val installLock = listOf(
-        UserManager.DISALLOW_INSTALL_APPS,
-        UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
-    )
+    private val installLock = INSTALL_LOCK_RESTRICTIONS
 
     /** The standing part of the baseline that [reassertPosture] owns: all of
      *  it except the install lock ([setInstallLock]) and the tethering config
@@ -1027,12 +1038,12 @@ class DpmRestrictionOps(
         }
     }
 
-    override fun clearBaseline(): PostureReport {
+    override fun clearBaseline(keepInstallLock: Boolean): PostureReport {
         val current = runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
         val isSet: ((String) -> Boolean)? = current?.let { b -> { k: String -> b.getBoolean(k, false) } }
         val done = mutableListOf<String>()
         val failed = mutableListOf<String>()
-        for ((key, _) in restrictionWrites(RESTRICTIONS_CLEARED_ON_RELEASE.map { it to false }, isSet)) {
+        for ((key, _) in restrictionWrites(baselineClearKeys(keepInstallLock).map { it to false }, isSet)) {
             runCatching { dpm.clearUserRestriction(admin, key) }
                 .onSuccess { done += key }
                 .onFailure {

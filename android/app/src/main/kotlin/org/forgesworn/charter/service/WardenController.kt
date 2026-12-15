@@ -67,11 +67,13 @@ class WardenController(
      *  init is retried from the tick at [INIT_RETRY_SECS], not abandoned. */
     private var lastInitAttempt = 0L
     private var enforceMode = "enforce"
-    private var baselineApplied = false
-    /** Verified clear against the platform since the baseline last applied;
-     *  false at start, so the first uncharted tick reconciles (see
-     *  [baselineClearDue]). */
-    private var baselineCleared = false
+    /** The Device Owner baseline: applied, re-asserted and cleared. */
+    private val baseline = BaselineSync(restrictions) { error, message ->
+        if (error) Log.e(TAG, message) else Log.i(TAG, message)
+    }
+    /** Whether this tick wants the install lock up ([installLockWanted]), so
+     *  clearing the baseline never takes it down. True until a tick decides. */
+    private var installLockNow = true
     /** Whether we believe the hotspot service is running. Starts null (UNKNOWN):
      *  after a process restart a sticky-restarted service may be up while a
      *  fresh controller's `false` would swallow the stop edge — an expired
@@ -98,8 +100,6 @@ class WardenController(
     /** What the platform last refused of the while-locked restrictions. For the
      *  log only: the state itself is always read back from the platform. */
     private var lockedRestrictionsRefused: List<String> = emptyList()
-    /** When the standing baseline was last re-read (05-G2), unix secs. */
-    private var lastPostureAt = 0L
     /** When a pinned-but-dead DNS filter was last re-dispatched (05-B7). */
     private var lastDnsRedispatchAt = 0L
 
@@ -489,6 +489,7 @@ class WardenController(
         if (Provisioning.isDeviceOwner(context)) {
             val maintenance = runCatching { CharterCore.maintenanceOpen(nowUnix) }.getOrDefault(false)
             val locked = installLockWanted(pairing, maintenance)
+            installLockNow = locked
             runCatching { restrictions.setInstallLock(locked) }
             // Never let the account or the ward's notice break enforcement: a
             // PackageManager that throws must not stop the lock coming back.
@@ -972,37 +973,7 @@ class WardenController(
      */
     private fun syncBaseline(apply: Boolean, nowUnix: Long) {
         if (!Provisioning.isDeviceOwner(context)) return
-        if (apply && !baselineApplied) {
-            // Latched before the call on purpose: a partial apply must still
-            // be cleared if the charter goes away, and the keys that failed
-            // are retried by the posture pass below.
-            baselineApplied = true
-            lastPostureAt = nowUnix
-            val report = restrictions.applyBaseline()
-            if (report.failed.isNotEmpty()) {
-                Log.e(TAG, "baseline: the platform refused ${report.failed}; retrying on the posture cadence")
-            }
-        } else if (apply && postureDue(nowUnix, lastPostureAt, POSTURE_INTERVAL_SECS)) {
-            lastPostureAt = nowUnix
-            val report = restrictions.reassertPosture()
-            if (report.reasserted.isNotEmpty()) {
-                Log.w(TAG, "posture drift: re-asserted ${report.reasserted}")
-            }
-            if (report.failed.isNotEmpty()) {
-                Log.e(TAG, "posture: the platform refused ${report.failed}")
-            }
-        } else if (baselineClearDue(apply, baselineCleared)) {
-            // Against the real state, not [baselineApplied]: a process that
-            // died mid-release left restrictions this one never applied.
-            val report = restrictions.clearBaseline()
-            baselineApplied = false
-            baselineCleared = report.failed.isEmpty()
-            if (report.reasserted.isNotEmpty()) Log.i(TAG, "baseline cleared: ${report.reasserted}")
-            if (!baselineCleared) {
-                Log.e(TAG, "baseline: the platform refused to clear ${report.failed}; retrying each tick")
-            }
-        }
-        if (apply) baselineCleared = false
+        baseline.sync(apply, installLockNow, nowUnix)
     }
 
     /**
@@ -1409,11 +1380,6 @@ internal fun shadeRaiseWanted(
 internal const val RAISE_GRACE_MS = 2_000L
 
 /**
- * Whether the while-locked restrictions should hold: exactly when the lock
- * surface is up, which is only ever in Enforce. [degraded] is the stand-in lock
- * for a failing app gate; it puts up the same shade with the same row.
- */
-/**
  * Whether the baseline must be cleared this tick: no charter to apply it for
  * ([apply] false), and not yet verified clear since the last time one was
  * ([cleared], false at process start). Not keyed on what this process applied:
@@ -1422,6 +1388,62 @@ internal const val RAISE_GRACE_MS = 2_000L
  */
 internal fun baselineClearDue(apply: Boolean, cleared: Boolean): Boolean = !apply && !cleared
 
+/**
+ * The Device Owner baseline: applied in full when a charter first appears,
+ * then its standing part re-read and re-asserted every
+ * [WardenController.POSTURE_INTERVAL_SECS] for as long as the charter exists
+ * (05-G2, the spec's `posture()`), and cleared against the platform's real
+ * state when there is none.
+ *
+ * The clear runs after the tick has set the install lock, so it leaves the
+ * install-lock keys alone whenever that lock is wanted: a paired phone with no
+ * charter, or in Observe, keeps it.
+ */
+internal class BaselineSync(
+    private val restrictions: RestrictionOps,
+    private val log: (error: Boolean, message: String) -> Unit,
+) {
+    private var applied = false
+    /** Verified clear since the baseline last applied; false at start, so the
+     *  first uncharted tick reconciles (see [baselineClearDue]). */
+    private var cleared = false
+    /** When the standing baseline was last re-read, unix secs. */
+    private var lastPostureAt = 0L
+
+    fun sync(apply: Boolean, installLock: Boolean, nowUnix: Long) {
+        if (apply && !applied) {
+            // Latched before the call on purpose: a partial apply must still
+            // be cleared if the charter goes away, and the keys that failed
+            // are retried by the posture pass below.
+            applied = true
+            lastPostureAt = nowUnix
+            val report = restrictions.applyBaseline()
+            if (report.failed.isNotEmpty()) {
+                log(true, "baseline: the platform refused ${report.failed}; retrying on the posture cadence")
+            }
+        } else if (apply && postureDue(nowUnix, lastPostureAt, WardenController.POSTURE_INTERVAL_SECS)) {
+            lastPostureAt = nowUnix
+            val report = restrictions.reassertPosture()
+            if (report.reasserted.isNotEmpty()) log(true, "posture drift: re-asserted ${report.reasserted}")
+            if (report.failed.isNotEmpty()) log(true, "posture: the platform refused ${report.failed}")
+        } else if (baselineClearDue(apply, cleared)) {
+            // Against the real state, not [applied]: a process that died
+            // mid-release left restrictions this one never applied.
+            val report = restrictions.clearBaseline(keepInstallLock = installLock)
+            applied = false
+            cleared = report.failed.isEmpty()
+            if (report.reasserted.isNotEmpty()) log(false, "baseline cleared: ${report.reasserted}")
+            if (!cleared) log(true, "baseline: the platform refused to clear ${report.failed}; retrying each tick")
+        }
+        if (apply) cleared = false
+    }
+}
+
+/**
+ * Whether the while-locked restrictions should hold: exactly when the lock
+ * surface is up, which is only ever in Enforce. [degraded] is the stand-in lock
+ * for a failing app gate; it puts up the same shade with the same row.
+ */
 internal fun lockedRestrictionsWanted(
     mode: CharterCore.Mode,
     locked: Boolean,
