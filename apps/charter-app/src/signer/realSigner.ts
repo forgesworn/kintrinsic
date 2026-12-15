@@ -47,6 +47,7 @@ import type {
 import { FREE_TIME_ID, isValidTimeId } from "../wire/times";
 import { SignerCancelled, type ConfirmGate } from "./mockSigner";
 import { relayConfigTemplate } from "../wire/relayConfig";
+import { SignTimeoutError } from "./signTimeout";
 import { localRouteAvailable } from "../carrier/localLink";
 import {
   QueuedForHomeNetworkError,
@@ -361,6 +362,32 @@ export class RealSigner implements Signer {
     }
   }
 
+  /**
+   * Sign and send for each device in turn. A signer that stops answering
+   * fails that device and every one after it (each would only wait out the
+   * same timeout), so the batch says which devices were not sent rather than
+   * hanging or claiming the rest.
+   */
+  private async eachDevice<D extends { pubkey: string }>(
+    held: SendBatch,
+    devices: D[],
+    fn: (device: D) => Promise<void>,
+  ): Promise<void> {
+    let timedOut: SignTimeoutError | undefined;
+    for (const device of devices) {
+      if (!timedOut) {
+        try {
+          await fn(device);
+          continue;
+        } catch (e) {
+          if (!(e instanceof SignTimeoutError)) throw e;
+          timedOut = e;
+        }
+      }
+      held.failed.push({ machine: device.pubkey, error: timedOut.message, cause: timedOut });
+    }
+  }
+
   private nameOf(machine: string): string {
     return this.deps.deviceName?.(machine) ?? "their device";
   }
@@ -475,10 +502,10 @@ export class RealSigner implements Signer {
     const issuedAt = this.nextIssuedAt();
     const clause: ClausePayload = { v: 1, kind: "apprules", issuedAt, body: appRulesToGrant(rules, issuedAt) };
     if (target.subject) clause.subject = target.subject;
-    for (const device of target.devices.filter((d) => !machine || d.pubkey === machine)) {
+    await this.eachDevice(held, target.devices.filter((d) => !machine || d.pubkey === machine), async (device) => {
       const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
       await this.send(target.relays, wrap, CLAUSE_META, held);
-    }
+    });
     return this.settle(held);
   }
 
@@ -496,10 +523,10 @@ export class RealSigner implements Signer {
       // is the same set for every device — per-app rules are not splittable.
       const clauses = this.appRulesClauses(childId, policy, target.subject, issuedAt);
       for (const clause of clauses) {
-        for (const device of devices) {
+        await this.eachDevice(held, devices, async (device) => {
           const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
           await this.send(target.relays, wrap, CLAUSE_META, held);
-        }
+        });
       }
       return this.settle(held);
     }
@@ -509,14 +536,14 @@ export class RealSigner implements Signer {
     // this is the identical clause for everyone, byte for byte, exactly as
     // before per-device rules existed. `effectivePolicyForDevice` also strips
     // the override map, so no device ever learns its siblings' rules.
-    for (const device of devices) {
+    await this.eachDevice(held, devices, async (device) => {
       const effective = effectivePolicyForDevice(policy, device.id);
       const clauses = policyToClauses(target.subject, effective, issuedAt);
       for (const clause of clauses) {
         const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
         await this.send(target.relays, wrap, CLAUSE_META, held);
       }
-    }
+    });
     return this.settle(held);
   }
 

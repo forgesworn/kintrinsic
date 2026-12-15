@@ -15,6 +15,7 @@ import type { Policy } from "../domain/types";
 import { RealSigner, type ChildTarget } from "./realSigner";
 import { relayAuthSigner } from "./relayAuth";
 import { withLocalRoute, type LocalRouteHooks } from "./routePublish";
+import { timeBoundGuardian, withSignTimeout } from "./signTimeout";
 
 export interface SignetSignerConfig {
   /** The paired guardian `bunker://…` URI (from the pairing flow). */
@@ -45,15 +46,17 @@ export function createSignetSigner(config: SignetSignerConfig): RealSigner {
     const pointer = await parseBunkerInput(uri);
     if (!pointer) throw new Error("invalid bunker:// URI");
     const bunker = BunkerSigner.fromBunker(generateSecretKey(), pointer, { pool });
-    await bunker.connect();
-    const pubkey = await bunker.getPublicKey();
-    authenticate = relayAuthSigner((template) => bunker.signEvent(template));
-    return {
+    await withSignTimeout(bunker.connect());
+    const pubkey = await withSignTimeout(bunker.getPublicKey());
+    // Every remote call is bounded: a bunker that never answers must not
+    // hold a child's rule queue for ever.
+    authenticate = relayAuthSigner((template) => withSignTimeout(bunker.signEvent(template)));
+    return timeBoundGuardian({
       pubkey,
       signEvent: (t: EventTemplate): Promise<NostrEvent> => bunker.signEvent(t),
       nip44Encrypt: (recipient: string, plaintext: string): Promise<string> =>
         bunker.nip44Encrypt(recipient, plaintext),
-    };
+    });
   };
 
   const relayPublish = async (relays: string[], event: NostrEvent): Promise<void> => {
