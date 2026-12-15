@@ -3,7 +3,7 @@
  *
  * `endMinute <= startMinute` means the window crosses midnight (e.g.
  * `{startMinute: 1320, endMinute: 360, daysOfWeek: [5]}` = Friday 22:00
- * through Saturday 06:00).
+ * through Saturday 06:00; the morning half applies to the day after each listed day).
  */
 export interface ScheduleWindow {
   /** 0 = Sunday, 6 = Saturday. */
@@ -115,13 +115,17 @@ export function evaluateSchedule(
   }
 
   const { day, minute } = dayMinuteInTz(now, payload.timezone)
+  const prevDay = (day + 6) % 7
   for (const w of payload.windows) {
-    if (!w.daysOfWeek.includes(day)) continue
     if (w.endMinute > w.startMinute) {
-      if (minute >= w.startMinute && minute < w.endMinute) return { allow: true }
+      if (w.daysOfWeek.includes(day) && minute >= w.startMinute && minute < w.endMinute) {
+        return { allow: true }
+      }
     } else {
-      // Window crosses midnight (endMinute <= startMinute).
-      if (minute >= w.startMinute || minute < w.endMinute) return { allow: true }
+      // Window crosses midnight: the evening half belongs to the listed day,
+      // the morning half to the day after it.
+      if (w.daysOfWeek.includes(day) && minute >= w.startMinute) return { allow: true }
+      if (w.daysOfWeek.includes(prevDay) && minute < w.endMinute) return { allow: true }
     }
   }
 
