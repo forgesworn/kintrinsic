@@ -79,6 +79,8 @@ pub fn build_status(
         active_minutes_today: None,
         // Stamped by the loop from the ledger's chargeable-minute journal.
         chargeable_minutes_today: None,
+        // Stamped by the loop from `Broker::pairing_floor_refusals`.
+        pairing_floor_refusals: None,
         // Stamped by the loop from the bucket meters when a `buckets` clause
         // is in force (same pattern as pair_token/apps).
         groups: None,

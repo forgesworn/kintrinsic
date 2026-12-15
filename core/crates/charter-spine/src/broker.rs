@@ -31,6 +31,9 @@ use crate::lifecycle::{transition, Effect, Event, RequestRecord, RequestState};
 use crate::ports::EventSink;
 use crate::transport_facade::{LocalInbound, TransportFacade};
 
+/// The most refused-clause ids [`Broker::pairing_floor_refusals`] counts.
+const MAX_PAIRING_FLOOR_REFUSALS: usize = 256;
+
 struct State {
     requests: BTreeMap<String, RequestRecord>,
     /// When the last poll with a reachable relay finished; `None` until the
@@ -40,6 +43,10 @@ struct State {
     /// still be collected. Reprocessing is harmless: a clause stops at its
     /// `issuedAt` floor, a grant at its Pending state and `consumed_ids`.
     last_ok_poll: Option<u64>,
+    /// Distinct clause events refused by the pairing floor since start (at
+    /// most [`MAX_PAIRING_FLOOR_REFUSALS`]), for STATUS: a run of them means
+    /// the device clock was wrong when it paired.
+    pairing_floor_refused: std::collections::BTreeSet<EventId>,
     /// Submit timestamps per caller, newest last, pruned to
     /// [`SUBMIT_WINDOW_SECS`] on every check — the sliding window behind
     /// [`MAX_SUBMITS_PER_HOUR`]. In memory only, deliberately: a restart is a
@@ -638,6 +645,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             state: Mutex::new(State {
                 requests,
                 last_ok_poll: None,
+                pairing_floor_refused: Default::default(),
                 submits: BTreeMap::new(),
             }),
             handlers: tokio::sync::Mutex::new(()),
@@ -1076,7 +1084,9 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         };
         // A clause from an earlier pairing (the 30-day lookback can reach
         // one) must not configure this one.
-        if charter_verify::clause_predates_pairing(payload.issued_at, self.paired_at()) {
+        if charter_verify::clause_predates_pairing(payload.issued_at, self.paired_at(), self.now())
+        {
+            self.note_pairing_floor_refusal(received.clause.id);
             return ClauseDisposition::Refused;
         }
         let store_key = payload.kind.store_key();
@@ -1666,6 +1676,20 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
     /// order. Relay IO, outside the handler turn.
     pub async fn emit_local_audits(&self, audits: LocalAudits) {
         audits.0.emit(&self.transport).await;
+    }
+
+    /// How many distinct clauses the pairing floor has refused since start
+    /// (capped): STATUS `pairingFloorRefusals`. Zero means none.
+    pub fn pairing_floor_refusals(&self) -> u32 {
+        let st = self.state.lock().expect("state lock");
+        st.pairing_floor_refused.len() as u32
+    }
+
+    fn note_pairing_floor_refusal(&self, id: EventId) {
+        let mut st = self.state.lock().expect("state lock");
+        if st.pairing_floor_refused.len() < MAX_PAIRING_FLOOR_REFUSALS {
+            st.pairing_floor_refused.insert(id);
+        }
     }
 
     /// The current subscription cursor (the `since` the next poll would use

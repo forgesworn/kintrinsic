@@ -1785,6 +1785,12 @@ deep, so a flood of newer junk cannot hide an older guardian wrap.
 current pairing. The 30-day lookback could otherwise feed a re-paired device
 the rules its earlier pairing was given; the 2-day grace allows for the
 guardian's clock and for clauses signed while the pairing was being made.
+`paired_at` is the device's own clock at pairing (no guardian-signed time is
+kept with it), so the floor's base is `min(paired_at, now)`: a clock that ran
+days fast while pairing must not refuse every clause once it is put right.
+While the floor is refusing clauses, STATUS carries `pairingFloorRefusals`,
+the number of distinct clauses it has refused, so the guardian's app can say
+so (usually: the device clock was wrong when it paired; re-pair it).
 
 **Envelopes** (the inner event `content`, JSON, `camelCase`; bytes pinned by
 `charter-proto` golden vectors — 32-byte ids/nonces are lowercase hex):
@@ -2058,6 +2064,7 @@ interface StatusPayload {
   screenLockResetReady?: boolean;  // Android: a guardian screen-lock reset can be applied right now (the reset token is active)
   screenLockResetSupported?: boolean; // Android: false = the platform refuses a reset token on this device for good (it had a screen lock before Kintrinsic became Device Owner); see "Screen-lock reset"
   screenLockResets?: { id: string; result: string; at: number }[]; // Android: recent screen-lock reset outcomes, newest first, at most 16 — see "Screen-lock reset"
+  pairingFloorRefusals?: number; // distinct clauses refused as older than this pairing since the warden started (at most 256); absent when none — see "Clauses from an earlier pairing"
 }
 ```
 

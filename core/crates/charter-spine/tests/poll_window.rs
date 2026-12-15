@@ -81,8 +81,10 @@ async fn a_clause_from_an_earlier_pairing_is_refused() {
         .subject(ALICE)
         .build(&guardian);
     b.transport().deliver_clause(old, guardian.pubkey());
+    assert_eq!(b.pairing_floor_refusals(), 0);
     let counts = b.poll_once().await;
     assert_eq!(counts.clauses_accepted, 0);
+    assert_eq!(b.pairing_floor_refusals(), 1, "counted for STATUS");
     assert_eq!(
         b.sys()
             .child_clauses()
@@ -97,6 +99,21 @@ async fn a_clause_from_an_earlier_pairing_is_refused() {
         .build(&guardian);
     b.transport().deliver_clause(recent, guardian.pubkey());
     assert_eq!(b.poll_once().await.clauses_accepted, 1);
+}
+
+/// Paired while the clock ran five days fast, then put right: the clauses
+/// sent since must still land.
+#[tokio::test]
+async fn a_pairing_stamped_by_a_fast_clock_still_takes_new_clauses() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    pair_at(&b, NOW + 5 * DAY);
+    let fresh = ClauseBuilder::schedule(NOW - 60)
+        .subject(ALICE)
+        .build(&guardian);
+    b.transport().deliver_clause(fresh, guardian.pubkey());
+    assert_eq!(b.poll_once().await.clauses_accepted, 1);
+    assert_eq!(b.pairing_floor_refusals(), 0);
 }
 
 #[tokio::test]

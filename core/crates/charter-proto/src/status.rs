@@ -103,6 +103,12 @@ pub struct StatusPayload {
     /// none, or on a device that predates it. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chargeable_minutes_today: Option<String>,
+    /// Distinct clauses this device has refused because they were issued
+    /// more than two days before its pairing. A run of them usually means
+    /// the device clock was wrong when it paired; the guardian's app shows
+    /// it so someone can re-pair. Absent when none. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_floor_refusals: Option<u32>,
     /// The limits actually in force on this device, so the guardian's app can
     /// SHOW them rather than a blank.
     ///
@@ -553,6 +559,7 @@ mod tests {
             install_window: None,
             active_minutes_today: None,
             chargeable_minutes_today: None,
+            pairing_floor_refusals: None,
             groups: None,
             unrecognised_today_secs: None,
             out_of_hours_today_secs: None,
