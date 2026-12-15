@@ -1,8 +1,11 @@
 name: Dependabot auto-merge
 
-# Auto-merges dependabot PRs for patch/minor bumps once required checks pass.
-# Majors are never auto-merged -- they open a normal PR for deliberate review.
-# Security advisories always open their own PR and follow the same gate.
+# Auto-merges ONLY npm development-dependency bumps (patch or minor, from the
+# dev-minor group) once the other checks pass, and only when the PR touches
+# nothing but the root package.json and package-lock.json. Cargo, production
+# npm dependencies, GitHub Actions and majors are never auto-merged: they ship
+# in the daemon, the apps or the release chain, so a person reads them.
+# A PR that no other check runs on is left open, with a notice.
 #
 # Synced from forgesworn/.github/templates/dependabot/dependabot-auto-merge.yml.
 
@@ -29,31 +32,74 @@ jobs:
       #
       # So wait for the checks explicitly instead. Everything except this job's
       # own check run must finish, and all of it must pass, before we merge.
-      - name: Wait for CI, then merge patch/minor
-        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+      - name: Wait for CI, then merge npm dev patch/minor
+        if: >-
+          steps.meta.outputs.package-ecosystem == 'npm_and_yarn' &&
+          steps.meta.outputs.dependency-group == 'dev-minor' &&
+          (steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor')
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SELF: ${{ github.job }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Only the root npm manifest and lockfile may change. A failed or
+          # empty diff is "do not merge", never "nothing to object to".
+          if ! files=$(gh pr diff "$PR_URL" --name-only 2>/dev/null) || [ -z "$files" ]; then
+            echo "::error::not merging, could not read the PR's changed files"
+            exit 1
+          fi
+          outside=$(grep -vxE 'package\.json|package-lock\.json' <<<"$files" || true)
+          if [ -n "$outside" ]; then
+            echo "::notice::not auto-merging, the PR touches other files: $outside"
+            exit 0
+          fi
+          empty=0
           # Poll rather than `gh pr checks --watch`: --watch also waits on THIS
           # job, which can never finish while it is waiting on itself.
           for _ in $(seq 1 120); do
-            checks=$(gh pr checks "$PR_URL" --json name,state 2>/dev/null || echo '[]')
+            checks=$(gh pr checks "$PR_URL" --json name,bucket 2>/dev/null) || true
+            jq -e 'type == "array"' >/dev/null 2>&1 <<<"$checks" || checks='[]'
             others=$(jq -c --arg self "$SELF" '[.[] | select(.name != $self)]' <<<"$checks")
-            pending=$(jq '[.[] | select(.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS")] | length' <<<"$others")
-            failed=$(jq -r '[.[] | select(.state == "FAILURE" or .state == "TIMED_OUT" or .state == "CANCELLED" or .state == "ACTION_REQUIRED") | .name] | join(", ")' <<<"$others")
-            if [ -n "$failed" ]; then
-              echo "::error::not merging, these checks failed: $failed"
+            total=$(jq 'length' <<<"$others")
+            # Allow-list: only pass and skipping are acceptable; pending waits;
+            # anything else, including a value we do not know, refuses.
+            pending=$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$others")
+            bad=$(jq -r '[.[] | select((.bucket // "") | IN("pass", "skipping", "pending") | not) | .name + "=" + (.bucket // "none")] | join(", ")' <<<"$others")
+            passed=$(jq '[.[] | select(.bucket == "pass")] | length' <<<"$others")
+            if [ -n "$bad" ]; then
+              echo "::error::not merging, these checks did not pass: $bad"
               exit 1
             fi
-            if [ "$pending" = "0" ] && [ "$(jq 'length' <<<"$others")" != "0" ]; then
-              echo "all checks green, merging"
-              gh pr merge --squash --delete-branch "$PR_URL"
+            if [ "$total" = "0" ]; then
+              empty=$((empty + 1))
+            else
+              empty=0
+            fi
+            # No other check ever appeared (path filters skipped them all):
+            # nothing vouches for this PR, so leave it for a person.
+            if [ "$empty" -ge "${EMPTY_POLLS:-6}" ]; then
+              msg="no other checks ran on this PR, so it was not auto-merged. Review and merge it by hand."
+              echo "::notice::$msg"
+              echo "$msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
               exit 0
             fi
-            sleep 30
+            if [ "$total" != "0" ] && [ "$pending" = "0" ]; then
+              if [ "$passed" = "0" ]; then
+                msg="every other check was skipped, so it was not auto-merged. Review and merge it by hand."
+                echo "::notice::$msg"
+                echo "$msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+                exit 0
+              fi
+              echo "all checks green, merging the checked commit $HEAD_SHA"
+              if ! gh pr merge --squash --delete-branch --match-head-commit "$HEAD_SHA" "$PR_URL"; then
+                echo "::error::not merged: the PR head changed or the merge failed"
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep "${POLL_SECS:-30}"
           done
           echo "::error::timed out waiting for checks; not merging"
           exit 1

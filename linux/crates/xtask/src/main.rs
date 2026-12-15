@@ -141,6 +141,19 @@ fn write_mode(dst: &Path, contents: &str, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+// `--locked`: a release build must use the committed lockfile as it is, never
+// re-resolve dependencies from the registry inside the release job.
+const WORKSPACE_BUILD_ARGS: [&str; 7] = [
+    "build",
+    "--locked",
+    "--release",
+    "--workspace",
+    "--no-default-features",
+    "--features",
+    "real",
+];
+const APP_BUILD_ARGS: [&str; 3] = ["build", "--locked", "--release"];
+
 fn build_deb() -> Result<(), String> {
     let root = workspace_root();
     let pkg = root.join("packaging");
@@ -154,14 +167,7 @@ fn build_deb() -> Result<(), String> {
     eprintln!("xtask deb: building real release binaries…");
     let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--workspace",
-            "--no-default-features",
-            "--features",
-            "real",
-        ])
+        .args(WORKSPACE_BUILD_ARGS)
         .status()
         .map_err(|e| format!("spawn cargo: {e}"))?;
     if !status.success() {
@@ -182,7 +188,7 @@ fn build_deb() -> Result<(), String> {
         // The console is its own crate with its own (unbumped) version; its
         // About page shows the package it shipped in instead.
         .env("KINTRINSIC_VERSION", VERSION)
-        .args(["build", "--release"])
+        .args(APP_BUILD_ARGS)
         .status()
         .map_err(|e| format!("spawn cargo (charter-console): {e}"))?;
     if !status.success() {
@@ -206,7 +212,7 @@ fn build_deb() -> Result<(), String> {
     eprintln!("xtask deb: building charter-tray-xapp (the Mint tray shell)…");
     let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .current_dir(&xapp_dir)
-        .args(["build", "--release"])
+        .args(APP_BUILD_ARGS)
         .status()
         .map_err(|e| format!("spawn cargo (charter-tray-xapp): {e}"))?;
     if !status.success() {
@@ -478,6 +484,12 @@ fn build_deb() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_release_cargo_build_is_locked() {
+        assert!(WORKSPACE_BUILD_ARGS.contains(&"--locked"));
+        assert!(APP_BUILD_ARGS.contains(&"--locked"));
+    }
 
     #[test]
     fn control_has_required_fields() {

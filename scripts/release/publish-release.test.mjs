@@ -85,3 +85,30 @@ test("--from-draft --dry-run prints the manifest shape it would write, then refu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("--reannounce is exclusive with --from-draft and --resume", () => {
+  for (const extra of [["--resume"], ["--from-draft", "ward-v0.6.13"]]) {
+    const r = run(["--reannounce", "ward-v0.6.13", ...extra]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--reannounce is exclusive/);
+  }
+});
+
+test("--reannounce --dry-run does not apply the strict version-code bump guard", () => {
+  const dir = mkdtempSync(join(tmpdir(), "charter-release-key-"));
+  try {
+    const keyFile = join(dir, "release-key.hex");
+    writeFileSync(keyFile, randomBytes(32).toString("hex"));
+    const m = JSON.parse(readFileSync(new URL("../../apps/charter-app/public/mycharter-apk.json", import.meta.url), "utf8"));
+    const env = { CHARTER_RELEASE_KEY_FILE: keyFile };
+    // The same code as the committed manifest: --from-draft refuses it, --reannounce must not.
+    const base = ["--version-code", String(m.versionCode), "--dry-run"];
+    const again = run(["--reannounce", `guardian-v${m.versionName}`, ...base], env);
+    assert.equal(again.status, 0, again.stderr);
+    const fresh = run(["--from-draft", `guardian-v${m.versionName}`, ...base], env);
+    assert.notEqual(fresh.status, 0);
+    assert.match(fresh.stderr, /<= published/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -7,8 +7,11 @@ version: 2
 # the cargo block below and orphan every Rust dependency again.
 #
 # Tiering:
-#   patch + minor  -> grouped, auto-merged on green CI
-#   major          -> individual PR, manual review
+#   npm dev-dependency patch + minor -> grouped, auto-merged on green CI
+#   everything else (cargo, production npm, actions, majors) -> manual review
+# Every ecosystem waits seven days after a release before it is proposed
+# (cooldown), so a compromised release is usually pulled before it reaches us.
+# Security updates ignore the cooldown.
 #   TS / Node / framework majors -> ignored here, upgraded deliberately
 
 updates:
@@ -20,6 +23,8 @@ updates:
       # minutes. Restore weekly when the repos go public and minutes are free.
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
@@ -48,11 +53,18 @@ updates:
   # July then sat untouched while main moved on underneath them.
   - package-ecosystem: cargo
     directories:
+      # Every shipped lockfile. A lock nobody bumps goes stale silently.
       - "/core"
       - "/linux"
+      - "/android/jni"
+      - "/android/jni-guardian"
+      - "/apps/charter-console"
+      - "/apps/charter-tray-xapp"
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
@@ -79,11 +91,28 @@ updates:
       cargo-minor:
         update-types: ["patch", "minor"]
 
+  # The other shipped npm lockfiles. Never auto-merged (see
+  # dependabot-auto-merge.yml): one PR per dependency, reviewed by hand.
+  - package-ecosystem: npm
+    directories:
+      - "/apps/charter-app"
+      - "/linux/apps/charter-gui/ui"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope

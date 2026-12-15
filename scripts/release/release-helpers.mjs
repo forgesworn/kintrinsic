@@ -4,6 +4,7 @@
 // apps/charter-app/src/release/releaseEvent.ts (golden vector:
 // core/crates/charter-testkit/vectors/nostr/software_release.json).
 
+import { createHash } from "node:crypto";
 /** Keep in sync with releaseTrust.ts / release_check.rs. No relay run by the
  * project is a default (Kintrinsic is decentralised by design) — these are
  * public relays, the same ones clients poll by default. */
@@ -519,4 +520,108 @@ export function assertVersionCodeBump(oldVersionCode, newVersionCode, { manifest
         " — bump the version first",
     );
   }
+}
+
+/**
+ * charterd's version -> code mapping (linux/crates/charterd/src/version.rs
+ * `parse_version_code`): major*10000 + minor*100 + patch, minor and patch
+ * saturating at 99, pre-release/build suffixes ignored. null if not a
+ * version charterd understands. MUST stay in step with the Rust function.
+ */
+export function debVersionCode(version) {
+  const core = String(version).split(/[-+]/)[0];
+  const parts = core.split(".");
+  if (parts.length > 3) return null;
+  const nums = [];
+  for (let i = 0; i < 3; i++) {
+    const p = (parts[i] ?? (i === 0 ? "" : "0")).trim();
+    if (!/^\d+$/.test(p)) return null;
+    nums.push(Number(p));
+  }
+  return nums[0] * 10000 + Math.min(nums[1], 99) * 100 + Math.min(nums[2], 99);
+}
+
+/** `aapt2 dump badging` output -> { versionCode, versionName } of the package line. */
+export function parseApkBadging(text) {
+  const line = String(text).split("\n").find((l) => l.startsWith("package:"));
+  if (!line) throw new Error("aapt2 badging output has no package line");
+  const code = /\bversionCode='(\d+)'/.exec(line)?.[1];
+  const name = /\bversionName='([^']*)'/.exec(line)?.[1];
+  if (!code) throw new Error("aapt2 badging output has no versionCode");
+  return { versionCode: Number(code), versionName: name };
+}
+
+/**
+ * The version code of the artifact whose bytes are about to be signed, read
+ * from the artifact itself. `run(cmd, args)` returns stdout (injected so
+ * tests need no aapt2/dpkg-deb). `version` is the display version from the
+ * tag; the artifact must carry the same one.
+ */
+export function deriveVersionCode({ channel, artifactPath, version, run, aapt2 = "aapt2" }) {
+  if (channel === "charter-deb") {
+    const debVersion = run("dpkg-deb", ["-f", artifactPath, "Version"]).trim();
+    const base = debVersion.split(/[-+~]/)[0];
+    if (base !== version)
+      throw new Error(`the .deb says version ${debVersion}, but the tag says ${version}`);
+    const code = debVersionCode(version);
+    if (code === null || code <= 0) throw new Error(`cannot derive a version code from ${version}`);
+    return code;
+  }
+  const { versionCode, versionName } = parseApkBadging(run(aapt2, ["dump", "badging", artifactPath]));
+  if (versionName !== version)
+    throw new Error(`the APK says versionName ${versionName}, but the tag says ${version}`);
+  if (!Number.isInteger(versionCode) || versionCode <= 0)
+    throw new Error(`the APK's versionCode ${versionCode} is not a positive integer`);
+  return versionCode;
+}
+
+/** A supplied --version-code is only an assertion about the artifact's own. */
+export function assertSuppliedVersionCode(supplied, derived) {
+  if (supplied === undefined || Number.isNaN(supplied)) return;
+  if (supplied !== derived)
+    throw new Error(
+      `--version-code ${supplied} does not match the artifact's own version code ${derived}; ` +
+        "omit the flag, or pass the right number",
+    );
+}
+
+/**
+ * Does `url` serve `sha256` as a direct 200 (no redirect)? Any failure to
+ * reach it, whether an HTTP error or a transport exception, is simply "no":
+ * the caller falls back to another verified mirror rather than aborting.
+ */
+export async function probeDeviceUrl(url, sha256, fetchImpl) {
+  try {
+    const res = await fetchImpl(url, { redirect: "manual" });
+    if (res.status !== 200) return false;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    return createHash("sha256").update(bytes).digest("hex") === sha256;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A re-announcement may only repeat a release that is already published:
+ * every identity field of the verified artifact must equal the committed
+ * manifest, or this throws. Only relay publication is then allowed; the
+ * strict version-code bump guard stays in force for ordinary releases.
+ */
+export function assertReannounceMatches(manifest, { channel, version, versionCode, sha256, sizeBytes, cert }) {
+  if (!manifest || typeof manifest !== "object")
+    throw new Error("--reannounce needs the committed manifest of an already announced release");
+  const isApk = channel !== "charter-deb";
+  const mismatches = [];
+  const check = (field, have, want) => {
+    if (have !== want) mismatches.push(`${field}: manifest ${have}, verified artifact ${want}`);
+  };
+  check("versionName", manifest.versionName, version);
+  check("versionCode", manifest.versionCode, versionCode);
+  check(isApk ? "apkSha256" : "sha256", manifest[isApk ? "apkSha256" : "sha256"], sha256);
+  check("sizeBytes", manifest.sizeBytes, sizeBytes);
+  if (isApk) check("certSha256", manifest.certSha256, cert);
+  if (mismatches.length)
+    throw new Error(
+      "--reannounce refused, the verified artifact is not the release already announced: " + mismatches.join("; "),
+    );
 }

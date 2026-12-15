@@ -31,13 +31,21 @@
 // end to end, THEN publish it, THEN run the same Blossom + Nostr flow as
 // above.
 //
+//   node scripts/release/publish-release.mjs --reannounce ward-v0.6.13 \
+//     [--version-code N] [--cert <64hex>] [--notes "…"] [--dry-run]
+//   Re-sends the announcement of a release that is already published AND in
+//   the committed manifest (e.g. only one relay took it). Full verification
+//   again; the artifact must equal the manifest (name, code, hash, size,
+//   cert) or this refuses. Only Blossom and relays are touched; the manifest,
+//   apt repository and site are not.
+//
 //   node scripts/release/publish-release.mjs --from-draft ward-v0.6.13 \
 //     --version-code 44 [--cert <64hex>] [--notes "…"] [--dry-run] \
 //     [--resume] [--emit-url-file F] [--emit-urls-file F]
 //
-// --version-code   required, same as the default mode: not on the GitHub
-//                   Release itself, so the maintainer supplies it (from the
-//                   CI run, or by reading the built artifact directly).
+// --version-code   optional: the code is read from the verified artifact
+//                   itself (aapt2 badging for an APK, dpkg-deb for the .deb).
+//                   If given, it is only an assertion and must match.
 // --cert            optional; if given, MUST equal the APK's actual signing
 //                   cert digest (read fresh with apksigner) or this refuses
 //                   to publish. Ignored for the charter-deb channel.
@@ -135,7 +143,10 @@ import {
   buildBlossomAuth,
   buildManifest,
   buildReleaseEvent,
+  assertReannounceMatches,
+  assertSuppliedVersionCode,
   channelAndVersionFromTag,
+  deriveVersionCode,
   extractAttestedCommit,
   formatManifest,
   githubRelease,
@@ -144,6 +155,7 @@ import {
   MANIFEST_FILES,
   orderReleaseUrls,
   parseSha256Sums,
+  probeDeviceUrl,
   releaseRelaysWithExtra,
   RELEASE_GITHUB_REPO,
   verifyRotatedApkCert,
@@ -176,6 +188,11 @@ function readManifestVersionCode(path) {
   return typeof data.versionCode === "number" ? data.versionCode : null;
 }
 
+function readManifest(path) {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
 function parseArgs(argv) {
   const args = { notes: "" };
   for (let i = 0; i < argv.length; i++) {
@@ -183,6 +200,7 @@ function parseArgs(argv) {
     if (a === "--dry-run") args.dryRun = true;
     else if (a === "--resume") args.resume = true;
     else if (a === "--from-draft") args.fromDraft = argv[++i];
+    else if (a === "--reannounce") args.reannounce = argv[++i];
     else if (a === "--channel") args.channel = argv[++i];
     else if (a === "--artifact") args.artifact = argv[++i];
     else if (a === "--version") args.version = argv[++i];
@@ -193,14 +211,27 @@ function parseArgs(argv) {
     else if (a === "--emit-urls-file") args.emitUrlsFile = argv[++i];
     else throw new Error(`unknown argument: ${a}`);
   }
+  if (args.reannounce) {
+    // Re-send the signed announcement of a release that is already published
+    // and already in the committed manifest (e.g. after only one relay took
+    // it). Everything is verified again, and the artifact must equal the
+    // manifest exactly; nothing but relays (and Blossom, if a mirror lapsed)
+    // is touched.
+    if (args.fromDraft || args.resume || args.channel || args.artifact || args.version)
+      throw new Error("--reannounce is exclusive with --from-draft/--resume/--channel/--artifact/--version");
+    if (Number.isNaN(args.versionCode)) throw new Error("--version-code must be a number");
+    args.fromDraft = args.reannounce;
+    return args;
+  }
   if (args.fromDraft) {
     // --from-draft derives channel + version from the tag itself
     // (channelAndVersionFromTag); --channel/--artifact/--version make no
     // sense alongside it and are refused so the two modes can't be confused.
     if (args.channel || args.artifact || args.version)
       throw new Error("--from-draft is exclusive with --channel/--artifact/--version");
-    if (args.versionCode === undefined || Number.isNaN(args.versionCode))
-      throw new Error("--version-code is required");
+    // Optional here: the code is read from the artifact; a supplied one is an
+    // assertion that must match it.
+    if (Number.isNaN(args.versionCode)) throw new Error("--version-code must be a number");
     return args;
   }
   if (args.resume) throw new Error("--resume only makes sense with --from-draft");
@@ -214,8 +245,12 @@ function parseArgs(argv) {
 /** Newest apksigner under $ANDROID_HOME/build-tools (mirrors lib.sh's
  * _android_apksigner). */
 function findApksigner() {
+  return findBuildTool("apksigner");
+}
+
+function findBuildTool(tool) {
   const home = process.env.ANDROID_HOME;
-  if (!home) throw new Error("ANDROID_HOME is not set — needed to locate apksigner for --from-draft");
+  if (!home) throw new Error(`ANDROID_HOME is not set — needed to locate ${tool} for --from-draft`);
   const buildToolsDir = join(home, "build-tools");
   let versions;
   try {
@@ -223,8 +258,8 @@ function findApksigner() {
   } catch (err) {
     throw new Error(`cannot read ${buildToolsDir}: ${err.message}`);
   }
-  const withApksigner = versions.filter((v) => existsSync(join(buildToolsDir, v, "apksigner")));
-  if (withApksigner.length === 0) throw new Error(`no apksigner found under ${buildToolsDir}`);
+  const withApksigner = versions.filter((v) => existsSync(join(buildToolsDir, v, tool)));
+  if (withApksigner.length === 0) throw new Error(`no ${tool} found under ${buildToolsDir}`);
   withApksigner.sort((a, b) => {
     const pa = a.split(".").map(Number);
     const pb = b.split(".").map(Number);
@@ -234,7 +269,7 @@ function findApksigner() {
     }
     return 0;
   });
-  return join(buildToolsDir, withApksigner[withApksigner.length - 1], "apksigner");
+  return join(buildToolsDir, withApksigner[withApksigner.length - 1], tool);
 }
 
 function loadReleaseKey() {
@@ -289,10 +324,7 @@ async function fetchDirect(url) {
  * upload success (the blob is there), but it contributes no URL.
  */
 async function verifyDeviceUrl(url, sha256) {
-  const res = await fetch(url, { redirect: "manual" });
-  if (res.status !== 200) return false;
-  const bytes = Buffer.from(await res.arrayBuffer());
-  return createHash("sha256").update(bytes).digest("hex") === sha256;
+  return probeDeviceUrl(url, sha256, fetch);
 }
 
 async function verifyBlossom(server, sha256, ext) {
@@ -614,8 +646,8 @@ async function announceRelease(
     banner([
       `ONLY ${accepted} RELAY ACCEPTED THE RELEASE EVENT.`,
       "Devices that cannot reach that relay will not hear about this release.",
-      "Re-run publish-release.mjs with the same arguments once they are up (the",
-      "GitHub step is idempotent; the new event simply replaces this one).",
+      "Once they are up, run: publish-release.mjs --reannounce <tag> (full",
+      "re-verification, relays only; the new event replaces this one).",
     ]);
   }
   console.log(`legacy url: ${legacyUrl}`);
@@ -650,6 +682,9 @@ async function runFromDraft(args, sk) {
   const manifestFile = MANIFEST_FILES[channel];
   const manifestPath = join(PUBLIC_DIR, manifestFile);
   const oldVersionCode = readManifestVersionCode(manifestPath);
+  const reannounce = Boolean(args.reannounce);
+  if (reannounce && !existsSync(manifestPath))
+    throw new Error(`--reannounce: no committed ${manifestFile}; this release was never announced`);
 
   // The forgot-to-bump guard runs BEFORE anything else — even before the
   // draft is looked at — so a stray re-run refuses with nothing published
@@ -666,7 +701,7 @@ async function runFromDraft(args, sk) {
     console.log("--dry-run: known only once the download above verifies; shown here as a shape):");
     const preview = {
       versionName: version,
-      versionCode: args.versionCode,
+      versionCode: args.versionCode ?? "<read from the downloaded artifact>",
       url: "<verified direct-200 Blossom URL, known only after `gh release download`>",
       urls: [gr.url, "<verified Blossom mirror>"],
       ...(channel === "charter-deb"
@@ -677,11 +712,16 @@ async function runFromDraft(args, sk) {
     };
     console.log(JSON.stringify(preview, null, 2));
     console.log("--dry-run: No network calls made.");
-    assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+    if (args.versionCode !== undefined && !reannounce)
+      assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
     return;
   }
 
-  assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+  // A supplied code is checked early (nothing downloaded yet); the real code
+  // is read from the artifact below and checked again before anything is
+  // published.
+  if (args.versionCode !== undefined && !reannounce)
+    assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
 
   const view = JSON.parse(
     ghOrThrow(["release", "view", tag, "--repo", repo, "--json", "isDraft,assets"], `gh release view ${tag}`),
@@ -692,7 +732,9 @@ async function runFromDraft(args, sk) {
   // re-verify everything from scratch below — a resume never skips
   // verification, only the publish step itself.
   const alreadyPublished = !view.isDraft;
-  if (alreadyPublished && !args.resume) {
+  if (reannounce && !alreadyPublished)
+    throw new Error(`--reannounce: ${tag} is still a draft, so it was never announced; use --from-draft`);
+  if (alreadyPublished && !args.resume && !reannounce) {
     throw new Error(
       `${tag} on ${repo} is already published (not a draft) — nothing to verify or publish. ` +
         "If you are resuming a previous --from-draft run that published the release but did not " +
@@ -781,6 +823,24 @@ async function runFromDraft(args, sk) {
       cert = actualCert;
     }
 
+    // The version code is read from the bytes being signed, never typed in:
+    // a wrong one would be announced for good and loop the installs.
+    const versionCode = deriveVersionCode({
+      channel,
+      artifactPath,
+      version,
+      aapt2: channel === "charter-deb" ? undefined : findBuildTool("aapt2"),
+      run: (cmd, cmdArgs) => execFileSync(cmd, cmdArgs, { encoding: "utf8" }),
+    });
+    assertSuppliedVersionCode(args.versionCode, versionCode);
+    if (reannounce) {
+      assertReannounceMatches(readManifest(manifestPath), { channel, version, versionCode, sha256, sizeBytes, cert });
+      console.log(`--reannounce: the verified artifact equals the committed ${manifestFile}`);
+    } else {
+      assertVersionCodeBump(oldVersionCode, versionCode, { manifestPath });
+    }
+    console.log(`version code ok (read from the artifact): ${versionCode}`);
+
     // Everything above is verification only — nothing announced or touched
     // yet. From here on, in order (review fix #7): publish the draft FIRST,
     // then prove the GitHub download URL actually serves it, and only THEN
@@ -790,7 +850,7 @@ async function runFromDraft(args, sk) {
     // re-run with --resume, since the draft flip and the GitHub upload are
     // both done.
     if (alreadyPublished) {
-      console.log(`--resume: ${tag} is already published — skipping the publish step, continuing`);
+      console.log(`${reannounce ? "--reannounce" : "--resume"}: ${tag} is already published — skipping the publish step, continuing`);
     } else {
       console.log(`publishing the draft release ${tag}…`);
       ghOrThrow(["release", "edit", tag, "--repo", repo, "--draft=false"], `gh release edit ${tag}`);
@@ -803,7 +863,7 @@ async function runFromDraft(args, sk) {
     const { legacyUrl, urls } = await announceRelease(sk, {
       channel,
       version,
-      versionCode: args.versionCode,
+      versionCode,
       cert,
       notes: args.notes,
       sha256,
@@ -814,6 +874,10 @@ async function runFromDraft(args, sk) {
       emitUrlFile: args.emitUrlFile,
       emitUrlsFile: args.emitUrlsFile,
     });
+    if (reannounce) {
+      console.log("--reannounce: announcement re-sent; manifest, apt repository and site left untouched");
+      return;
+    }
 
     // The site's download manifest — same fields/format publish-apk.sh,
     // publish-carrier-apk.sh and publish-deb.sh write via lib.sh's
@@ -825,7 +889,7 @@ async function runFromDraft(args, sk) {
     const manifest = buildManifest({
       channel,
       versionName: version,
-      versionCode: args.versionCode,
+      versionCode,
       url: legacyUrl,
       urls,
       sha256,

@@ -3,7 +3,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   assertPinnedCert,
+  assertReannounceMatches,
+  assertSuppliedVersionCode,
   assertVersionCodeBump,
+  debVersionCode,
+  deriveVersionCode,
   buildBlossomAuth,
   buildManifest,
   buildReleaseEvent,
@@ -18,6 +22,7 @@ import {
   MANIFEST_FILES,
   orderReleaseUrls,
   parseApksignerLineage,
+  probeDeviceUrl,
   parseApksignerVerify,
   parseSha256Sums,
   releaseRelaysWithExtra,
@@ -643,4 +648,62 @@ test("assertVersionCodeBump refuses a non-positive-integer new versionCode even 
   assert.throws(() => assertVersionCodeBump(null, 0), /versionCode must be a positive integer/);
   assert.throws(() => assertVersionCodeBump(null, -1), /versionCode must be a positive integer/);
   assert.throws(() => assertVersionCodeBump(null, 1.5), /versionCode must be a positive integer/);
+});
+
+test("debVersionCode matches charterd's parse_version_code", () => {
+  assert.equal(debVersionCode("0.8.4"), 804);
+  assert.equal(debVersionCode("1.2.3"), 10203);
+  assert.equal(debVersionCode("0.3.150"), 399); // saturates, never carries
+  assert.equal(debVersionCode("0.3.5-rc1"), 305);
+  assert.equal(debVersionCode("1.2.3.4"), null);
+  assert.equal(debVersionCode("x"), null);
+});
+
+test("deriveVersionCode reads the code from the artifact and refuses a wrong name", () => {
+  const apk = (code, name) => () =>
+    `package: name='app.x' versionCode='${code}' versionName='${name}' platformBuildVersionName='15'\nsdkVersion:'29'\n`;
+  assert.equal(deriveVersionCode({ channel: "charter-apk", artifactPath: "a", version: "0.8.2", run: apk(58, "0.8.2") }), 58);
+  assert.throws(
+    () => deriveVersionCode({ channel: "charter-apk", artifactPath: "a", version: "0.8.2", run: apk(58, "0.8.1") }),
+    /versionName 0\.8\.1/,
+  );
+  const deb = (v) => () => `${v}\n`;
+  assert.equal(deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.4") }), 804);
+  assert.equal(deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.4-1") }), 804);
+  assert.throws(
+    () => deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.5") }),
+    /tag says 0\.8\.4/,
+  );
+});
+
+test("a supplied version code is only an assertion", () => {
+  assert.doesNotThrow(() => assertSuppliedVersionCode(undefined, 804));
+  assert.doesNotThrow(() => assertSuppliedVersionCode(804, 804));
+  assert.throws(() => assertSuppliedVersionCode(805, 804), /does not match.*804/);
+});
+
+test("probeDeviceUrl treats a transport failure as a failed probe, not an abort", async () => {
+  const { createHash } = await import("node:crypto");
+  const body = Buffer.from("artifact");
+  const sha = createHash("sha256").update(body).digest("hex");
+  const ok = async () => ({ status: 200, arrayBuffer: async () => body });
+  assert.equal(await probeDeviceUrl("https://x/a", sha, ok), true);
+  assert.equal(await probeDeviceUrl("https://x/a", "0".repeat(64), ok), false);
+  assert.equal(await probeDeviceUrl("https://x/a", sha, async () => ({ status: 404 })), false);
+  assert.equal(await probeDeviceUrl("https://x/a", sha, async () => ({ status: 302 })), false);
+  const refused = async () => {
+    throw new TypeError("fetch failed");
+  };
+  assert.equal(await probeDeviceUrl("https://x/a", sha, refused), false);
+});
+
+test("assertReannounceMatches needs exact equality with the announced release", () => {
+  const apk = { versionName: "0.8.2", versionCode: 58, apkSha256: "a".repeat(64), certSha256: "b".repeat(64), sizeBytes: 10 };
+  const now = { channel: "charter-apk", version: "0.8.2", versionCode: 58, sha256: "a".repeat(64), sizeBytes: 10, cert: "b".repeat(64) };
+  assert.doesNotThrow(() => assertReannounceMatches(apk, now));
+  for (const [k, v] of [["versionCode", 59], ["sha256", "c".repeat(64)], ["sizeBytes", 11], ["cert", "d".repeat(64)], ["version", "0.8.3"]])
+    assert.throws(() => assertReannounceMatches(apk, { ...now, [k]: v }), /not the release already announced/, k);
+  const deb = { versionName: "0.8.4", versionCode: 804, sha256: "a".repeat(64), sizeBytes: 10 };
+  assert.doesNotThrow(() => assertReannounceMatches(deb, { channel: "charter-deb", version: "0.8.4", versionCode: 804, sha256: "a".repeat(64), sizeBytes: 10 }));
+  assert.throws(() => assertReannounceMatches(null, now), /committed manifest/);
 });

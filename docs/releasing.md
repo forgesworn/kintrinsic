@@ -74,8 +74,13 @@ Locally, with the release-signing key available (see
 
 ```
 node scripts/release/publish-release.mjs --from-draft ward-v0.6.13 \
-  --version-code 44 [--cert <expected-cert-sha256>] [--notes "…"]
+  [--cert <expected-cert-sha256>] [--notes "…"]
 ```
+
+The version code is read from the verified artifact (`aapt2 dump badging`
+for an APK, `dpkg-deb -f … Version` through charterd's mapping for the
+`.deb`), and the artifact's own version name must equal the tag's. A
+`--version-code` is optional and only an assertion: a mismatch refuses.
 
 This:
 
@@ -115,6 +120,15 @@ refusal message names `--resume`. `--resume` still re-runs every
 verification step (sha256, attestation, ancestry, cert pin) in full; it
 only skips re-flipping the release to published.
 
+If the run finished but only one relay took the announcement, wait for the
+others and run `publish-release.mjs --reannounce <tag> [--dry-run]`. It is a
+separate mode for a release that is already published and in the committed
+manifest: it verifies everything again, requires the artifact to equal that
+manifest exactly (version, code, hash, size and, for an APK, cert), and then
+only re-sends the announcement (Blossom and relays). It never writes the
+manifest, the apt repository or the site, and it does not relax the strict
+version-code bump that ordinary releases need.
+
 ### The release cert pin (`RELEASE_CERT_SHA256`)
 
 `scripts/release/lib.sh` and `scripts/release/release-helpers.mjs` each
@@ -147,6 +161,30 @@ scripts share the same build step
 produce byte-identical output from the same source. `--from-draft` is
 additive: it exists so a build that already happened in CI, under the
 `release` Environment's reviewer gate, doesn't need repeating by hand.
+
+## Dependency updates
+
+The shipped dependency set must not change without a person reading it.
+
+- Dependabot waits seven days after an upstream release before proposing it
+  (`cooldown`, every ecosystem). Security updates are not delayed.
+- Only npm development dependencies, patch or minor, from the `dev-minor`
+  group, are auto-merged, and only when the PR changes nothing but the root
+  `package.json` and `package-lock.json` and other checks have run and passed.
+  A PR that no other check runs on is left open with a notice.
+- Cargo updates, production npm dependencies, GitHub Actions and every major
+  are reviewed and merged by hand.
+- The draft release notes list the lockfile changes (added, removed and
+  changed packages in every committed `Cargo.lock` and `package-lock.json`)
+  since the previous tag of the same kind. Read them before publishing.
+- The release workflow restores no cache in any job, and `xtask deb` builds
+  with `--locked`.
+- Dependabot covers every shipped lockfile (`core`, `linux`, `android/jni`,
+  `android/jni-guardian`, the console and tray apps, and the two app npm
+  lockfiles). `rust.yml` runs the jni host tests and `scripts/lock-parity.mjs`,
+  which fails when a version core resolves is missing from another shipped
+  lock. Skew that already exists is listed in `scripts/lock-parity.baseline`;
+  only new skew fails, and a fixed entry must be removed from the list.
 
 ## The apt repository
 
