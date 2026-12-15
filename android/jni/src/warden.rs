@@ -224,6 +224,45 @@ impl TimesCtx {
     }
 }
 
+/// The clause kinds that make a ward configured: anything the warden enforces
+/// on the device. Not gift, update, lifeline or stand-down (a stand-down still
+/// locks, but lapses by tonight and latches nothing), nor learning, listening,
+/// alwaysavailable, maintenance or debugging, which only loosen or report.
+const ENFORCEABLE_KINDS: [charter_proto::ClauseKind; 9] = [
+    charter_proto::ClauseKind::Schedule,
+    charter_proto::ClauseKind::Budget,
+    charter_proto::ClauseKind::Buckets,
+    charter_proto::ClauseKind::Times,
+    charter_proto::ClauseKind::Apps,
+    charter_proto::ClauseKind::AppRules,
+    charter_proto::ClauseKind::Content,
+    charter_proto::ClauseKind::Connections,
+    charter_proto::ClauseKind::Tethering,
+];
+
+/// Whether any enforceable clause is stored for the ward, readable or not
+/// ([`ENFORCEABLE_KINDS`]): a family that set only blocked apps or web rules
+/// has a charter as surely as one that set hours.
+fn any_enforceable(stored: &[u16]) -> bool {
+    ENFORCEABLE_KINDS
+        .iter()
+        .any(|k| stored.contains(&k.store_key()))
+}
+
+/// The marker that persists `ever_configured` across restarts.
+fn ever_configured_path(base: &std::path::Path) -> PathBuf {
+    base.join("ever_configured")
+}
+
+/// The persisted latch. A marker that exists, or cannot be checked, reads as
+/// set: the strict direction, since it only keeps restrictions up.
+fn load_ever_configured(base: &std::path::Path) -> bool {
+    match std::fs::metadata(ever_configured_path(base)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The `times` clause out of the clauses already read this tick. Unparseable or
 /// a `v` this build does not implement reads as ABSENT, not as an error: the
 /// fail direction for a clause we cannot read is that every tagged window locks.
@@ -447,10 +486,13 @@ pub struct Warden {
     ledger_tz: String,
     ledger_week_start: WeekStart,
     last_tick_unix: Option<i64>,
-    /// Latches true once a charter has been resolved for the ward this session,
-    /// so a later unreadable tick still reports `configured=true` and the
-    /// install-lockdown is preserved rather than torn down (I22).
+    /// Latches true once a charter has been resolved for the ward, so a later
+    /// unreadable tick still reports `configured=true` and the install-lockdown
+    /// is preserved rather than torn down (I22). Persisted, so a restart keeps
+    /// it; cleared only by a release.
     ever_configured: bool,
+    /// Whether the latch has reached the disk; retried each tick until it has.
+    ever_configured_saved: bool,
     /// Denied asks the ward has already been told about, so the answer is
     /// announced ONCE however many ticks read the same terminal record.
     /// Seeded from the store on first use: a request denied before this
@@ -607,7 +649,8 @@ impl Warden {
             ledger_tz: "UTC".into(),
             ledger_week_start: WeekStart::Mon,
             last_tick_unix: None,
-            ever_configured: false,
+            ever_configured: load_ever_configured(Path::new(base_dir)),
+            ever_configured_saved: true,
             announced_denials: None,
             screen_lock_store,
             screen_lock,
@@ -1013,6 +1056,15 @@ impl Warden {
         self.extension = None;
         self.last_tick_unix = None;
         self.ever_configured = false;
+        self.ever_configured_saved = true;
+        if let Err(e) = std::fs::remove_file(ever_configured_path(&self.base)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "charter: could not clear the configured latch ({:?})",
+                    e.kind()
+                );
+            }
+        }
         if let Ok(mut v) = self.inbox.lock() {
             v.clear();
         }
@@ -3463,7 +3515,14 @@ impl Warden {
         // is internally consistent even if the clause store were to change
         // mid-tick.
         let buckets = self.buckets_clause();
-        if schedule.is_none() && budget.is_none() && stand_down.is_none() && buckets.is_none() {
+        // Any enforceable clause is a charter, not only a time one: a family
+        // that set only blocked apps, web rules or saved networks still needs
+        // the Device Owner baseline, or the ward resets the phone, boots to
+        // safe mode or adds a user round them.
+        let stored: Vec<u16> = clauses.iter().map(|(k, _)| *k).collect();
+        let enforceable =
+            any_enforceable(&stored) || schedule.is_some() || budget.is_some() || buckets.is_some();
+        if !enforceable && stand_down.is_none() {
             // Inert: no charter for this ward — configured=false, so Kotlin
             // applies no restrictions (I17). Does NOT latch ever_configured.
             return vec![dto::ChildDecision {
@@ -3484,8 +3543,8 @@ impl Warden {
         // buckets-only charter is a genuine, signed charter too (D3-equivalent:
         // "Play is an hour a day" and nothing else) — it latches exactly like
         // schedule/budget.
-        if schedule.is_some() || budget.is_some() || buckets.is_some() {
-            self.ever_configured = true;
+        if enforceable {
+            self.latch_configured();
         }
 
         // Key the usage ledger's day/week keys — screen AND bucket meters
@@ -4344,6 +4403,27 @@ impl Warden {
                     self.extension_written = None;
                 }
             }
+        }
+    }
+
+    /// Latch `ever_configured` and persist it, retrying a write that failed.
+    fn latch_configured(&mut self) {
+        if !self.ever_configured {
+            self.ever_configured = true;
+            self.ever_configured_saved = false;
+        }
+        if !self.ever_configured_saved {
+            let path = ever_configured_path(&self.base);
+            let tmp = path.with_extension("tmp");
+            let ok = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(b"1")?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &path)
+            })()
+            .is_ok();
+            self.ever_configured_saved = ok;
         }
     }
 
@@ -10603,6 +10683,75 @@ mod parity_port_tests {
         let d = w.tick(Some(&subj), true, NOW, None);
         assert!(!d[0].locked);
         assert!(!d[0].configured, "nothing to enforce: I17");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Any enforceable clause is a charter: a ward with only blocked apps, web
+    /// rules, saved networks or a hotspot rule gets the baseline too. Gift,
+    /// update and lifeline do not count.
+    #[test]
+    fn any_enforceable_clause_configures_the_ward() {
+        let cases = [
+            (
+                ClauseKind::Apps,
+                json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+            ),
+            (ClauseKind::Content, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Connections, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Tethering, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::AppRules, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Times, json!({"v": 1, "issuedAt": 1})),
+        ];
+        for (kind, body) in cases {
+            let (mut w, subj, base, _) = paired(&format!("configured-{kind:?}"));
+            put(&w, &subj, kind, body);
+            let d = w.tick(Some(&subj), true, NOW, None);
+            assert!(d[0].configured, "{kind:?} alone is a charter");
+            assert!(!d[0].locked, "{kind:?} alone locks nothing");
+            assert!(w.ever_configured, "{kind:?} latches");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let not_charters = [
+            (
+                ClauseKind::Lifeline,
+                json!({"v": 1, "issuedAt": 1, "numbers": []}),
+            ),
+            (ClauseKind::Gift, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Update, json!({"v": 1, "issuedAt": 1})),
+        ];
+        for (kind, body) in not_charters {
+            let (mut w, subj, base, _) = paired(&format!("not-configured-{kind:?}"));
+            put(&w, &subj, kind, body);
+            let d = w.tick(Some(&subj), true, NOW, None);
+            assert!(!d[0].configured, "{kind:?} alone is not a charter");
+            assert!(!w.ever_configured);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// The latch survives a restart, so a store fault after a reboot still
+    /// keeps the baseline up; a release clears it.
+    #[test]
+    fn the_configured_latch_is_persisted_and_cleared_by_a_release() {
+        let (mut w, subj, base, guardian) = paired("latch-persisted");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+        );
+        assert!(w.tick(Some(&subj), true, NOW, None)[0].configured);
+        drop(w);
+        let w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert!(w2.ever_configured, "a restart keeps the latch");
+        drop(w2);
+        let mut w3 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w3.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        w3.apply_release(NOW as u64);
+        assert!(!w3.ever_configured);
+        drop(w3);
+        let w4 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert!(!w4.ever_configured, "a release clears it for good");
         let _ = std::fs::remove_dir_all(&base);
     }
 
