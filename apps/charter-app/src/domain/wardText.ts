@@ -8,7 +8,11 @@ const ZWJ = 0x200d;
 const BLACK_FLAG = 0x1f3f4;
 const isTag = (cp: number) => cp >= 0xe0020 && cp <= 0xe007f;
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
-const MODIFIER = /[\u{FE0F}\u{1F3FB}-\u{1F3FF}]/u;
+/** A variation selector or skin tone, which sits between a pictograph and its joiner. */
+const isModifier = (ch: string) => {
+  const cp = ch.codePointAt(0)!;
+  return cp === 0xfe0f || (cp >= 0x1f3fb && cp <= 0x1f3ff);
+};
 const FORMAT = /\p{Cf}/u;
 
 /** `s` without invisible format characters, emoji kept whole. */
@@ -33,7 +37,7 @@ export function cleanWardText(s: string): string {
     if (cp === ZWJ) {
       // Keep a joiner only between two pictographs (an emoji sequence).
       let j = i - 1;
-      while (j >= 0 && MODIFIER.test(chars[j])) j--;
+      while (j >= 0 && isModifier(chars[j])) j--;
       const before = j >= 0 && PICTOGRAPHIC.test(chars[j]);
       const after = i + 1 < chars.length && PICTOGRAPHIC.test(chars[i + 1]);
       if (before && after) out += ch;
