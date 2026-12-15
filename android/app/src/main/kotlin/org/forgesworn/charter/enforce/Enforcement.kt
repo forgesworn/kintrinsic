@@ -360,7 +360,16 @@ interface RestrictionOps {
      * implementation for why one of them is not enough.
      */
     fun setInstallLock(locked: Boolean)
-    fun clearBaseline()
+
+    /**
+     * Clear every Kintrinsic restriction ([RESTRICTIONS_CLEARED_ON_RELEASE])
+     * against the platform's REAL state, not a remembered flag: Device Owner
+     * policy outlives the process, so a release that the process died in the
+     * middle of must still be cleaned up by the next one. Each key is cleared
+     * on its own, only where it is set (all of them when the state will not
+     * read); the report's `failed` is what the platform refused, to retry.
+     */
+    fun clearBaseline(): PostureReport
     fun isRestrictionActive(key: String): Boolean
 
     /**
@@ -1018,12 +1027,33 @@ class DpmRestrictionOps(
         }
     }
 
-    override fun clearBaseline() {
-        RESTRICTIONS_CLEARED_ON_RELEASE.forEach { dpm.clearUserRestriction(admin, it) }
+    override fun clearBaseline(): PostureReport {
+        val current = runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
+        val isSet: ((String) -> Boolean)? = current?.let { b -> { k: String -> b.getBoolean(k, false) } }
+        val done = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        for ((key, _) in restrictionWrites(RESTRICTIONS_CLEARED_ON_RELEASE.map { it to false }, isSet)) {
+            runCatching { dpm.clearUserRestriction(admin, key) }
+                .onSuccess { done += key }
+                .onFailure {
+                    failed += key
+                    Log.e(TAG, "could not clear $key", it)
+                }
+        }
         runCatching {
             dpm.setMinimumRequiredWifiSecurityLevel(DevicePolicyManager.WIFI_SECURITY_OPEN)
         }
-        dpm.setAutoTimeRequired(admin, false)
+        @Suppress("DEPRECATION")
+        runCatching {
+            if (dpm.autoTimeRequired) {
+                dpm.setAutoTimeRequired(admin, false)
+                done += AUTO_TIME_REQUIRED
+            }
+        }.onFailure {
+            failed += AUTO_TIME_REQUIRED
+            Log.e(TAG, "could not stop requiring automatic time", it)
+        }
+        return PostureReport(done, failed)
     }
 
     /**

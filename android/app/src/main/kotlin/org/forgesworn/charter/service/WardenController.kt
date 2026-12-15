@@ -68,6 +68,10 @@ class WardenController(
     private var lastInitAttempt = 0L
     private var enforceMode = "enforce"
     private var baselineApplied = false
+    /** Verified clear against the platform since the baseline last applied;
+     *  false at start, so the first uncharted tick reconciles (see
+     *  [baselineClearDue]). */
+    private var baselineCleared = false
     /** Whether we believe the hotspot service is running. Starts null (UNKNOWN):
      *  after a process restart a sticky-restarted service may be up while a
      *  fresh controller's `false` would swallow the stop edge — an expired
@@ -987,10 +991,18 @@ class WardenController(
             if (report.failed.isNotEmpty()) {
                 Log.e(TAG, "posture: the platform refused ${report.failed}")
             }
-        } else if (!apply && baselineApplied) {
-            restrictions.clearBaseline()
+        } else if (baselineClearDue(apply, baselineCleared)) {
+            // Against the real state, not [baselineApplied]: a process that
+            // died mid-release left restrictions this one never applied.
+            val report = restrictions.clearBaseline()
             baselineApplied = false
+            baselineCleared = report.failed.isEmpty()
+            if (report.reasserted.isNotEmpty()) Log.i(TAG, "baseline cleared: ${report.reasserted}")
+            if (!baselineCleared) {
+                Log.e(TAG, "baseline: the platform refused to clear ${report.failed}; retrying each tick")
+            }
         }
+        if (apply) baselineCleared = false
     }
 
     /**
@@ -1401,6 +1413,15 @@ internal const val RAISE_GRACE_MS = 2_000L
  * surface is up, which is only ever in Enforce. [degraded] is the stand-in lock
  * for a failing app gate; it puts up the same shade with the same row.
  */
+/**
+ * Whether the baseline must be cleared this tick: no charter to apply it for
+ * ([apply] false), and not yet verified clear since the last time one was
+ * ([cleared], false at process start). Not keyed on what this process applied:
+ * Device Owner restrictions outlive the process, so a release the process
+ * died in must still be cleaned up, and a refused clear is retried.
+ */
+internal fun baselineClearDue(apply: Boolean, cleared: Boolean): Boolean = !apply && !cleared
+
 internal fun lockedRestrictionsWanted(
     mode: CharterCore.Mode,
     locked: Boolean,
