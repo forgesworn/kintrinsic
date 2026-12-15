@@ -26,6 +26,10 @@ export interface UsageHistory {
    *  active-minutes journal (B3). Parallel to `byMachine`; merged by UNION
    *  across polls. Optional so pre-B3 persisted histories load unchanged. */
   minutesByMachine?: Record<string, Record<string, string>>;
+  /** machine pubkey -> dayKey -> MinuteSet b64url of the device's CHARGEABLE
+   *  minutes (learning excluded). Merged by union like `minutesByMachine`;
+   *  optional so older persisted histories load unchanged. */
+  chargeableByMachine?: Record<string, Record<string, string>>;
 }
 
 export const emptyUsageHistory: UsageHistory = { byMachine: {} };
@@ -45,6 +49,7 @@ export function recordUsage(
   dayKey: string,
   usedSecs: number,
   minutesB64?: string,
+  chargeableB64?: string,
 ): UsageHistory {
   if (!machine || !DAY_KEY.test(dayKey) || !Number.isFinite(usedSecs) || usedSecs < 0) return h;
 
@@ -64,7 +69,9 @@ export function recordUsage(
     }
   }
 
-  if (!secsChanged && mergedMinutes === undefined) return h;
+  const mergedChargeable = mergeJournal(h.chargeableByMachine?.[machine]?.[dayKey], chargeableB64);
+
+  if (!secsChanged && mergedMinutes === undefined && mergedChargeable === undefined) return h;
 
   const out: UsageHistory = {
     byMachine: secsChanged
@@ -72,6 +79,13 @@ export function recordUsage(
       : h.byMachine,
     minutesByMachine: h.minutesByMachine,
   };
+  if (h.chargeableByMachine) out.chargeableByMachine = h.chargeableByMachine;
+  if (mergedChargeable !== undefined) {
+    out.chargeableByMachine = {
+      ...(h.chargeableByMachine ?? {}),
+      [machine]: { ...(h.chargeableByMachine?.[machine] ?? {}), [dayKey]: mergedChargeable },
+    };
+  }
   if (mergedMinutes !== undefined) {
     out.minutesByMachine = {
       ...(h.minutesByMachine ?? {}),
@@ -79,6 +93,16 @@ export function recordUsage(
     };
   }
   return out;
+}
+
+/** `prev` unioned with `incoming`, or undefined when that changes nothing. */
+function mergeJournal(prev: string | undefined, incoming: string | undefined): string | undefined {
+  if (!incoming) return undefined;
+  const next = decodeMinutes(incoming);
+  if (!next) return undefined;
+  const old = prev ? decodeMinutes(prev) : null;
+  const merged = old ? encodeMinutes(unionMinutes(old, next)) : incoming;
+  return merged !== prev ? merged : undefined;
 }
 
 /** Drop days older than `keepDays` so the store can't grow forever. */
@@ -94,10 +118,10 @@ export function pruneHistory(h: UsageHistory, nowMs: number, keepDays = 60): Usa
     }
     byMachine[m] = kept;
   }
-  let minutesByMachine = h.minutesByMachine;
-  if (minutesByMachine) {
+  const pruneJournals = (all: Record<string, Record<string, string>> | undefined) => {
+    if (!all) return undefined;
     const keptAll: Record<string, Record<string, string>> = {};
-    for (const [m, days] of Object.entries(minutesByMachine)) {
+    for (const [m, days] of Object.entries(all)) {
       const kept: Record<string, string> = {};
       for (const [k, v] of Object.entries(days)) {
         if (k >= cutoff) kept[k] = v;
@@ -105,9 +129,12 @@ export function pruneHistory(h: UsageHistory, nowMs: number, keepDays = 60): Usa
       }
       keptAll[m] = kept;
     }
-    minutesByMachine = keptAll;
-  }
-  return changed ? { byMachine, minutesByMachine } : h;
+    return keptAll;
+  };
+  const minutesByMachine = pruneJournals(h.minutesByMachine);
+  const chargeableByMachine = pruneJournals(h.chargeableByMachine);
+  if (!changed) return h;
+  return chargeableByMachine ? { byMachine, minutesByMachine, chargeableByMachine } : { byMachine, minutesByMachine };
 }
 
 export interface DayUsage {

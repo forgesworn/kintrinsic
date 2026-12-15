@@ -47,6 +47,10 @@ export interface DeviceStatus {
    *  chars), the union-rule input (contract §USAGE_SYNC extension). Only ever
    *  set when it strictly decodes; malformed bitmaps are dropped at parse. */
   activeMinutesToday?: string;
+  /** The minutes that drained this device's own budget today (learning
+   *  excluded), same encoding: the pooled budget's union input (contract
+   *  §USAGE_SYNC, chargeable minutes). Absent on an older device. */
+  chargeableMinutesToday?: string;
   usedWeekSecs?: number;
   /** The limits actually in force on that device, so we can SHOW them rather
    *  than a blank. Limits set on the machine itself were invisible here, which
@@ -464,6 +468,10 @@ export function parseStatus(json: string): DeviceStatus | null {
     activeMinutesToday:
       typeof o.activeMinutesToday === "string" && decodeMinutes(o.activeMinutesToday)
         ? o.activeMinutesToday
+        : undefined,
+    chargeableMinutesToday:
+      typeof o.chargeableMinutesToday === "string" && decodeMinutes(o.chargeableMinutesToday)
+        ? o.chargeableMinutesToday
         : undefined,
     usedWeekSecs: isNonNegInt(o.usedWeekSecs) ? o.usedWeekSecs : undefined,
     dailyMinutes: isNonNegInt(o.dailyMinutes) ? o.dailyMinutes : undefined,

@@ -1978,6 +1978,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
               machine: m,
               secs: usageHistory.byMachine[m]?.[dayKey] ?? 0,
               minutesB64: usageHistory.minutesByMachine?.[m]?.[dayKey],
+              chargeableB64: usageHistory.chargeableByMachine?.[m]?.[dayKey],
             };
           }),
         });
@@ -2411,7 +2412,14 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     // journal (B3 union rule). recordUsage keeps the max seen / unions the
     // journal and returns the same ref on a no-op, so repeat polls don't churn.
     setUsageHistory((h) =>
-      recordUsage(h, status.machine, status.dayKey, status.usedTodaySecs, status.activeMinutesToday),
+      recordUsage(
+        h,
+        status.machine,
+        status.dayKey,
+        status.usedTodaySecs,
+        status.activeMinutesToday,
+        status.chargeableMinutesToday,
+      ),
     );
     // Keep the freshest live report per machine — screens prefer the device's
     // REAL state over the local guess while it's fresh (liveStatusFor).
