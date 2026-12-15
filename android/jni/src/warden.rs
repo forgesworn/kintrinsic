@@ -255,6 +255,16 @@ pub(crate) const USAGE_ACCESS_REASON: &str = "usage-access";
 /// in for the meter it stopped.
 const USAGE_ACCESS_GRACE_SECS: i64 = 120;
 
+/// The lock reason while a ledger will not read on a ward with a budget or
+/// groups, and no copy of it is held in memory.
+pub(crate) const LEDGER_UNREADABLE_REASON: &str = "ledger-unreadable";
+/// How long an unreadable ledger is waited out before the lock stands in for
+/// the limits it carries.
+const LEDGER_GRACE_SECS: i64 = 120;
+/// How long reads may keep failing before the unreadable file is moved aside
+/// and a fresh ledger starts.
+const LEDGER_MOVE_ASIDE_SECS: i64 = 600;
+
 /// What Android adds to STATUS beyond the shared payload. Each is additive and
 /// absent in the ordinary state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -263,6 +273,9 @@ struct StatusExtras {
     usage_access_off: bool,
     /// `unreadableClauses: [kind, …]`: stored clause kinds that will not read.
     unreadable: Vec<u16>,
+    /// `ledgerUnreadable: true` while a usage or extension ledger will not
+    /// read and a fresh stand-in is metering in its place.
+    ledger_unreadable: bool,
 }
 
 /// Every clause kind, to name a store key in STATUS.
@@ -312,6 +325,9 @@ fn status_json(status: &StatusPayload, extras: &StatusExtras) -> serde_json::Res
         if !extras.unreadable.is_empty() {
             let names: Vec<String> = extras.unreadable.iter().map(|k| kind_name(*k)).collect();
             o.insert("unreadableClauses".into(), serde_json::json!(names));
+        }
+        if extras.ledger_unreadable {
+            o.insert("ledgerUnreadable".into(), serde_json::Value::Bool(true));
         }
     }
     serde_json::to_string(&v)
@@ -587,6 +603,14 @@ pub struct Warden {
     default_browser: Option<String>,
     usage: Option<UsageLedger>,
     extension: Option<ExtensionLedger>,
+    /// `usage` / `extension` is a fresh stand-in for one that would not read:
+    /// never written to disk, and dropped at the next tick so the real one is
+    /// read again.
+    usage_stand_in: bool,
+    extension_stand_in: bool,
+    /// When this spell of an unreadable ledger began (the first tick that
+    /// needed a stand-in).
+    ledger_unreadable_since: Option<i64>,
     ledger_tz: String,
     ledger_week_start: WeekStart,
     last_tick_unix: Option<i64>,
@@ -761,6 +785,9 @@ impl Warden {
             default_browser: None,
             usage: None,
             extension: None,
+            usage_stand_in: false,
+            extension_stand_in: false,
+            ledger_unreadable_since: None,
             ledger_tz: "UTC".into(),
             ledger_week_start: WeekStart::Mon,
             last_tick_unix: None,
@@ -1174,6 +1201,9 @@ impl Warden {
         self.last_counts_against_budget = true;
         self.usage = None;
         self.extension = None;
+        self.usage_stand_in = false;
+        self.extension_stand_in = false;
+        self.ledger_unreadable_since = None;
         self.last_tick_unix = None;
         self.ever_configured = false;
         self.ever_configured_saved = true;
@@ -3713,12 +3743,11 @@ impl Warden {
                 WeekStart::Mon,
             ),
         };
-        self.ensure_ledgers(&tz, week_start, now);
-        // A ledger that would not read is held, not replaced: nothing accrues,
-        // no grant is drained, and nothing is written over it this tick.
-        if self.usage.is_none() || self.extension.is_none() {
-            return self.hold_decision(&subject_hex);
-        }
+        // A ledger that would not read is never written over. A fresh one
+        // stands in for it, so the schedule, stand-down and app and web rules
+        // decide as ever; only the budget and group limits, which live in the
+        // ledger, are stood in for by the lock after a grace (below).
+        let ledger_unreadable = self.load_ledgers(&tz, week_start, now);
 
         // Credit the interval on the PRIOR lock state, then decide.
         let elapsed = self.elapsed_since(now);
@@ -3807,6 +3836,16 @@ impl Warden {
                 .lock()
                 .map(|mut v| v.drain(..).collect())
                 .unwrap_or_default();
+            // A stand-in would lose them when it is dropped: they wait in
+            // the inbox for the real ledger.
+            let pending = if self.extension_stand_in {
+                if let Ok(mut v) = self.inbox.lock() {
+                    v.extend(pending);
+                }
+                Vec::new()
+            } else {
+                pending
+            };
             if let Some(e) = self.extension.as_mut() {
                 for p in pending {
                     match (&p.bucket_id, p.dim, &p.time_id) {
@@ -3843,7 +3882,13 @@ impl Warden {
         // math, the time-left readout and STATUS all need no new cases. The
         // clause is re-read every tick; the ledger's idempotency (by the gift's
         // own id) is what makes that apply exactly once.
-        if let Some(gift) = self.gift_now(now as u64) {
+        // Not into a stand-in: a fresh one each tick would give it again.
+        let gift = if self.extension_stand_in {
+            None
+        } else {
+            self.gift_now(now as u64)
+        };
+        if let Some(gift) = gift {
             let GiftNow {
                 id: gift_id,
                 minutes,
@@ -3985,6 +4030,18 @@ impl Warden {
             decision.locked = true;
             decision.reason = USAGE_ACCESS_REASON.into();
             self.usage_access_locked = true;
+        }
+        // Likewise a budget or group limit whose ledger will not read, once
+        // the grace is out.
+        if ledger_unreadable
+            && metered
+            && !decision.locked
+            && self
+                .ledger_unreadable_since
+                .is_some_and(|t| now - t >= LEDGER_GRACE_SECS)
+        {
+            decision.locked = true;
+            decision.reason = LEDGER_UNREADABLE_REASON.into();
         }
         if self.break_glass_open(now as u64) {
             decision.locked = false;
@@ -4530,6 +4587,61 @@ impl Warden {
         self.ledger_week_start = week_start;
     }
 
+    /// Load the ledgers for a tick; `true` while one is a stand-in. A stand-in
+    /// from the last tick is dropped first, so the real one is read again. If
+    /// reads still fail after [`LEDGER_MOVE_ASIDE_SECS`] the unreadable file
+    /// is moved aside (never written over) and a fresh ledger starts; if even
+    /// the move fails the stand-in, and the lock, stay.
+    fn load_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) -> bool {
+        if self.usage_stand_in {
+            self.usage = None;
+            self.usage_stand_in = false;
+        }
+        if self.extension_stand_in {
+            self.extension = None;
+            self.extension_stand_in = false;
+        }
+        self.ensure_ledgers(tz, week_start, now);
+        if self.usage.is_some() && self.extension.is_some() {
+            self.ledger_unreadable_since = None;
+            return false;
+        }
+        let since = *self.ledger_unreadable_since.get_or_insert(now);
+        if now - since >= LEDGER_MOVE_ASIDE_SECS {
+            for (missing, file) in [
+                (self.usage.is_none(), "usage.json"),
+                (self.extension.is_none(), "extension.json"),
+            ] {
+                if !missing {
+                    continue;
+                }
+                let from = self.base.join(file);
+                let to = self.base.join(format!("{file}.unreadable-{now}"));
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => eprintln!("charter: {file} still unreadable; moved aside"),
+                    Err(e) => eprintln!(
+                        "charter: {file} still unreadable and could not be moved aside ({:?})",
+                        e.kind()
+                    ),
+                }
+            }
+            self.ensure_ledgers(tz, week_start, now);
+            if self.usage.is_some() && self.extension.is_some() {
+                self.ledger_unreadable_since = None;
+                return false;
+            }
+        }
+        if self.usage.is_none() {
+            self.usage = Some(UsageLedger::new(tz, week_start, now));
+            self.usage_stand_in = true;
+        }
+        if self.extension.is_none() {
+            self.extension = Some(ExtensionLedger::new(tz, now));
+            self.extension_stand_in = true;
+        }
+        true
+    }
+
     fn elapsed_since(&self, now: i64) -> u64 {
         match self.last_tick_unix {
             Some(prev) => (now - prev).clamp(0, MAX_TICK_ELAPSED_SECS) as u64,
@@ -4554,7 +4666,8 @@ impl Warden {
     /// can never gain minutes from a crash. The saving comes entirely from the
     /// writes that were never worth making.
     fn persist_ledgers(&mut self) {
-        if let Some(u) = self.usage.as_ref() {
+        // A stand-in is never written: the file holds the real one.
+        if let Some(u) = self.usage.as_ref().filter(|_| !self.usage_stand_in) {
             let snap = u.snapshot();
             if self.usage_written.as_deref() != Some(snap.as_str()) {
                 if self.usage_store.save_snapshot(&snap).is_ok() {
@@ -4567,7 +4680,7 @@ impl Warden {
                 }
             }
         }
-        if let Some(e) = self.extension.as_ref() {
+        if let Some(e) = self.extension.as_ref().filter(|_| !self.extension_stand_in) {
             let snap = e.snapshot();
             if self.extension_written.as_deref() != Some(snap.as_str()) {
                 if self.extension_store.save_snapshot(&snap).is_ok() {
@@ -4584,6 +4697,7 @@ impl Warden {
         StatusExtras {
             usage_access_off: self.usage_access_off,
             unreadable: self.unreadable_kinds.clone(),
+            ledger_unreadable: self.usage_stand_in || self.extension_stand_in,
         }
     }
 
@@ -10916,9 +11030,9 @@ mod parity_port_tests {
         w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
         for t in [70, 80, 90] {
             let d = w2.tick(Some(&subj), true, NOW + t, None);
-            assert_eq!(d[0].reason, "none", "held");
+            assert_eq!(d[0].reason, "none", "inside the grace");
         }
-        assert!(w2.usage.is_none(), "no ledger built over it");
+        assert!(w2.usage_stand_in, "only a stand-in, never the stored one");
         assert_eq!(std::fs::read(&usage).unwrap(), bad, "never overwritten");
         // Damaged for good: kept aside, then a fresh ledger.
         std::fs::write(&usage, b"{not a ledger").unwrap();
@@ -10926,6 +11040,107 @@ mod parity_port_tests {
         assert!(w2.usage.is_some());
         let aside = base.join(format!("usage.json.bad-{}", NOW + 100));
         assert_eq!(std::fs::read(&aside).unwrap(), b"{not a ledger");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ledger that will not read after a restart no longer leaves the phone
+    /// open: the schedule still decides at once, the budget is stood in for by
+    /// its own lock after the grace, the emergency unlock outranks that lock,
+    /// STATUS says so, and after ten minutes the file is moved aside (never
+    /// written over) and a fresh ledger lifts the lock.
+    #[test]
+    fn an_unreadable_ledger_after_a_restart_locks_after_the_grace() {
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-lock");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 60, None);
+        drop(w);
+        let usage = base.join("usage.json");
+        let bad: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(&usage, bad).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 100, None);
+        assert!(!d[0].locked, "inside the grace");
+        let status = w2.build_status(NOW as u64 + 100).expect("status");
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &w2.status_extras()).unwrap()).unwrap();
+        assert_eq!(v["ledgerUnreadable"], json!(true));
+        let d = w2.tick(Some(&subj), true, NOW + 100 + LEDGER_GRACE_SECS, None);
+        assert!(d[0].locked, "the lock stands in for the budget");
+        assert_eq!(d[0].reason, LEDGER_UNREADABLE_REASON);
+        assert!(d[0].configured);
+        // The emergency unlock outranks it.
+        let _ = w2.break_glass((NOW + 100 + LEDGER_GRACE_SECS) as u64);
+        let d = w2.tick(Some(&subj), true, NOW + 110 + LEDGER_GRACE_SECS, None);
+        assert!(
+            !d[0].locked,
+            "the emergency unlock outranks the stand-in lock"
+        );
+        assert_eq!(std::fs::read(&usage).unwrap(), bad, "never overwritten");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Ten minutes on: moved aside, fresh ledger, lock lifted.
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-aside");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        let usage = base.join("usage.json");
+        std::fs::write(&usage, bad).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 100, None);
+        let d = w2.tick(Some(&subj), true, NOW + 300, None);
+        assert_eq!(d[0].reason, LEDGER_UNREADABLE_REASON);
+        let at = NOW + 100 + LEDGER_MOVE_ASIDE_SECS;
+        let d = w2.tick(Some(&subj), true, at, None);
+        assert!(!d[0].locked, "a fresh ledger lifts it");
+        assert!(!w2.usage_stand_in);
+        let aside = base.join(format!("usage.json.unreadable-{at}"));
+        assert_eq!(std::fs::read(&aside).unwrap(), bad, "kept, not overwritten");
+        assert!(!w2.status_extras().ledger_unreadable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ward with only a schedule does not lock for an unreadable ledger: the
+    /// schedule decides on its own, inside its window and out.
+    #[test]
+    fn an_unreadable_ledger_leaves_a_schedule_only_ward_to_its_schedule() {
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-sched");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Schedule,
+            json!({
+                "v": 1,
+                "tz": "Europe/London",
+                "weekly": { "mon": [{ "start": "16:00", "end": "20:00" }] },
+                "issuedAt": 1
+            }),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        std::fs::write(base.join("usage.json"), [0xff, 0xfe]).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 10, None);
+        let d = w2.tick(Some(&subj), true, NOW + 10 + LEDGER_GRACE_SECS, None);
+        assert!(!d[0].locked, "inside the window, as ever");
+        assert!(d[0].configured);
+        // Past the window the schedule locks on its own.
+        let d = w2.tick(Some(&subj), true, NOW + 3 * 3600, None);
+        assert!(d[0].locked);
+        assert_eq!(d[0].reason, "schedule");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -11098,7 +11313,7 @@ mod parity_port_tests {
         let status = w.build_status(NOW as u64).expect("status");
         let on_extras = StatusExtras {
             usage_access_off: true,
-            unreadable: Vec::new(),
+            ..StatusExtras::default()
         };
         let on: serde_json::Value =
             serde_json::from_str(&status_json(&status, &on_extras).unwrap()).unwrap();

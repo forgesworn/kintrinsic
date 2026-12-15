@@ -51,4 +51,14 @@ class LockShadeCopyTest {
         assertFalse(standInReason("schedule"))
         assertFalse(standInReason(null))
     }
+
+    /** A usage ledger that will not read on a metered ward: a stand-in lock
+     *  with its own words, which the core's "unlocked" does not dismiss. */
+    @Test fun the_unreadable_ledger_lock_says_why_and_is_a_stand_in() {
+        assertTrue(standInReason(CharterCore.LEDGER_UNREADABLE_REASON))
+        val shade = shadeInfo(info(false, "none", "Unlocked"), standIn = true, ledger = true)!!
+        assertTrue(shade.locked)
+        assertEquals("Locked for now", shade.title)
+        assertTrue(shade.comeBack.contains("screen-time record"))
+    }
 }

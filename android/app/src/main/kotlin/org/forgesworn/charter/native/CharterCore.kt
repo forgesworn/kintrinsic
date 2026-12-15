@@ -662,6 +662,10 @@ object CharterCore {
      *  stands in for the meter, and the shade offers the setting. */
     const val USAGE_ACCESS_REASON = "usage-access"
 
+    /** The lock reason while a usage ledger will not read on a metered ward:
+     *  the lock stands in for the limits it carries until it reads again. */
+    const val LEDGER_UNREADABLE_REASON = "ledger-unreadable"
+
     /** Report the device's installed launchable apps (JSON `[{pkg,label}]`). */
     fun setInstalledApps(appsJson: String) {
         jni().charterSetInstalledApps(appsJson)

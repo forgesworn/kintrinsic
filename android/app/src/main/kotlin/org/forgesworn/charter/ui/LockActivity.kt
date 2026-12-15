@@ -915,10 +915,11 @@ class LockActivity : Activity() {
         val reason = intent?.getStringExtra("reason")
         val standIn = standInReason(reason)
         val usageAccess = reason == CharterCore.USAGE_ACCESS_REASON
+        val ledger = reason == CharterCore.LEDGER_UNREADABLE_REASON
         askWorker.post {
             val info = runCatching { CharterCore.lockInfo(null, System.currentTimeMillis() / 1000) }
                 .getOrNull()
-                .let { shadeInfo(it, standIn, usageAccess) }
+                .let { shadeInfo(it, standIn, usageAccess, ledger) }
             val paired = runCatching { CharterCore.pairingState().paired }.getOrDefault(false)
             val lifeline = runCatching { CharterCore.lifelineView() }
                 .getOrDefault(CharterCore.LifelineView())
@@ -1817,15 +1818,18 @@ internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. T
 internal fun unlockOffered(secure: Boolean, keyguardLocked: Boolean): Boolean = secure && keyguardLocked
 
 /** A lock the warden puts up in place of something that failed, not the core's
- *  own: a failing app gate, or usage access switched off on a metered ward. */
+ *  own: a failing app gate, usage access switched off on a metered ward, or a
+ *  usage ledger that will not read. */
 internal fun standInReason(reason: String?): Boolean =
     reason == org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON ||
-        reason == CharterCore.USAGE_ACCESS_REASON
+        reason == CharterCore.USAGE_ACCESS_REASON ||
+        reason == CharterCore.LEDGER_UNREADABLE_REASON
 
 internal fun shadeInfo(
     info: CharterCore.LockInfo?,
     standIn: Boolean,
     usageAccess: Boolean = false,
+    ledger: Boolean = false,
 ): CharterCore.LockInfo? {
     if (info == null || info.locked) return info
     return if (usageAccess) {
@@ -1833,6 +1837,13 @@ internal fun shadeInfo(
             locked = true,
             title = "Locked for now",
             comeBack = "Usage access is off, so this phone can't count screen time. Turn it back on to carry on.",
+            dormant = false,
+        )
+    } else if (ledger) {
+        info.copy(
+            locked = true,
+            title = "Locked for now",
+            comeBack = "This phone can't read its screen-time record at the moment. It opens again as soon as it can.",
             dormant = false,
         )
     } else if (standIn) {
