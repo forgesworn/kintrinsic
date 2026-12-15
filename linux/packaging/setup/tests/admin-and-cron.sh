@@ -11,7 +11,7 @@ export CHARTER_SETUP_ROOT="$WORK"
 export CHARTER_SETUP_TODAY=20000
 # shellcheck source=../charter-setup
 source "$HERE/../charter-setup"
-SETUP_ROOT="$WORK"
+SETUP_ROOT="$WORK"; set +e   # sourcing turns on set -e
 
 fails=0
 check() { # <description> <command...>
@@ -20,6 +20,7 @@ check() { # <description> <command...>
 }
 admins() { usable_other_admins "$1" | tr '\n' ' ' | sed 's/ $//'; }
 is() { [ "$1" = "$2" ]; }
+has() { [[ "$1" == *"$2"* ]]; }
 
 mkdir -p "$WORK/etc"
 cat > "$WORK/etc/passwd" <<'P'
@@ -172,6 +173,153 @@ echo "kid" > "$GROUPS_NOW"
 rollback_setup
 check "a disarmed rollback changes nothing" is "$(cat "$GROUPS_NOW")" "kid"
 unset -f id gpasswd groupdel
+
+echo "== re-run rollback keeps what the earlier run did =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+cron_guard_apply "$ME"                                  # the earlier, successful run
+SKIP="$(wc -l < "$(_state_file "$ME")" | tr -d ' ')"
+printf '* * * * * echo late\n' > "$WORK/var/spool/cron/crontabs/$ME"   # appears before the re-run
+cron_guard_apply "$ME"                                  # the failing re-run
+MANAGED_USER="$ME"; CRON_STATE_SKIP="$SKIP"; PRE_GROUPS=""; ROLLBACK_ARMED=1
+rollback_setup 2>/dev/null
+check "rollback restores what the re-run moved" bash -c "grep -q late '$WORK/var/spool/cron/crontabs/$ME'"
+check "rollback keeps the earlier run's deny entry" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
+check "the earlier run's record survives" bash -c "[ -s '$WORK/var/lib/charter/cron-guard/$ME.state' ]"
+cron_guard_undo "$ME"
+
+id() { if [ "$1" = -nG ]; then cat "$GROUPS_NOW"; else command id "$@"; fi; }
+gpasswd() { case "$1" in -a) printf '%s ' "$3" >> "$GROUPS_NOW" ;; -d) sed -i "s/\\b$3\\b//" "$GROUPS_NOW" ;; esac; }
+groupdel() { :; }
+echo "kid charter-managed" > "$GROUPS_NOW"            # a re-run: already managed, adm stripped by it
+PRE_GROUPS="kid charter-managed adm"; ROLLBACK_ARMED=1; CRON_STATE_SKIP=0; CREATED_MANAGED_GROUP=0
+rollback_setup 2>/dev/null
+check "re-run rollback re-adds only what this run stripped" bash -c "grep -qw adm '$GROUPS_NOW' && ! grep -qw sudo '$GROUPS_NOW'"
+check "re-run rollback keeps the earlier charter-managed membership" bash -c "grep -qw charter-managed '$GROUPS_NOW'"
+
+echo
+echo "== rollback after SIGHUP: stderr gone, set -e on =="
+echo "kid charter-managed" > "$GROUPS_NOW"
+PRE_GROUPS="kid sudo adm"; ROLLBACK_ARMED=1; CREATED_MANAGED_GROUP=0; ENV_TMP=""
+( set -e; on_exit ) 2>&-
+check "on_exit restores every group with stderr closed" bash -c "grep -qw sudo '$GROUPS_NOW' && grep -qw adm '$GROUPS_NOW'"
+unset -f id gpasswd groupdel
+
+echo
+echo "== record first, never overwrite, cope with a step recorded but not done =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+mkdir -p "$WORK/var/lib/charter/cron-guard"
+touch "$WORK/var/lib/charter/cron-guard/$ME.state"; chmod 0444 "$WORK/var/lib/charter/cron-guard/$ME.state"
+printf 'job\n' > "$WORK/var/spool/cron/crontabs/$ME"
+if [ "$(id -u)" != 0 ]; then
+    cron_guard_apply "$ME" 2>/dev/null; rc=$?
+    check "an unwritable record stops setup before any change" bash -c "[ $rc -ne 0 ] && [ ! -e '$WORK/etc/cron.deny' ] && [ -e '$WORK/var/spool/cron/crontabs/$ME' ]"
+fi
+chmod 0644 "$WORK/var/lib/charter/cron-guard/$ME.state"; rm -f "$WORK/var/lib/charter/cron-guard/$ME.state"
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+mkdir -p "$WORK/var/lib/charter/cron-guard/$ME"
+printf 'older saved copy\n' > "$WORK/var/lib/charter/cron-guard/$ME/crontab"
+printf 'newer job\n' > "$WORK/var/spool/cron/crontabs/$ME"
+cron_guard_apply "$ME"
+check "an existing saved copy is never overwritten" bash -c "grep -q 'older saved copy' '$WORK/var/lib/charter/cron-guard/$ME/crontab' && grep -q 'newer job' '$WORK/var/lib/charter/cron-guard/$ME/crontab.1'"
+# A record whose step never happened: undo must not fail or invent files.
+reset_fixture
+mkdir -p "$WORK/var/lib/charter/cron-guard/$ME"
+printf 'crontab\t%s\t%s\n' "$WORK/var/spool/cron/crontabs/$ME" "$WORK/var/lib/charter/cron-guard/$ME/crontab" > "$WORK/var/lib/charter/cron-guard/$ME.state"
+printf 'added\tcron.deny\n' >> "$WORK/var/lib/charter/cron-guard/$ME.state"
+cron_guard_undo "$ME"; rc=$?
+check "undo copes with steps recorded but not done" bash -c "[ $rc -eq 0 ] && [ ! -e '$WORK/var/spool/cron/crontabs/$ME' ]"
+
+echo
+echo "== running crontab/at processes of the ward are ended, nobody else's =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+mkdir -p "$WORK/proc/101" "$WORK/proc/102" "$WORK/proc/103" "$WORK/proc/104"
+MYUID="$(command id -u)"
+printf 'Uid:\t%s\t%s\t%s\t%s\n' "$MYUID" "$MYUID" "$MYUID" "$MYUID" > "$WORK/proc/101/status"; ln -s /usr/bin/crontab "$WORK/proc/101/exe"
+printf 'Uid:\t%s\t%s\t%s\t%s\n' "$MYUID" "$MYUID" "$MYUID" "$MYUID" > "$WORK/proc/102/status"; ln -s /usr/bin/vim.basic "$WORK/proc/102/exe"
+printf 'Uid:\t%s\t%s\t%s\t%s\n' "$((MYUID + 1))" "$((MYUID + 1))" "$((MYUID + 1))" "$((MYUID + 1))" > "$WORK/proc/103/status"; ln -s /usr/bin/crontab "$WORK/proc/103/exe"
+printf 'Uid:\t%s\t%s\t%s\t%s\n' "$MYUID" "$MYUID" "$MYUID" "$MYUID" > "$WORK/proc/104/status"; ln -s "/usr/bin/at (deleted)" "$WORK/proc/104/exe"
+KILLED=""
+_kill_pid() { KILLED="$KILLED $1"; return 0; }
+cron_guard_apply "$ME"
+check "only the ward's own crontab and at processes were ended" is "$(echo $KILLED | tr ' ' '\n' | sort -u | tr '\n' ' ')" "101 104 "
+unset -f _kill_pid
+source "$HERE/../charter-setup"; set +e; SETUP_ROOT="$WORK"
+rm -rf "$WORK/proc"
+# a job saved between the first and second look is still caught
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+_cron_sweep_orig="$(declare -f _end_ward_scheduler_procs)"
+_end_ward_scheduler_procs() { # first call: nothing; second call: a late save lands
+    SWEEPS=$(( ${SWEEPS:-0} + 1 ))
+    [ "$SWEEPS" = 2 ] && printf 'late\n' > "$WORK/var/spool/cron/crontabs/$ME"
+    return 0
+}
+cron_guard_apply "$ME"
+check "a crontab saved after the first look is moved by the second" bash -c "[ ! -e '$WORK/var/spool/cron/crontabs/$ME' ]"
+eval "$_cron_sweep_orig"
+
+echo
+echo "== sudo must really grant root =="
+sudo() { cat "$SUDO_OUT"; }
+SUDO_OUT="$WORK/sudo.out"
+printf 'User x may run the following commands on h:\n    (ALL : ALL) ALL\n' > "$SUDO_OUT"
+sudo_grants_root x; check "(ALL : ALL) ALL counts" is "$?" 0
+printf 'User x may run the following commands on h:\n    (ALL) NOPASSWD: ALL\n' > "$SUDO_OUT"
+sudo_grants_root x; check "NOPASSWD: ALL counts" is "$?" 0
+printf 'User x may run the following commands on h:\n    (root) /usr/bin/apt\n' > "$SUDO_OUT"
+sudo_grants_root x; check "a single command does not" is "$?" 1
+printf 'User x may run the following commands on h:\n    (ALL : ALL) ALL, !/bin/sh\n' > "$SUDO_OUT"
+sudo_grants_root x; check "ALL with exclusions is not matched as blanket" is "$?" 1
+printf 'User x is not allowed to run sudo on h.\n' > "$SUDO_OUT"
+sudo_grants_root x; check "not allowed to run sudo does not count" is "$?" 1
+printf 'garbled\n' > "$SUDO_OUT"
+sudo_grants_root x; check "unrecognised output is undetermined" is "$?" 2
+# wheel/admin membership with no grant on this machine
+cat > "$WORK/etc/group" <<'G'
+sudo:x:27:kid
+wheel:x:28:dad
+G
+printf 'User dad is not allowed to run sudo on h.\n' > "$SUDO_OUT"
+check "a group member sudo grants nothing is not a usable admin" is "$(verified_other_admins kid)" ""
+printf 'User dad may run the following commands on h:\n    (ALL) ALL\n' > "$SUDO_OUT"
+check "a group member sudo grants root is" is "$(verified_other_admins kid)" "dad"
+printf 'garbled\n' > "$SUDO_OUT"
+verified_other_admins kid >/dev/null; check "undetermined with no verified admin is refused (rc 2)" is "$?" 2
+unset -f sudo
+
+echo
+echo "== opt-out, upgrade and removal (the real script against the fixture) =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+printf 'x\n' > "$WORK/var/spool/cron/crontabs/$ME"
+run_setup() { CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" >/dev/null 2>&1; }
+run_setup --cron-guard-auto "$ME"
+check "the package guard applies to a managed ward" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
+run_setup --unmanage "$ME"
+check "--unmanage gives cron back" bash -c "[ ! -e '$WORK/etc/cron.deny' ] && grep -q x '$WORK/var/spool/cron/crontabs/$ME'"
+run_setup --cron-guard-auto "$ME"
+check "an upgrade does not guard a released ward again" bash -c "[ ! -e '$WORK/etc/cron.deny' ]"
+run_setup --cron-guard "$ME"
+check "an explicit --cron-guard clears the opt-out and guards" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
+run_setup --undo-cron-all
+check "package removal undoes every ward's record" bash -c "[ ! -e '$WORK/etc/cron.deny' ] && grep -q x '$WORK/var/spool/cron/crontabs/$ME' && [ ! -e '$WORK/var/lib/charter/cron-guard/$ME.state' ]"
+run_setup --cron-guard "$ME"
+printf 'someone made a new one\n' > "$WORK/var/spool/cron/crontabs/$ME"
+run_setup --undo-cron-all; rc=$?
+check "a failed undo is reported and the saved job stays" bash -c "[ $rc -ne 0 ] && grep -q '^x' '$WORK/var/lib/charter/cron-guard/$ME/crontab'"
+
+echo
+echo "== the note about moved jobs =="
+CRON_REPORT="  - kid had an at job (a001); moved aside"
+check "an at job produces the note" has "$(cron_note_for kid)" "scheduled jobs"
+CRON_REPORT="  - kid had a crontab; moved aside"
+check "a crontab produces the note" has "$(cron_note_for kid)" "scheduled jobs"
+CRON_REPORT="  - kid added to /etc/cron.deny."
+check "no jobs, no note" is "$(cron_note_for kid)" ""
 
 echo
 if [ "$fails" -ne 0 ]; then echo "$fails check(s) failed"; exit 1; fi

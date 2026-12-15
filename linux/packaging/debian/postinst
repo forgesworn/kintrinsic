@@ -27,10 +27,10 @@ case "$1" in
         # Wards set up by an earlier release get the cron/at guard too (jobs
         # there run outside the frozen slice). Idempotent, never fatal, and it
         # only edits the ward's own entries; `charter-setup --unmanage <user>`
-        # reverses it.
+        # reverses it, and a ward released that way is not guarded again here.
         if [ -x /usr/sbin/charter-setup ] && getent group charter-managed >/dev/null 2>&1; then
             for ward in $(getent group charter-managed | cut -d: -f4 | tr ',' ' '); do
-                /usr/sbin/charter-setup --cron-guard "$ward" \
+                /usr/sbin/charter-setup --cron-guard-auto "$ward" \
                     || echo "kintrinsic: warning: could not restrict cron/at for $ward; run: charter-setup --cron-guard $ward" >&2
             done
         fi

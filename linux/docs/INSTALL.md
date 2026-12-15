@@ -79,7 +79,9 @@ starts the `charterd` service.
 Before it changes anything, setup checks that **another administrator can
 really sign in** (an account in `sudo`/`wheel`/`admin` with a password that is
 set, not locked and not expired, and a real shell). A disabled or expired
-account that is merely listed in `sudo` does not count, and setup stops. If
+account that is merely listed in `sudo` does not count, nor does a member of
+`wheel`/`admin` that `sudo -l` shows no root rights on this computer; if sudo
+cannot say, setup stops. Nothing has been changed when it stops. If
 anything fails part-way, the child's previous groups are put back, and the
 starting groups are recorded in `/var/lib/charter/setup-backup/<child>.groups`.
 
@@ -88,10 +90,14 @@ frozen session: their name is added to `/etc/cron.deny` and `/etc/at.deny` (or
 removed from `/etc/cron.allow` / `/etc/at.allow` where those exist; other
 accounts' entries are never touched). Any crontab or `at` jobs they already
 had are moved aside, root-only, to `/var/lib/charter/cron-guard/<child>/` and
-reported, not deleted. Put it all back with `sudo charter-setup --unmanage
+reported, not deleted. The child's own running `crontab`/`at` processes are ended (so an edit
+opened before setup cannot be saved afterwards). Put it all back with `sudo charter-setup --unmanage
 kid` (this undoes only the cron/`at` step; group memberships are restored as
 described under Full undo below). Upgrading the package applies the same
-guard to children set up by an earlier release.
+guard to children set up by an earlier release, except one you released with
+`--unmanage` (running `charter-setup` or `--cron-guard` again guards them).
+Removing the package undoes the cron/`at` step for every child; if that fails,
+the saved jobs stay in `/var/lib/charter/cron-guard/`, even after a purge.
 
 > ⚠ **rough edge:** the group change only takes effect on the child's
 > **next login**. If they're already logged in, Kintrinsic Setup offers to
