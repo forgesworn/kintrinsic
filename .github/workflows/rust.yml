@@ -218,3 +218,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: node scripts/lock-parity.mjs
+      # A release build uses --locked, so a lock left behind by a version bump
+      # of a crate it reads by path would stop the release.
+      - name: every lock is up to date
+        run: |
+          for d in core linux android/jni android/jni-guardian apps/charter-console apps/charter-tray-xapp; do
+            echo "$d"
+            cargo metadata --locked --format-version 1 --manifest-path "$d/Cargo.toml" > /dev/null
+          done
