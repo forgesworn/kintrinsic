@@ -3,7 +3,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   assertPinnedCert,
+  assertSuppliedVersionCode,
   assertVersionCodeBump,
+  debVersionCode,
+  deriveVersionCode,
   buildBlossomAuth,
   buildManifest,
   buildReleaseEvent,
@@ -643,4 +646,36 @@ test("assertVersionCodeBump refuses a non-positive-integer new versionCode even 
   assert.throws(() => assertVersionCodeBump(null, 0), /versionCode must be a positive integer/);
   assert.throws(() => assertVersionCodeBump(null, -1), /versionCode must be a positive integer/);
   assert.throws(() => assertVersionCodeBump(null, 1.5), /versionCode must be a positive integer/);
+});
+
+test("debVersionCode matches charterd's parse_version_code", () => {
+  assert.equal(debVersionCode("0.8.4"), 804);
+  assert.equal(debVersionCode("1.2.3"), 10203);
+  assert.equal(debVersionCode("0.3.150"), 399); // saturates, never carries
+  assert.equal(debVersionCode("0.3.5-rc1"), 305);
+  assert.equal(debVersionCode("1.2.3.4"), null);
+  assert.equal(debVersionCode("x"), null);
+});
+
+test("deriveVersionCode reads the code from the artifact and refuses a wrong name", () => {
+  const apk = (code, name) => () =>
+    `package: name='app.x' versionCode='${code}' versionName='${name}' platformBuildVersionName='15'\nsdkVersion:'29'\n`;
+  assert.equal(deriveVersionCode({ channel: "charter-apk", artifactPath: "a", version: "0.8.2", run: apk(58, "0.8.2") }), 58);
+  assert.throws(
+    () => deriveVersionCode({ channel: "charter-apk", artifactPath: "a", version: "0.8.2", run: apk(58, "0.8.1") }),
+    /versionName 0\.8\.1/,
+  );
+  const deb = (v) => () => `${v}\n`;
+  assert.equal(deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.4") }), 804);
+  assert.equal(deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.4-1") }), 804);
+  assert.throws(
+    () => deriveVersionCode({ channel: "charter-deb", artifactPath: "a", version: "0.8.4", run: deb("0.8.5") }),
+    /tag says 0\.8\.4/,
+  );
+});
+
+test("a supplied version code is only an assertion", () => {
+  assert.doesNotThrow(() => assertSuppliedVersionCode(undefined, 804));
+  assert.doesNotThrow(() => assertSuppliedVersionCode(804, 804));
+  assert.throws(() => assertSuppliedVersionCode(805, 804), /does not match.*804/);
 });

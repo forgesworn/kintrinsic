@@ -74,8 +74,13 @@ Locally, with the release-signing key available (see
 
 ```
 node scripts/release/publish-release.mjs --from-draft ward-v0.6.13 \
-  --version-code 44 [--cert <expected-cert-sha256>] [--notes "…"]
+  [--cert <expected-cert-sha256>] [--notes "…"]
 ```
+
+The version code is read from the verified artifact (`aapt2 dump badging`
+for an APK, `dpkg-deb -f … Version` through charterd's mapping for the
+`.deb`), and the artifact's own version name must equal the tag's. A
+`--version-code` is optional and only an assertion: a mismatch refuses.
 
 This:
 

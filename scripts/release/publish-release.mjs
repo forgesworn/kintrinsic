@@ -35,9 +35,9 @@
 //     --version-code 44 [--cert <64hex>] [--notes "…"] [--dry-run] \
 //     [--resume] [--emit-url-file F] [--emit-urls-file F]
 //
-// --version-code   required, same as the default mode: not on the GitHub
-//                   Release itself, so the maintainer supplies it (from the
-//                   CI run, or by reading the built artifact directly).
+// --version-code   optional: the code is read from the verified artifact
+//                   itself (aapt2 badging for an APK, dpkg-deb for the .deb).
+//                   If given, it is only an assertion and must match.
 // --cert            optional; if given, MUST equal the APK's actual signing
 //                   cert digest (read fresh with apksigner) or this refuses
 //                   to publish. Ignored for the charter-deb channel.
@@ -135,7 +135,9 @@ import {
   buildBlossomAuth,
   buildManifest,
   buildReleaseEvent,
+  assertSuppliedVersionCode,
   channelAndVersionFromTag,
+  deriveVersionCode,
   extractAttestedCommit,
   formatManifest,
   githubRelease,
@@ -199,8 +201,9 @@ function parseArgs(argv) {
     // sense alongside it and are refused so the two modes can't be confused.
     if (args.channel || args.artifact || args.version)
       throw new Error("--from-draft is exclusive with --channel/--artifact/--version");
-    if (args.versionCode === undefined || Number.isNaN(args.versionCode))
-      throw new Error("--version-code is required");
+    // Optional here: the code is read from the artifact; a supplied one is an
+    // assertion that must match it.
+    if (Number.isNaN(args.versionCode)) throw new Error("--version-code must be a number");
     return args;
   }
   if (args.resume) throw new Error("--resume only makes sense with --from-draft");
@@ -214,8 +217,12 @@ function parseArgs(argv) {
 /** Newest apksigner under $ANDROID_HOME/build-tools (mirrors lib.sh's
  * _android_apksigner). */
 function findApksigner() {
+  return findBuildTool("apksigner");
+}
+
+function findBuildTool(tool) {
   const home = process.env.ANDROID_HOME;
-  if (!home) throw new Error("ANDROID_HOME is not set — needed to locate apksigner for --from-draft");
+  if (!home) throw new Error(`ANDROID_HOME is not set — needed to locate ${tool} for --from-draft`);
   const buildToolsDir = join(home, "build-tools");
   let versions;
   try {
@@ -223,8 +230,8 @@ function findApksigner() {
   } catch (err) {
     throw new Error(`cannot read ${buildToolsDir}: ${err.message}`);
   }
-  const withApksigner = versions.filter((v) => existsSync(join(buildToolsDir, v, "apksigner")));
-  if (withApksigner.length === 0) throw new Error(`no apksigner found under ${buildToolsDir}`);
+  const withApksigner = versions.filter((v) => existsSync(join(buildToolsDir, v, tool)));
+  if (withApksigner.length === 0) throw new Error(`no ${tool} found under ${buildToolsDir}`);
   withApksigner.sort((a, b) => {
     const pa = a.split(".").map(Number);
     const pb = b.split(".").map(Number);
@@ -234,7 +241,7 @@ function findApksigner() {
     }
     return 0;
   });
-  return join(buildToolsDir, withApksigner[withApksigner.length - 1], "apksigner");
+  return join(buildToolsDir, withApksigner[withApksigner.length - 1], tool);
 }
 
 function loadReleaseKey() {
@@ -666,7 +673,7 @@ async function runFromDraft(args, sk) {
     console.log("--dry-run: known only once the download above verifies; shown here as a shape):");
     const preview = {
       versionName: version,
-      versionCode: args.versionCode,
+      versionCode: args.versionCode ?? "<read from the downloaded artifact>",
       url: "<verified direct-200 Blossom URL, known only after `gh release download`>",
       urls: [gr.url, "<verified Blossom mirror>"],
       ...(channel === "charter-deb"
@@ -677,11 +684,14 @@ async function runFromDraft(args, sk) {
     };
     console.log(JSON.stringify(preview, null, 2));
     console.log("--dry-run: No network calls made.");
-    assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+    if (args.versionCode !== undefined) assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
     return;
   }
 
-  assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
+  // A supplied code is checked early (nothing downloaded yet); the real code
+  // is read from the artifact below and checked again before anything is
+  // published.
+  if (args.versionCode !== undefined) assertVersionCodeBump(oldVersionCode, args.versionCode, { manifestPath });
 
   const view = JSON.parse(
     ghOrThrow(["release", "view", tag, "--repo", repo, "--json", "isDraft,assets"], `gh release view ${tag}`),
@@ -781,6 +791,19 @@ async function runFromDraft(args, sk) {
       cert = actualCert;
     }
 
+    // The version code is read from the bytes being signed, never typed in:
+    // a wrong one would be announced for good and loop the installs.
+    const versionCode = deriveVersionCode({
+      channel,
+      artifactPath,
+      version,
+      aapt2: channel === "charter-deb" ? undefined : findBuildTool("aapt2"),
+      run: (cmd, cmdArgs) => execFileSync(cmd, cmdArgs, { encoding: "utf8" }),
+    });
+    assertSuppliedVersionCode(args.versionCode, versionCode);
+    assertVersionCodeBump(oldVersionCode, versionCode, { manifestPath });
+    console.log(`version code ok (read from the artifact): ${versionCode}`);
+
     // Everything above is verification only — nothing announced or touched
     // yet. From here on, in order (review fix #7): publish the draft FIRST,
     // then prove the GitHub download URL actually serves it, and only THEN
@@ -803,7 +826,7 @@ async function runFromDraft(args, sk) {
     const { legacyUrl, urls } = await announceRelease(sk, {
       channel,
       version,
-      versionCode: args.versionCode,
+      versionCode,
       cert,
       notes: args.notes,
       sha256,
@@ -825,7 +848,7 @@ async function runFromDraft(args, sk) {
     const manifest = buildManifest({
       channel,
       versionName: version,
-      versionCode: args.versionCode,
+      versionCode,
       url: legacyUrl,
       urls,
       sha256,
