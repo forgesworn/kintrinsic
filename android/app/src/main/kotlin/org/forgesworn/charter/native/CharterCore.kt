@@ -89,6 +89,9 @@ object CharterCore {
          *  time and when locked. */
         val activeTime: String? = null,
         val activeLabel: String? = null,
+        /** The core could not read its store this tick and only holds what
+         *  stood: never a reason to clear the baseline. */
+        val held: Boolean = false,
     )
 
     data class TimeLeft(
@@ -1110,6 +1113,7 @@ object CharterCore {
             enforceMode = Mode.parse(o.optString("enforceMode", "enforce")),
             activeTime = o.optStringOrNull("activeTime"),
             activeLabel = o.optStringOrNull("activeLabel"),
+            held = o.optBoolean("held", false),
         )
     }
 

@@ -89,4 +89,13 @@ class BaselineClearTest {
         sync.sync(apply = false, installLock = false, nowUnix = 100)
         assertTrue(ops.set.isEmpty())
     }
+
+    @Test
+    fun `a tick that only held never clears the baseline`() {
+        val ops = FakeOps()
+        ops.set += BASELINE_RESTRICTIONS
+        val sync = BaselineSync(ops) { _, _ -> }
+        sync.sync(apply = false, installLock = true, nowUnix = 100, held = true)
+        assertTrue(ops.set.containsAll(BASELINE_RESTRICTIONS))
+    }
 }

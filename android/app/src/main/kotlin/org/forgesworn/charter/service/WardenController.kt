@@ -653,7 +653,7 @@ class WardenController(
         // (the critical fail-open the review caught). Observe applies nothing.
         val applyRestrictions = d.configured && d.enforceMode != CharterCore.Mode.OBSERVE
         val ward = d.subject ?: ""
-        guard.run("baseline", ward) { syncBaseline(applyRestrictions, nowUnix) }
+        guard.run("baseline", ward) { syncBaseline(applyRestrictions, d.held, nowUnix) }
 
         // Each effect on its own: a notification that throws must not swallow
         // the ones after it either.
@@ -962,9 +962,9 @@ class WardenController(
      * asks, needs a JNI entry point and a contract field; that is not done
      * here.
      */
-    private fun syncBaseline(apply: Boolean, nowUnix: Long) {
+    private fun syncBaseline(apply: Boolean, held: Boolean, nowUnix: Long) {
         if (!Provisioning.isDeviceOwner(context)) return
-        baseline.sync(apply, installLockNow, nowUnix)
+        baseline.sync(apply, installLockNow, nowUnix, held)
     }
 
     /**
@@ -1428,7 +1428,9 @@ internal class BaselineSync(
     /** When the standing baseline was last re-read, unix secs. */
     private var lastPostureAt = 0L
 
-    fun sync(apply: Boolean, installLock: Boolean, nowUnix: Long) {
+    /** [held]: the core could not read its store this tick, so an unconfigured
+     *  answer is a guess and nothing is cleared on it. */
+    fun sync(apply: Boolean, installLock: Boolean, nowUnix: Long, held: Boolean = false) {
         if (apply && !applied) {
             // Latched before the call on purpose: a partial apply must still
             // be cleared if the charter goes away, and the keys that failed
@@ -1444,7 +1446,7 @@ internal class BaselineSync(
             val report = restrictions.reassertPosture()
             if (report.reasserted.isNotEmpty()) log(true, "posture drift: re-asserted ${report.reasserted}")
             if (report.failed.isNotEmpty()) log(true, "posture: the platform refused ${report.failed}")
-        } else if (baselineClearDue(apply, cleared)) {
+        } else if (!held && baselineClearDue(apply, cleared)) {
             // Against the real state, not [applied]: a process that died
             // mid-release left restrictions this one never applied.
             val report = restrictions.clearBaseline(keepInstallLock = installLock)

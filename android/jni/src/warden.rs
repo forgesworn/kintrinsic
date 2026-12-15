@@ -841,6 +841,22 @@ impl Warden {
             screen_lock_reset_ready: None,
             screen_lock_reset_supported: None,
         };
+        // An install from before the latch was kept on disk has none: latch it
+        // now if a charter is stored, so a store that will not read on the
+        // first tick does not read as "no charter".
+        if let Some(subject) = w.subject {
+            if let Ok(found) = w.child_clauses.clauses_for(&subject.to_hex()) {
+                let stored: Vec<u16> = found
+                    .clauses
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .chain(found.unreadable.iter().copied())
+                    .collect();
+                if any_enforceable(&stored) {
+                    w.latch_configured();
+                }
+            }
+        }
         w.rebuild_relay();
         Ok(w)
     }
@@ -3681,6 +3697,7 @@ impl Warden {
                     enforce_mode: self.mode.as_str().into(),
                     active_time: None,
                     active_label: None,
+                    held: false,
                 }]
             }
             Some(s) => s,
@@ -3737,6 +3754,7 @@ impl Warden {
                 enforce_mode: self.mode.as_str().into(),
                 active_time: None,
                 active_label: None,
+                held: false,
             }];
         }
         // A charter exists for this ward — latch it so a later unreadable tick
@@ -4814,6 +4832,7 @@ impl Warden {
             enforce_mode: self.mode.as_str().into(),
             active_time: None,
             active_label: None,
+            held: true,
         }]
     }
 
@@ -4877,6 +4896,7 @@ impl Warden {
             enforce_mode: self.mode.as_str().into(),
             active_time: None,
             active_label: None,
+            held: false,
         }
     }
 }
@@ -11096,6 +11116,37 @@ mod parity_port_tests {
         assert!(w2.usage.is_some());
         let aside = base.join(format!("usage.json.bad-{}", NOW + 100));
         assert_eq!(std::fs::read(&aside).unwrap(), b"{not a ledger");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An upgrade from a build without the latch file adopts the stored
+    /// charter at init, so a store that will not be walked on the first tick
+    /// still reads as configured; and that tick says it is only holding.
+    #[test]
+    fn an_upgrade_latches_from_the_stored_charter_and_a_held_tick_says_so() {
+        let (mut w, subj, base, guardian) = paired("latch-upgrade");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["com.x"]}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        std::fs::remove_file(ever_configured_path(&base)).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        assert!(w2.ever_configured, "latched at init");
+        assert!(ever_configured_path(&base).exists(), "and kept");
+        // The ward's clause directory will not be walked: the tick holds.
+        let dir = base.join("children").join(&subj).join("clauses");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 10, None);
+        assert!(d[0].configured);
+        assert!(d[0].held);
+        let v = serde_json::to_value(&d[0]).unwrap();
+        assert_eq!(v["held"], json!(true));
         let _ = std::fs::remove_dir_all(&base);
     }
 
