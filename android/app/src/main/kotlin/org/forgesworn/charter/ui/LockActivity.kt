@@ -1595,6 +1595,8 @@ class LockActivity : Activity() {
         if (bg != null) {
             val bgStatus = text("", 14f, CharterTheme.INK_TEXT_2, 8)
             breakGlassStatusView = bgStatus
+            // Only numbers actually drawn above may be pointed to.
+            val numbersAbove = offer.showCallButtons && lifeline.isNotEmpty()
             root.addView(CharterTheme.secondaryButton(this, "", onInk = true).apply {
                 val mins = bg.durationMinutes
                 val fullScope = bg.scope == "full"
@@ -1611,23 +1613,9 @@ class LockActivity : Activity() {
                             v.performHapticFeedback(
                                 android.view.HapticFeedbackConstants.VIRTUAL_KEY,
                             )
-                            // Say plainly what the hold does.
-                            //
-                            // Only `full` actually opens the phone (the warden
-                            // lifts the lock on SCOPE_FULL alone), so that text
-                            // says only that. Under `calls` the shade stays and
-                            // telling the guardian is what the button does, so
-                            // the promise has to be the one the device can
-                            // keep: calling for help, not an unlock. That text
-                            // names it as the action, not as a warning.
-                            bgStatus.text = if (fullScope) {
-                                "Keep holding: this opens your whole phone for " +
-                                    "$mins minutes."
-                            } else {
-                                "Keep holding: this tells your guardian you need them " +
-                                    "now. The phone stays locked — the numbers above " +
-                                    "still call, as they always do."
-                            }
+                            // Say plainly what the hold does (see
+                            // breakGlassHoldLine).
+                            bgStatus.text = breakGlassHoldLine(fullScope, mins, numbersAbove)
                             val r = Runnable {
                                 v.performHapticFeedback(
                                     android.view.HapticFeedbackConstants.LONG_PRESS,
@@ -1658,7 +1646,8 @@ class LockActivity : Activity() {
                                     }
                                     ui.post {
                                         if (isDestroyed) return@post
-                                        (breakGlassStatusView ?: bgStatus).text = breakGlassLine(res)
+                                        (breakGlassStatusView ?: bgStatus).text =
+                                            breakGlassLine(res, numbersAbove)
                                         if (res != null && res.allowed && res.scope == "full") {
                                             runCatching { stopLockTask() }
                                             finish()
@@ -1730,27 +1719,47 @@ class LockActivity : Activity() {
 
 /**
  * What the break-glass line says once the core has answered ([res] null: the
- * call threw).
+ * call threw). [numbersAbove]: the shade drew lifeline numbers above it.
  *
  * - The full scope unlocks the phone: "Unlocked.".
  * - The calls scope changes nothing about enforcement, so it is NOT
  *   "Unlocked": telling a child otherwise while the shade sits in front of
- *   them is the silent lie this whole screen exists to avoid. It is the one
- *   place the ward is told about the guardian, so it says the guardian has
- *   been told only when the core journaled the press for them.
+ *   them is the silent lie this whole screen exists to avoid. Journaled means
+ *   saved on this phone, not delivered: the alert goes out when the phone is
+ *   online, and nothing here can know the guardian has seen it. So it never
+ *   says the guardian has been told, only that the alert is saved and will be
+ *   sent, or that it could not be saved.
+ * - It points to the numbers above only when there are some.
  * - Only the core's "not-enabled" means the family switched it off. Any other
  *   refusal, an error, an empty answer or one that would not parse is a fault
  *   the ward can retry, never "switched off".
  */
-internal fun breakGlassLine(res: CharterCore.BreakGlassResult?): String = when {
-    res == null -> BREAK_GLASS_TRY_AGAIN
-    res.allowed && res.scope == "full" -> "Unlocked."
-    res.allowed && res.journaled ->
-        "Your guardian has been told you need them. You can call the numbers above now."
-    res.allowed ->
-        "Your guardian may not have been told you need them. You can call the numbers above now."
-    res.reason == "not-enabled" -> "Emergency unlock isn't switched on for this phone."
-    else -> BREAK_GLASS_TRY_AGAIN
+internal fun breakGlassLine(res: CharterCore.BreakGlassResult?, numbersAbove: Boolean): String {
+    val call = if (numbersAbove) " You can call the numbers above now." else ""
+    return when {
+        res == null -> BREAK_GLASS_TRY_AGAIN
+        res.allowed && res.scope == "full" -> "Unlocked."
+        res.allowed && res.journaled ->
+            "Your alert is saved. It will be sent to your guardian when this phone is online.$call"
+        res.allowed ->
+            "Your alert couldn't be saved, so your guardian may not get it.$call"
+        res.reason == "not-enabled" -> "Emergency unlock isn't switched on for this phone."
+        else -> BREAK_GLASS_TRY_AGAIN
+    }
+}
+
+/**
+ * What the emergency unlock says while it is held. Only the full scope opens
+ * the phone (the warden lifts the lock on it alone). Under the calls scope the
+ * hold sends the guardian an alert and the shade stays, so that is the promise,
+ * and the numbers above are pointed to only when there are some.
+ */
+internal fun breakGlassHoldLine(fullScope: Boolean, mins: Int, numbersAbove: Boolean): String = when {
+    fullScope -> "Keep holding: this opens your whole phone for $mins minutes."
+    numbersAbove ->
+        "Keep holding: this sends your guardian an alert that you need them. The phone " +
+            "stays locked — the numbers above still call, as they always do."
+    else -> "Keep holding: this sends your guardian an alert that you need them. The phone stays locked."
 }
 
 internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. Try again."
