@@ -13,11 +13,11 @@ mod real_main {
     use charter_ipc::dto::TimeLeftView;
     use charter_ipc::real::RealCharterdClient;
     use charter_tray::{
-        asked_notice_for, menu_rows, notice_for, submit_for, view_for, IconState, MenuRow, TrayAsk,
-        TrayView,
+        ask_channel, asked_notice_for, menu_rows, next_wake, notice_for, submit_for, view_for,
+        IconState, MenuRow, TrayAsk, TrayView, Wake,
     };
     use ksni::TrayMethods as _;
-    use std::sync::mpsc::Sender;
+    use tokio::sync::mpsc::UnboundedSender as Sender;
 
     /// How often to re-poll time-left even with no signal traffic. The daemon
     /// also pushes TimeLeftChanged, so this is a safety net, not the cadence.
@@ -208,7 +208,7 @@ mod real_main {
             .await
             .unwrap_or_else(|_| RealCharterdClient::new());
 
-        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<TrayAsk>();
+        let (ask_tx, mut ask_rx) = ask_channel();
         let mut latest = current_time_left(&client).await;
         // `assume_sni_available` is what lets the tray outlive a desktop that
         // isn't ready yet. We autostart from /etc/xdg/autostart, and on Mint the
@@ -240,35 +240,34 @@ mod real_main {
         let mut events = client.subscribe();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(POLL_SECS));
         loop {
-            tokio::select! {
-                _ = tick.tick() => {
+            match next_wake(&mut tick, events.recv(), &mut ask_rx).await {
+                Wake::Tick => {
                     latest = current_time_left(&client).await;
                 }
-                ev = events.recv() => {
-                    // A lagged/closed stream falls back to the poll cadence.
-                    if let Ok(ev) = ev {
-                        if let charter_ipc::dto::DaemonEvent::TimeLeftChanged { time_left } = &ev {
-                            latest = Some(time_left.clone());
-                        } else {
-                            latest = current_time_left(&client).await;
-                        }
-                        if let Some(n) = notice_for(&ev) {
-                            notify(&n.summary, &n.body, n.urgent);
-                        }
+                // A lagged/closed stream falls back to the poll cadence.
+                Wake::Event(Ok(ev)) => {
+                    if let charter_ipc::dto::DaemonEvent::TimeLeftChanged { time_left } = &ev {
+                        latest = Some(time_left.clone());
+                    } else {
+                        latest = current_time_left(&client).await;
                     }
-                }
-            }
-            // Relay any clicked asks (the mpsc is fed by the tray thread).
-            while let Ok(ask) = ask_rx.try_recv() {
-                let (op, params) = submit_for(&ask, latest.as_ref());
-                match client.submit_request(op, params).await {
-                    Ok(_) => {
-                        let n = asked_notice_for(&ask);
+                    if let Some(n) = notice_for(&ev) {
                         notify(&n.summary, &n.body, n.urgent);
                     }
-                    // The daemon's refusals are already parent-written plain
-                    // language (e.g. "ask your parent to finish pairing").
-                    Err(e) => notify("Couldn't ask", &e.to_string(), false),
+                }
+                Wake::Event(Err(_)) => {}
+                // A click is relayed the moment it happens, not at the next poll.
+                Wake::Ask(ask) => {
+                    let (op, params) = submit_for(&ask, latest.as_ref());
+                    match client.submit_request(op, params).await {
+                        Ok(_) => {
+                            let n = asked_notice_for(&ask);
+                            notify(&n.summary, &n.body, n.urgent);
+                        }
+                        // The daemon's refusals are already parent-written plain
+                        // language (e.g. "ask your parent to finish pairing").
+                        Err(e) => notify("Couldn't ask", &e.to_string(), false),
+                    }
                 }
             }
             let view = view_for(latest.as_ref());
