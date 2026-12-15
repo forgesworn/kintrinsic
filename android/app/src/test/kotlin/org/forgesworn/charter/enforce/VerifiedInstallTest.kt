@@ -57,4 +57,33 @@ class VerifiedInstallTest {
         assertEquals(true, older.failure?.contains("older version"))
         assertEquals(InstallOutcome.OK, run(sha256Of(source), "aa", 5).outcome)
     }
+
+    @Test
+    fun `a staged file over the download cap is refused for good, and not copied whole`() {
+        val (source, copy) = dirs()
+        source.writeBytes(ByteArray(200_000) { 1 })
+        var committed = false
+        var copiedSize = -1L
+        val v = verifiedInstall(
+            source, copy, null, "aa", null,
+            signers = { f -> copiedSize = f.length(); setOf("aa") },
+            archiveVersion = { 1 },
+            commit = { committed = true; InstallOutcome.OK },
+            maxBytes = 100_000,
+        )
+        assertEquals(InstallOutcome.TERMINAL, v.outcome)
+        assertEquals(-1L, copiedSize)
+        assertFalse(committed)
+        assertFalse(copy.exists())
+        // At the cap it goes through, hashed as it was copied.
+        source.writeBytes(ByteArray(100_000) { 1 })
+        val ok = verifiedInstall(
+            source, copy, sha256Of(source), "aa", null,
+            signers = { setOf("aa") },
+            archiveVersion = { 1 },
+            commit = { InstallOutcome.OK },
+            maxBytes = 100_000,
+        )
+        assertEquals(InstallOutcome.OK, ok.outcome)
+    }
 }

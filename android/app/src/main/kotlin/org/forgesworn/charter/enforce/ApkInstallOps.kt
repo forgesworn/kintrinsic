@@ -97,16 +97,45 @@ internal fun sha256Of(file: File): String? = runCatching {
     md.digest().joinToString("") { "%02x".format(it) }
 }.getOrNull()
 
+/**
+ * Copy [source] to [dest], hashing the bytes written: their lowercase hex
+ * SHA-256, or null once the copy passes [maxBytes] (the part copied is
+ * deleted). Throws on an IO failure.
+ */
+private fun copyCapped(source: File, dest: File, maxBytes: Long): String? {
+    val md = MessageDigest.getInstance("SHA-256")
+    var total = 0L
+    source.inputStream().use { input ->
+        dest.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) break
+                md.update(buf, 0, n)
+                out.write(buf, 0, n)
+            }
+        }
+    }
+    if (total > maxBytes) {
+        dest.delete()
+        return null
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
 /** What [verifiedInstall] decided, and why in a guardian's words on failure. */
 internal data class InstallVerdict(val outcome: CharterCore.InstallOutcome, val failure: String? = null)
 
 /**
  * Verify and install [source] from a private copy: copy it to [privateCopy]
- * (unless it already is that file), then check the archive hash
- * ([pinnedSha256], when pinned), the signer ([pinnedSigner] among [signers])
- * and the version ([minVersion] at most [archiveVersion]) all on that copy, and
- * hand that same copy to [commit]. Nothing reads [source] after the copy. A
- * copy made here is deleted afterwards.
+ * (unless it already is that file), hashing as it goes, then check the archive
+ * hash ([pinnedSha256], when pinned), the signer ([pinnedSigner] among
+ * [signers]) and the version ([minVersion] at most [archiveVersion]) all on
+ * that copy, and hand that same copy to [commit]. Nothing reads [source] after
+ * the copy. A file over [maxBytes] (the download cap) is refused for good, and
+ * no more of it is copied. A copy made here is deleted afterwards.
  */
 internal fun verifiedInstall(
     source: File,
@@ -117,17 +146,25 @@ internal fun verifiedInstall(
     signers: (File) -> Set<String>?,
     archiveVersion: (File) -> Long?,
     commit: (File) -> CharterCore.InstallOutcome,
+    maxBytes: Long = UrlStager.DEFAULT_MAX_BYTES,
 ): InstallVerdict {
     val copied = source.canonicalPath != privateCopy.canonicalPath
+    val tooLarge = InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "the app is larger than an update may be")
     try {
-        if (copied) {
-            val ok = runCatching {
+        val sha = if (copied) {
+            val copy = runCatching {
                 privateCopy.parentFile?.mkdirs()
-                source.inputStream().use { input -> privateCopy.outputStream().use { input.copyTo(it) } }
-            }.isSuccess
-            if (!ok) return InstallVerdict(CharterCore.InstallOutcome.TRANSIENT, "couldn't copy the app to check it")
+                copyCapped(source, privateCopy, maxBytes)
+            }
+            if (copy.isFailure) {
+                return InstallVerdict(CharterCore.InstallOutcome.TRANSIENT, "couldn't copy the app to check it")
+            }
+            copy.getOrNull() ?: return tooLarge
+        } else {
+            if (privateCopy.length() > maxBytes) return tooLarge
+            if (pinnedSha256 != null) sha256Of(privateCopy) else null
         }
-        if (pinnedSha256 != null && sha256Of(privateCopy) != pinnedSha256.lowercase()) {
+        if (pinnedSha256 != null && sha != pinnedSha256.lowercase()) {
             return InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "the download didn't match its checksum")
         }
         val digests = signers(privateCopy)
