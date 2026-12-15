@@ -991,6 +991,103 @@ async fn thaw_all(sys: &RealSystem, roster: &ManagedRoster, lock: &mut LockState
     }
     lock.kill();
     let _ = sys.vt().set_vt_switching(true).await;
+    let thawed = lock.audio.thawed();
+    if !thawed.is_empty() {
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        for uid in thawed {
+            resume_ward_audio(&passwd, uid);
+        }
+    }
+}
+
+/// Suspend a ward's sinks before their slice is frozen, so a playing card
+/// does not loop its last buffer. Bounded to
+/// [`crate::audio_hold::SUSPEND_BUDGET`]; no session is a quiet no-op.
+async fn suspend_ward_audio(passwd: &str, uid: u32) {
+    let Some(user) = user_for_uid(passwd, uid) else {
+        return;
+    };
+    if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + crate::audio_hold::SUSPEND_BUDGET;
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::audio_hold::set_sinks_suspended(
+            &crate::audio_hold::BoundedRunner,
+            &user,
+            uid,
+            true,
+            deadline,
+        )
+    })
+    .await;
+}
+
+/// Resume a ward's sinks after a thaw, without holding up the tick.
+fn resume_ward_audio(passwd: &str, uid: u32) {
+    let Some(user) = user_for_uid(passwd, uid) else {
+        return;
+    };
+    if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + crate::audio_hold::SUSPEND_BUDGET;
+    drop(tokio::task::spawn_blocking(move || {
+        crate::audio_hold::set_sinks_suspended(
+            &crate::audio_hold::BoundedRunner,
+            &user,
+            uid,
+            false,
+            deadline,
+        )
+    }));
+}
+
+/// Every locked tick: a playback stream still running for a frozen ward is
+/// their sound server looping its buffer. The root-installed server is killed
+/// (systemd restarts it after the thaw); any other owner is logged once.
+async fn stop_looping_audio(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
+    if locked.is_empty() {
+        return;
+    }
+    let locked = locked.to_vec();
+    let found = tokio::task::spawn_blocking(move || {
+        let proc_root = std::path::Path::new("/proc");
+        let mut found = Vec::new();
+        for ward in locked {
+            for (verdict, f, killed) in crate::audio_hold::locked_tick(
+                std::path::Path::new("/proc/asound"),
+                proc_root,
+                ward,
+                |pid| {
+                    (
+                        crate::ancestry::read_exe_link(pid),
+                        crate::ancestry::exe_owner_uid(pid),
+                    )
+                },
+                |f| crate::proc_facts::kill_if_unchanged(proc_root, f),
+            ) {
+                found.push((ward, verdict, f.name, f.pid, killed));
+            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+    for (uid, verdict, name, pid, killed) in found {
+        if !log.first(uid, &format!("audio:{name}")) {
+            continue;
+        }
+        match (verdict, killed) {
+            (crate::audio_hold::OwnerVerdict::Kill, true) => eprintln!(
+                "charterd: stopped {name} (pid {pid}) looping sound for locked uid {uid}; \
+                 it restarts after the thaw"
+            ),
+            _ => eprintln!(
+                "charterd: {name} (pid {pid}) is still playing sound for locked uid {uid}; left alone"
+            ),
+        }
+    }
 }
 
 /// The running on-display lock and the aftermath state that travels with it.
@@ -1014,6 +1111,8 @@ struct LockState {
     vt_dm_restarts: u8,
     /// Which escaped processes have already been named in the journal.
     escape_log: crate::escape_sweep::LogOnce,
+    /// Each ward's lock state as the audio hold last saw it.
+    audio: crate::audio_hold::AudioEdges,
 }
 
 impl LockState {
@@ -1356,6 +1455,13 @@ async fn apply_child_decisions(
         if !roster.is_lockable(d.uid) {
             continue;
         }
+        // Silence the ward's sound before the freeze lands on it, and give it
+        // back after a thaw.
+        match lock.audio.observe(d.uid, d.locked) {
+            crate::audio_hold::AudioStep::Suspend => suspend_ward_audio(passwd, d.uid).await,
+            crate::audio_hold::AudioStep::Resume => resume_ward_audio(passwd, d.uid),
+            crate::audio_hold::AudioStep::Nothing => {}
+        }
         let slice = managed_freeze_target(d.uid);
         // Reconcile the freeze slice to the child's CURRENT locked state every
         // tick (level-triggered), gated on the slice existing. The enforcer's
@@ -1410,6 +1516,8 @@ async fn apply_child_decisions(
             active_locked = Some(d);
         }
     }
+
+    stop_looping_audio(&locked_wards, &mut lock.escape_log).await;
 
     // FreezeOnly (show_lock=false): freeze/thaw is applied above, but the lock
     // screen + VT lock are never driven.
