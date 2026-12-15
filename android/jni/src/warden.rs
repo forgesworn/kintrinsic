@@ -689,6 +689,9 @@ pub struct Warden {
     /// Kotlin's report, each tick, that the platform denies this app usage
     /// access: the foreground cannot be read, so nothing would be metered.
     usage_access_off: bool,
+    /// Packages with a visible activity besides the foreground one, as Kotlin
+    /// last reported them: each limited group among them is charged too.
+    visible_pkgs: Vec<String>,
     /// The last tick that saw usage access off, while it stays off.
     usage_access_seen_at: Option<i64>,
     /// Usage-access off-time already spent today: `(ledger day, secs)`,
@@ -864,6 +867,7 @@ impl Warden {
             ever_configured: load_ever_configured(Path::new(base_dir)),
             ever_configured_saved: true,
             usage_access_off: false,
+            visible_pkgs: Vec::new(),
             usage_access_seen_at: None,
             usage_access_spent: load_usage_access_spent(Path::new(base_dir)),
             usage_access_locked: false,
@@ -2754,6 +2758,12 @@ impl Warden {
     /// access. Without it the foreground cannot be read: the tick then charges
     /// all screen-on time to the budget, and after a short grace locks a ward
     /// with a budget or groups until it is back. STATUS says so.
+    /// Kotlin's report of the other visible packages (a JSON string array).
+    /// Anything that will not parse reads as none.
+    pub fn set_visible_packages(&mut self, json: &str) {
+        self.visible_pkgs = serde_json::from_str(json).unwrap_or_default();
+    }
+
     pub fn set_usage_access(&mut self, held: bool) {
         self.usage_access_off = !held;
     }
@@ -3962,14 +3972,21 @@ impl Warden {
         // in a time that does not count (§Times): the bucket's CAP still
         // applies there (`bucket_suspensions` is untouched), it just is not
         // spent by that time.
+        //
+        // Every visible app counts, not only the latest resumed one: a video in
+        // picture-in-picture or one half of a split screen is still being
+        // used, and its group is charged once however many of its apps show.
         if activity == Activity::Active && counts {
-            if let Some(fg) = foreground_pkg {
-                if let Some(bk) = buckets.as_ref() {
-                    if let Some(b) = charter_schedule::bucket_for_app(bk, fg) {
-                        let id = b.id.clone();
-                        if let Some(u) = self.usage.as_mut() {
-                            u.credit_app_bucket(now, &id, elapsed);
-                        }
+            if let Some(bk) = buckets.as_ref() {
+                let ids: std::collections::BTreeSet<String> = foreground_pkg
+                    .into_iter()
+                    .chain(self.visible_pkgs.iter().map(String::as_str))
+                    .filter_map(|pkg| charter_schedule::bucket_for_app(bk, pkg))
+                    .map(|b| b.id.clone())
+                    .collect();
+                if let Some(u) = self.usage.as_mut() {
+                    for id in ids {
+                        u.credit_app_bucket(now, &id, elapsed);
                     }
                 }
             }
@@ -10335,6 +10352,25 @@ mod bucket_tests {
             36_000 - 300,
             "the ordinary screen/budget meter must also move"
         );
+    }
+
+    /// A group app still visible beside the foreground one (picture-in-picture,
+    /// split screen) is charged too, once, however many of its apps show.
+    #[test]
+    fn a_visible_group_app_behind_the_foreground_is_charged() {
+        let (mut w, hex) = bucket_warden(
+            "visible",
+            Some(buckets_body(vec![play_bucket(Some(60), Some(300))], false)),
+        );
+        w.set_visible_packages(r#"["com.mojang.play", "com.mojang.play"]"#);
+        w.tick(Some(&hex), true, T0, Some("com.notes"));
+        w.tick(Some(&hex), true, T0 + 300, Some("com.notes"));
+        let play = view(&w, T0 + 300, "play");
+        assert_eq!(play["usedSeconds"], 300, "charged while it shows: {play}");
+        // Once it is gone, nothing more.
+        w.set_visible_packages("[]");
+        w.tick(Some(&hex), true, T0 + 600, Some("com.notes"));
+        assert_eq!(view(&w, T0 + 600, "play")["usedSeconds"], 300);
     }
 
     /// Spending the DAY axis closes the bucket's own apps — and ONLY those

@@ -464,6 +464,51 @@ internal fun tetherTargets(mode: String): List<Pair<String, Boolean>> = when (mo
 interface UsageSource {
     fun foregroundPackage(): String?
     fun screenInteractive(): Boolean
+
+    /** Every package with a visible activity, the foreground one included:
+     *  picture-in-picture and split screen show more than one. Read after
+     *  [foregroundPackage], from the same events. */
+    fun visiblePackages(): List<String> = emptyList()
+}
+
+/**
+ * Which activities are visible, from the platform's usage events: resumed, or
+ * paused but not yet stopped (a picture-in-picture window is paused and still
+ * showing). Fed incrementally, so an activity resumed long before the last
+ * query is still known. Not thread-safe: one reader.
+ */
+internal class VisibleActivities {
+    private val state = LinkedHashMap<String, Pair<String, Int>>()
+
+    /** One event, in order: [type] is a `UsageEvents.Event` type. */
+    fun feed(type: Int, pkg: String, cls: String?) {
+        val key = "$pkg/${cls.orEmpty()}"
+        when (type) {
+            android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED,
+            android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED,
+            -> {
+                state.remove(key)
+                state[key] = pkg to type
+            }
+            android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED,
+            ACTIVITY_DESTROYED,
+            -> state.remove(key)
+            // Nothing outlives a restart of the phone.
+            android.app.usage.UsageEvents.Event.DEVICE_SHUTDOWN,
+            android.app.usage.UsageEvents.Event.DEVICE_STARTUP,
+            -> state.clear()
+        }
+    }
+
+    /** The visible packages, the latest resumed first. */
+    fun packages(): List<String> =
+        state.values.reversed().sortedByDescending { it.second == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED }
+            .map { it.first }.distinct()
+
+    private companion object {
+        /** `UsageEvents.Event.ACTIVITY_DESTROYED`, a system-API constant. */
+        const val ACTIVITY_DESTROYED = 24
+    }
 }
 
 /**
@@ -1149,19 +1194,35 @@ class UsageStatsSource(private val context: Context) : UsageSource {
 
     @Volatile private var lastForeground: String? = null
 
+    /** The visible activities, fed from every event read since the first query. */
+    private val visible = VisibleActivities()
+    /** Where the last query ended (ms), so the next reads only what is new. */
+    private var queriedTo = 0L
+
+    override fun visiblePackages(): List<String> = synchronized(visible) { visible.packages() }
+
     override fun foregroundPackage(): String? {
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE)
             as? android.app.usage.UsageStatsManager ?: return lastForeground
         return try {
             val now = System.currentTimeMillis()
-            val events = usm.queryEvents(now - LOOKBACK_MS, now)
+            // The latest resume still comes from the short lookback; the
+            // visible set is fed incrementally, from a longer first look.
+            val from = if (queriedTo == 0L) now - VISIBLE_LOOKBACK_MS else minOf(queriedTo, now - LOOKBACK_MS)
+            val events = usm.queryEvents(from, now)
             val ev = android.app.usage.UsageEvents.Event()
             var latestPkg: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(ev)
-                if (ev.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) {
-                    latestPkg = ev.packageName
+            synchronized(visible) {
+                while (events.hasNextEvent()) {
+                    events.getNextEvent(ev)
+                    if (ev.timeStamp > queriedTo) visible.feed(ev.eventType, ev.packageName, ev.className)
+                    if (ev.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED &&
+                        ev.timeStamp >= now - LOOKBACK_MS
+                    ) {
+                        latestPkg = ev.packageName
+                    }
                 }
+                queriedTo = now
             }
             // A successful query with a fresh resume updates our memory; an empty
             // window keeps the last-known (the app may have resumed before the
@@ -1184,5 +1245,7 @@ class UsageStatsSource(private val context: Context) : UsageSource {
     private companion object {
         const val TAG = "UsageStatsSource"
         const val LOOKBACK_MS = 10_000L
+        /** The first look back for visible activities after a start. */
+        const val VISIBLE_LOOKBACK_MS = 6 * 60 * 60_000L
     }
 }

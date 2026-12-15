@@ -36,7 +36,8 @@ use warden::{Warden, WARDEN};
 ///    `charterReportScreenLockReset` and `charterSetScreenLockState`.
 /// 8: the emergency-call report — `charterEmergencyCallUsed`.
 /// 9: the usage-access report — `charterSetUsageAccess`.
-pub const ABI_VERSION: jint = 9;
+/// 10: the visible-packages report — `charterSetVisiblePackages`.
+pub const ABI_VERSION: jint = 10;
 
 // ---- the debugging answer --------------------------------------------------
 //
@@ -679,6 +680,23 @@ pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterS
 /// Report, every tick, whether the platform grants this app usage access
 /// (`held`). Without it the meter is blind: see `Warden::set_usage_access`.
 /// `{"ok":true}`.
+/// Report, before each tick, the packages with a visible activity besides the
+/// foreground one (picture-in-picture, split screen), as a JSON array of
+/// strings. Every limited group among them is charged too. Returns
+/// `{"ok":true}`.
+#[no_mangle]
+pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetVisiblePackages(
+    mut env: JNIEnv,
+    _class: JClass,
+    pkgs_json: JString,
+) -> jstring {
+    let json = opt_jstr(&mut env, pkgs_json).unwrap_or_default();
+    with_warden_mut(&env, |w| {
+        w.set_visible_packages(&json);
+        "{\"ok\":true}".to_string()
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetUsageAccess(
     env: JNIEnv,

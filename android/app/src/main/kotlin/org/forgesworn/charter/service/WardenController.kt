@@ -501,6 +501,9 @@ class WardenController(
         // (idle or read failure) credits nothing (I22 — never let an
         // unreadable UsageStats stall the lock or fail open the budget).
         val fg = usage.foregroundPackage()
+        // Picture-in-picture and split screen: the other visible apps, whose
+        // groups are charged too. Reported every tick, so it never goes stale.
+        runCatching { CharterCore.setVisiblePackages(usage.visiblePackages().filter { it != fg }) }
         val active = if (fg != null && subject != null) subject else null
         // The core credits the interval SINCE THE LAST TICK, so what matters is
         // whether the screen was lit for *that interval* — not what it reads

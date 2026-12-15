@@ -143,6 +143,11 @@ object CharterNative {
      *  a ward with a budget or groups, locks after a short grace (ABI 9). */
     external fun charterSetUsageAccess(held: Boolean): String
 
+    /** Report, before each tick, the other packages with a visible activity
+     *  (JSON string array): every limited group among them is charged too
+     *  (ABI 10). */
+    external fun charterSetVisiblePackages(pkgsJson: String): String
+
     /** The ward's lifeline numbers (`[{"label","number"}]` JSON), or "" when
      *  none. One lock-screen call button per entry (spec D9). */
     external fun charterLifeline(): String
