@@ -10,6 +10,8 @@ import {
   MAX_HOLD_SECONDS,
   pruneHolds,
   putHold,
+  rebaseApps,
+  holdsReplaced,
   standingState,
   untilBedtime,
 } from "./appHolds";
@@ -311,5 +313,86 @@ describe("composeDeviceHold (C2: the asking device's correct baseline)", () => {
     );
     expect(composed.apps.holds).toEqual([{ pkg: VANADIUM, state: "allowed", untilUnix: NOW + 900 }]);
     expect(composed.deviceOverrides).toBeUndefined();
+  });
+});
+
+describe("rebaseApps", () => {
+  const base: AppsPolicy = { enabled: true, posture: "blocklist", blocked: ["a.one", "a.two"], allowed: [] };
+  const hold = { pkg: VANADIUM, state: "allowed" as const, untilUnix: NOW + 600 };
+
+  it("is the latest rules when the page changed nothing", () => {
+    const latest = { ...base, blocked: ["a.one", "a.two", "a.three"], holds: [hold] };
+    expect(rebaseApps(base, base, latest, NOW)).toEqual(latest);
+  });
+
+  it("lays only the page's edits over the latest, keeping a hold approved meanwhile", () => {
+    const draft = { ...base, blocked: ["a.one", "a.four"] };
+    const latest = { ...base, blocked: ["a.one", "a.two", "a.three"], holds: [hold] };
+    expect(rebaseApps(base, draft, latest, NOW)).toEqual({
+      ...base,
+      blocked: ["a.one", "a.three", "a.four"],
+      holds: [hold],
+    });
+  });
+
+  it("takes the page's holds only for the apps whose holds it changed", () => {
+    const other = { pkg: "a.game", state: "allowed" as const, untilUnix: NOW + 900 };
+    const draft = putHold(base, "a.one", "blocked", NOW + 300, NOW);
+    const latest = { ...base, holds: [other] };
+    expect(rebaseApps(base, draft, latest, NOW).holds).toEqual([
+      other,
+      { pkg: "a.one", state: "blocked", untilUnix: NOW + 300 },
+    ]);
+    // Lifting a hold the page showed lifts it, and leaves the others alone.
+    const held = { ...base, holds: [hold] };
+    const lifted = putHold(held, VANADIUM, "allowed", null, NOW);
+    expect(rebaseApps(held, lifted, { ...held, holds: [hold, other] }, NOW).holds).toEqual([other]);
+  });
+
+  it("does not count an expired hold the page dropped as an edit", () => {
+    const stale = { ...base, holds: [{ ...hold, untilUnix: NOW - 1 }] };
+    const draft = putHold(stale, "a.one", "blocked", NOW + 300, NOW);
+    const latest = { ...base, holds: [hold] };
+    expect(rebaseApps(stale, draft, latest, NOW).holds).toEqual([
+      hold,
+      { pkg: "a.one", state: "blocked", untilUnix: NOW + 300 },
+    ]);
+  });
+
+  it("takes the page's switch and posture when it changed them, the latest otherwise", () => {
+    const latest = { ...base, enabled: false };
+    expect(rebaseApps(base, base, latest, NOW).enabled).toBe(false);
+    expect(rebaseApps(base, { ...base, posture: "allowlist" }, latest, NOW)).toMatchObject({
+      enabled: false,
+      posture: "allowlist",
+    });
+  });
+});
+
+describe("an edit to the held app itself", () => {
+  const base: AppsPolicy = { enabled: true, posture: "blocklist", blocked: ["a.one"], allowed: [] };
+  const hold = { pkg: VANADIUM, state: "allowed" as const, untilUnix: NOW + 600 };
+
+  it("wins over a hold set on it meanwhile, which is reported as replaced", () => {
+    const draft = { ...base, blocked: ["a.one", VANADIUM] };
+    const latest = { ...base, holds: [hold] };
+    const out = rebaseApps(base, draft, latest, NOW);
+    expect(out.blocked).toEqual(["a.one", VANADIUM]);
+    expect(out.holds).toEqual([]);
+    expect(holdsReplaced(base, latest, out, NOW)).toEqual([hold]);
+  });
+
+  it("is not counted for an app whose lists named times keeps", () => {
+    const managed = { ...base, blocked: ["a.one", VANADIUM], askFirst: [VANADIUM] };
+    const draft = { ...base, askFirst: [VANADIUM] };
+    const latest = { ...managed, holds: [hold] };
+    const out = rebaseApps(managed, draft, latest, NOW, new Set([VANADIUM]));
+    expect(out.holds).toEqual([hold]);
+    expect(holdsReplaced(managed, latest, out, NOW)).toEqual([]);
+  });
+
+  it("reports nothing for a hold the page already had", () => {
+    const seen = { ...base, holds: [hold] };
+    expect(holdsReplaced(seen, seen, { ...base, holds: [] }, NOW)).toEqual([]);
   });
 });

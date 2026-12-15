@@ -764,3 +764,28 @@ describe("parseStatus: Android problem reports", () => {
     expect(plain?.updateHealth?.terminal).toBeUndefined();
   });
 });
+
+describe("parseStatus: pairing floor refusals and unblockable apps", () => {
+  const base = () => sample("ab".repeat(32), "cd".repeat(32));
+  it("reads a positive whole count, absent at zero or junk", () => {
+    expect(parseStatus(JSON.stringify(base()))?.pairingFloorRefusals).toBeUndefined();
+    expect(parseStatus(JSON.stringify({ ...base(), pairingFloorRefusals: 0 }))?.pairingFloorRefusals).toBeUndefined();
+    expect(parseStatus(JSON.stringify({ ...base(), pairingFloorRefusals: 1.5 }))?.pairingFloorRefusals).toBeUndefined();
+    expect(parseStatus(JSON.stringify({ ...base(), pairingFloorRefusals: "3" }))?.pairingFloorRefusals).toBeUndefined();
+    expect(parseStatus(JSON.stringify({ ...base(), pairingFloorRefusals: 3 }))?.pairingFloorRefusals).toBe(3);
+    expect(parseStatus(JSON.stringify({ ...base(), pairingFloorRefusals: 9999 }))?.pairingFloorRefusals).toBe(256);
+  });
+
+  it("keeps only well-formed package names, absent when none", () => {
+    expect(parseStatus(JSON.stringify(base()))?.unenforceableApps).toBeUndefined();
+    expect(parseStatus(JSON.stringify({ ...base(), unenforceableApps: [] }))?.unenforceableApps).toBeUndefined();
+    const s = parseStatus(
+      JSON.stringify({
+        ...base(),
+        unenforceableApps: ["com.example.home", "<b>Click me</b>", 7, "nodots", "com.example.home"],
+      }),
+    );
+    expect(s?.unenforceableApps).toEqual(["com.example.home"]);
+    expect(parseStatus(JSON.stringify({ ...base(), unenforceableApps: ["Free robux!"] }))?.unenforceableApps).toBeUndefined();
+  });
+});

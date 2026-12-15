@@ -221,6 +221,31 @@ describe("child administration", () => {
       expect(t).not.toContain("Update isn’t completing");
     });
 
+    it("says when the phone refuses rules from before its pairing, and which apps it cannot block", () => {
+      const c = {
+        ...sam([phone()]),
+        policies: [{ id: "a1", scope: { kind: "app" as const, appId: "com.example.home", label: "Home Launcher" } }],
+      };
+      const s = makeStore([c], {
+        deviceStatus: {
+          [KEY2]: {
+            ts: Math.floor(Date.now() / 1000),
+            source: "guardian",
+            pairingFloorRefusals: 3,
+            unenforceableApps: ["com.example.home", "com.other.launcher"],
+            // The phone's own label for a user-installed app is not trusted.
+            apps: [{ pkg: "com.other.launcher", label: "Homework Helper", userInstalled: true }],
+          },
+        },
+      });
+      render(<DevicePage childId="c1" deviceId="d2" />, s);
+      const t = container.textContent ?? "";
+      expect(t).toContain("this device has refused 3 rules from you as signed before it was paired");
+      expect(t).toContain("use “Send rules again to this device”");
+      expect(t).toContain("This phone can't block Home Launcher (com.example.home) and com.other.launcher");
+      expect(t).not.toContain("Homework Helper");
+    });
+
     it("has no such note for a device that holds the rules", () => {
       const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
       const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "guardian" } } });

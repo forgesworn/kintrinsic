@@ -217,6 +217,14 @@ export interface DeviceStatus {
   /** Android: the phone cannot read its record of screen time and is
    *  metering into a fresh one. */
   ledgerUnreadable?: boolean;
+  /** Distinct clauses the device has refused since its warden started as
+   *  signed more than two days before it was paired (at most 256). Absent
+   *  when none, or on a ward that predates the count. */
+  pairingFloorRefusals?: number;
+  /** Android: packages a guardian rule names that the phone cannot block,
+   *  because each is its home screen with no other to stand in. Only
+   *  well-formed package names are kept. Absent when none. */
+  unenforceableApps?: string[];
   /**
    * Present ONLY on the first STATUS a ward emits after its own wall clock
    * went below its previous emitted status's `ts` — and equal to that
@@ -503,6 +511,12 @@ export function parseStatus(json: string): DeviceStatus | null {
     usageAccessOff: o.usageAccessOff === true ? true : undefined,
     unreadableClauses: parseUnreadableClauses(o.unreadableClauses),
     ledgerUnreadable: o.ledgerUnreadable === true ? true : undefined,
+    // Zero is the ordinary state, dropped like the other absent-not-zero counts.
+    pairingFloorRefusals:
+      isNonNegInt(o.pairingFloorRefusals) && Number.isInteger(o.pairingFloorRefusals) && o.pairingFloorRefusals > 0
+        ? Math.min(o.pairingFloorRefusals, 256)
+        : undefined,
+    unenforceableApps: parsePackageList(o.unenforceableApps),
     // Tolerant: absent (an older ward, or any ordinary heartbeat) parses as
     // undefined, never coerced to 0 — 0 would itself be a valid `ts` to have
     // stepped back from and must not be confused with "not reported".
@@ -655,6 +669,17 @@ const CLAUSE_KINDS: readonly ClauseKind[] = [
   "lifeline", "buckets", "maintenance", "gift", "standdown", "listening", "alwaysavailable", "times",
   "connections",
 ];
+
+const PACKAGE_NAME = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+
+/** Well-formed Android package names only, deduplicated; undefined when none. */
+function parsePackageList(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v
+    .slice(0, 64)
+    .filter((p): p is string => typeof p === "string" && p.length <= 255 && PACKAGE_NAME.test(p));
+  return out.length ? [...new Set(out)] : undefined;
+}
 
 /** Known kinds by name, anything else (a newer kind, a number, junk) as "other". */
 function parseUnreadableClauses(v: unknown): (ClauseKind | "other")[] | undefined {

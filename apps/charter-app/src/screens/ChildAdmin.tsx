@@ -4,6 +4,8 @@ import { liveness, livenessChip } from "../domain/liveness";
 import { useLocalRoute } from "../carrier/useLocalRoute";
 import { appLockNote, deviceHealthNotes } from "../domain/deviceHealth";
 import { rulesMissingOnDevice } from "../domain/rulesMissing";
+import { trustedAppName } from "../domain/askedApp";
+import { cleanWardText } from "../domain/wardText";
 import { deviceProblemLine } from "./deviceProblem";
 import type { Child, Device } from "../domain/types";
 import { wardPath, wardSettingsPath } from "../domain/wardRoute";
@@ -614,7 +616,14 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
   // trouble, a broken transport, and a ward clock stepping backwards. Each note
   // carries the age of the reading it's drawn from, and `stale` says when that
   // reading itself is too old to trust as "right now".
-  const { notes: healthNotes, stale: healthStale } = deviceHealthNotes(status, nowMs);
+  // An app the phone cannot block is named from the guardian's own records,
+  // never by a label the phone sent; the package alone when nothing knows it.
+  const appName = (pkg: string) => {
+    const known = trustedAppName(pkg, child, deviceStatus, device.id);
+    const name = known ? cleanWardText(known).trim() : "";
+    return name && name !== pkg ? `${name} (${pkg})` : pkg;
+  };
+  const { notes: healthNotes, stale: healthStale } = deviceHealthNotes(status, nowMs, appName);
   // Whether fapolicyd is enforcing the app-lock rules on this LINUX ward.
   // Absent (Android, or an older Linux ward) shows nothing at all.
   const appLock = appLockNote(status?.appLockArmed);

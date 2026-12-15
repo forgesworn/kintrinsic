@@ -135,6 +135,101 @@ export function composeDeviceHold(
 }
 
 /**
+ * A rule page's edits to the app rules laid over the rules as they are now.
+ * `base` is the copy the page started from and `draft` the page's copy now;
+ * only what differs between them is the guardian's edit. Everything else
+ * (a field, a package on a list, a package's holds) keeps its value in
+ * `latest`, so a hold approved after the page opened is not undone by a save
+ * from it. Holds are compared live only (`nowUnix`): an expired hold the page
+ * pruned on the way is not an edit.
+ *
+ * An app the page edited (its holds, or whether it is blocked, allowed or
+ * removed) takes the page's holds: the guardian's edit wins over a hold set
+ * on it meanwhile (see `holdsReplaced`). `fixed` are apps whose lists named
+ * times keeps, not the page, so their list changes are not edits.
+ */
+export function rebaseApps(
+  base: AppsPolicy,
+  draft: AppsPolicy,
+  latest: AppsPolicy,
+  nowUnix: number,
+  fixed: ReadonlySet<string> = new Set(),
+): AppsPolicy {
+  const out: AppsPolicy = {
+    enabled: draft.enabled !== base.enabled ? draft.enabled : latest.enabled,
+    posture: draft.posture !== base.posture ? draft.posture : latest.posture,
+    blocked: rebaseList(base.blocked, draft.blocked, latest.blocked),
+    allowed: rebaseList(base.allowed, draft.allowed, latest.allowed),
+  };
+  const holds = rebaseHolds(base, draft, latest.holds, nowUnix, fixed);
+  if (holds !== undefined) out.holds = holds;
+  const askFirst = rebaseList(base.askFirst ?? [], draft.askFirst ?? [], latest.askFirst ?? []);
+  if (askFirst.length) out.askFirst = askFirst;
+  const hidden = rebaseList(base.hidden ?? [], draft.hidden ?? [], latest.hidden ?? []);
+  if (hidden.length) out.hidden = hidden;
+  return out;
+}
+
+/**
+ * Holds set after the page opened (live in `latest`, not in `base`) that a
+ * save of `result` no longer carries: what the guardian's edits replaced.
+ */
+export function holdsReplaced(
+  base: AppsPolicy | undefined,
+  latest: AppsPolicy | undefined,
+  result: AppsPolicy | undefined,
+  nowUnix: number,
+): AppHold[] {
+  const same = (a: AppHold) => (b: AppHold) =>
+    a.pkg === b.pkg && a.state === b.state && a.untilUnix === b.untilUnix;
+  return pruneHolds(latest?.holds, nowUnix).filter(
+    (h) => !(base?.holds ?? []).some(same(h)) && !(result?.holds ?? []).some(same(h)),
+  );
+}
+
+/** `latest` with the packages the page removed taken out and those it added
+ *  put in; `latest` itself when the page left the list alone. */
+function rebaseList(base: string[], draft: string[], latest: string[]): string[] {
+  const removed = new Set(base.filter((p) => !draft.includes(p)));
+  const added = draft.filter((p) => !base.includes(p));
+  const out = latest.filter((p) => !removed.has(p));
+  for (const p of added) if (!out.includes(p)) out.push(p);
+  return out;
+}
+
+/** Per package: the page's holds where the page changed that package's live
+ *  holds, the latest holds everywhere else. */
+function rebaseHolds(
+  base: AppsPolicy,
+  draft: AppsPolicy,
+  latest: AppHold[] | undefined,
+  nowUnix: number,
+  fixed: ReadonlySet<string>,
+): AppHold[] | undefined {
+  const liveBase = pruneHolds(base.holds, nowUnix);
+  const liveDraft = pruneHolds(draft.holds, nowUnix);
+  const holdPkgs = new Set([...liveBase, ...liveDraft].map((h) => h.pkg));
+  const where = (a: AppsPolicy, pkg: string) =>
+    `${a.blocked.includes(pkg)}${a.allowed.includes(pkg)}${a.hidden?.includes(pkg) ?? false}`;
+  const listed = [base, draft].flatMap((a) => [...a.blocked, ...a.allowed, ...(a.hidden ?? [])]);
+  const edited = new Set([
+    ...[...holdPkgs].filter(
+      (pkg) =>
+        JSON.stringify(liveBase.filter((h) => h.pkg === pkg)) !==
+        JSON.stringify(liveDraft.filter((h) => h.pkg === pkg)),
+    ),
+    ...listed.filter((pkg) => !fixed.has(pkg) && where(base, pkg) !== where(draft, pkg)),
+  ]);
+  if (edited.size === 0) return latest?.map((h) => ({ ...h }));
+  const out = [
+    ...(latest ?? []).filter((h) => !edited.has(h.pkg)).map((h) => ({ ...h })),
+    ...liveDraft.filter((h) => edited.has(h.pkg)).map((h) => ({ ...h })),
+  ];
+  // No holds anywhere stays absent, as the stored rules have it.
+  return out.length === 0 && latest === undefined && draft.holds === undefined ? undefined : out;
+}
+
+/**
  * The app's standing state — what it is with every hold set aside. This is what
  * the row's toggle shows and edits.
  */

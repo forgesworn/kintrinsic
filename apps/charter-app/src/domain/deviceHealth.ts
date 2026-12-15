@@ -40,6 +40,12 @@ export type DeviceHealthInput = {
   unreadableClauses?: (ClauseKind | "other")[];
   /** Android: the phone cannot read its record of screen time. */
   ledgerUnreadable?: boolean;
+  /** Clauses the device refused as signed before it was paired, counted
+   *  since its warden started. Absent or 0: none. */
+  pairingFloorRefusals?: number;
+  /** Android: packages a rule names that the phone cannot block, because
+   *  each is its home screen with no other to stand in. */
+  unenforceableApps?: string[];
   /** Guardian-local: set by `mergeDeviceStatus` when this reading was
    *  accepted despite a `ts` lower than the last one stored. Not a wire field. */
   clockWentBackwards?: boolean;
@@ -58,6 +64,8 @@ export type DeviceHealthNoteKey =
   | "usageAccessOff"
   | "unreadableClauses"
   | "ledgerUnreadable"
+  | "pairingFloorRefusals"
+  | "unenforceableApps"
   | "clockBackwards";
 
 export type DeviceHealthNote = {
@@ -126,6 +134,8 @@ export function statusAgeLabel(tsSecs: number, nowMs: number): string {
 export function deviceHealthNotes(
   status: DeviceHealthInput | undefined,
   now: number = Date.now(),
+  /** The guardian's own name for a package; the package itself by default. */
+  appName: (pkg: string) => string = (pkg) => pkg,
 ): DeviceHealthNotes {
   if (!status) return { notes: [], stale: false };
   const age = status.ts !== undefined ? ` (${statusAgeLabel(status.ts, now)})` : "";
@@ -192,6 +202,30 @@ export function deviceHealthNotes(
         `This phone can't read its record of screen time${age}. With a time limit or app groups it locks after 2 minutes, ` +
         "and after 10 minutes it starts a fresh record, so some of today's used time may be forgotten. " +
         "Give them time if they need it; if it keeps happening, check the phone has free storage.",
+    });
+  }
+  if (status.pairingFloorRefusals) {
+    const n = status.pairingFloorRefusals;
+    notes.push({
+      key: "pairingFloorRefusals",
+      tone: "neutral",
+      text:
+        `Since it last started, this device has refused ${n === 1 ? "one rule" : `${n} rules`} from you ` +
+        `as signed before it was paired${age}. Rules from before a re-pairing are meant to be refused. ` +
+        "If its rules look out of date, use “Send rules again to this device”: fresh copies are signed now, so it takes them. " +
+        "If this number keeps going up after that, its clock was probably wrong when it was paired: disconnect it and pair it again.",
+    });
+  }
+  if (status.unenforceableApps?.length) {
+    const names = status.unenforceableApps.map(appName);
+    const one = names.length === 1;
+    const list = one ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+    notes.push({
+      key: "unenforceableApps",
+      tone: "warn",
+      text:
+        `This phone can't block ${list}${age}: ${one ? "it is the phone's only home screen" : "they are its home screens, with no other"}, ` +
+        `and blocking ${one ? "it" : "them"} would leave the phone with none, so ${one ? "it stays" : "they stay"} open whatever your rules say.`,
     });
   }
   if (status.clockWentBackwards) {
