@@ -105,10 +105,34 @@ class VisibleActivitiesTest {
     }
 
     @Test
-    fun `the set is dropped once when usage access or the screen goes off`() {
+    fun `the set is dropped on the way into usage access or the screen off, and rebuilt on the way out`() {
         assertFalse(visibleResetWanted(usageAccess = true, screenOn = true, wasOk = true))
         assertTrue(visibleResetWanted(usageAccess = true, screenOn = false, wasOk = true))
         assertTrue(visibleResetWanted(usageAccess = false, screenOn = true, wasOk = true))
         assertFalse(visibleResetWanted(usageAccess = false, screenOn = false, wasOk = false))
+        // Back on: rebuilt, so an app opened while access was off is seen.
+        assertTrue(visibleResetWanted(usageAccess = true, screenOn = true, wasOk = false))
+    }
+
+    @Test
+    fun `an app opened in picture-in-picture while access was off is seen once it is back`() {
+        val store = Store()
+        val reader = VisibleUsageReader()
+        val start = VisibleUsageReader.VISIBLE_LOOKBACK_MS
+        store.rows += row(start + 1_000, Event.ACTIVITY_RESUMED, "com.notes")
+        reader.read(start + 2_000, store.query)
+        var wasOk = true
+        // Access off: queries see nothing while the video goes into picture-in-picture.
+        if (visibleResetWanted(usageAccess = false, screenOn = true, wasOk = wasOk)) reader.reset()
+        wasOk = false
+        reader.read(start + 10_000) { _, _ -> emptyList() }
+        store.rows += row(start + 20_000, Event.ACTIVITY_RESUMED, "com.video")
+        store.rows += row(start + 21_000, Event.ACTIVITY_PAUSED, "com.video")
+        store.rows += row(start + 22_000, Event.ACTIVITY_RESUMED, "com.notes")
+        reader.read(start + 100_000) { _, _ -> emptyList() }
+        // Access back, well past the overlap.
+        if (visibleResetWanted(usageAccess = true, screenOn = true, wasOk = wasOk)) reader.reset()
+        reader.read(start + 120_000, store.query)
+        assertTrue("com.video" in reader.packages())
     }
 }

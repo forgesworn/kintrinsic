@@ -585,12 +585,14 @@ internal class VisibleUsageReader {
 }
 
 /**
- * Whether the visible set should be dropped this tick: usage access is off
- * or the screen is off. [wasOk] is whether the last tick wanted none; the
- * set is dropped once on the way in, not on every tick of a dark screen.
+ * Whether the visible set should be dropped and rebuilt this tick: on the way
+ * into usage access or the screen being off, and on the way back out, so an
+ * app opened while it was off (picture-in-picture, split screen) is seen from
+ * the long look back. [wasOk] is whether both were on at the last tick; a
+ * tick that stays on, or stays off, keeps the set.
  */
 internal fun visibleResetWanted(usageAccess: Boolean, screenOn: Boolean, wasOk: Boolean): Boolean =
-    wasOk && !(usageAccess && screenOn)
+    (usageAccess && screenOn) != wasOk
 
 /**
  * The packages Kintrinsic must NEVER suspend — suspending them would break the
