@@ -20,16 +20,13 @@
 //! Real-gated (uses the live cgroup/VT ports); the mock build is a stub so the
 //! headless gate stays green.
 
-/// Retraction of the files charterd wrote for web content. The fingerprints
-/// mirror `charterd::web_content` (`firefox_policies_is_ours`,
-/// `dns_plan_is_ours`), which keeps them private; keep the two in step.
+/// Retraction of the files charterd wrote for web content, recognised by the
+/// daemon's own fingerprints (`charterd::web_content`).
 #[cfg_attr(not(feature = "real"), allow(dead_code))]
 mod retract {
     use std::path::{Path, PathBuf};
 
-    const MARKER_KEY: &str = "_kintrinsic";
-    const LEGACY_DNS_HEADER: &str =
-        "// kintrinsic-managed: charterd owns this file, do not edit it by hand";
+    use charterd::web_content::{dns_plan_is_ours, firefox_policies_is_ours as policies_is_ours};
 
     pub struct Paths {
         pub policies: PathBuf,
@@ -51,68 +48,6 @@ mod retract {
                 marker: var("CHARTER_WEB_MARKER", "/var/lib/charter/web-policy.applied"),
             }
         }
-    }
-
-    pub fn policies_is_ours(content: &str) -> bool {
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
-            return false;
-        };
-        let Some(policies) = doc.get("policies") else {
-            return false;
-        };
-        if policies
-            .get(MARKER_KEY)
-            .and_then(|k| k.get("managed"))
-            .and_then(|m| m.as_bool())
-            == Some(true)
-        {
-            return true;
-        }
-        let b = |k: &str| policies.get(k) == Some(&serde_json::Value::Bool(true));
-        let doh = |k: &str, v: bool| {
-            policies.get("DNSOverHTTPS").and_then(|d| d.get(k)) == Some(&serde_json::Value::Bool(v))
-        };
-        b("BlockAboutConfig")
-            && b("DisablePrivateBrowsing")
-            && b("DisableDeveloperTools")
-            && b("DisableSafeMode")
-            && b("DisableTelemetry")
-            && b("DisableFirefoxStudies")
-            && b("DisableEncryptedClientHello")
-            && doh("Enabled", false)
-            && doh("Locked", true)
-    }
-
-    pub fn dns_plan_is_ours(content: &str) -> bool {
-        if content.starts_with(LEGACY_DNS_HEADER) {
-            return true;
-        }
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
-            return false;
-        };
-        let Some(obj) = doc.as_object() else {
-            return false;
-        };
-        if obj
-            .get(MARKER_KEY)
-            .and_then(|k| k.get("managed"))
-            .and_then(|m| m.as_bool())
-            == Some(true)
-        {
-            return true;
-        }
-        [
-            "mode",
-            "allowDomains",
-            "blockDomains",
-            "blockCategories",
-            "allowExceptions",
-            "safeSearch",
-            "youtubeRestrict",
-            "rewrites",
-        ]
-        .iter()
-        .all(|k| obj.contains_key(*k))
     }
 
     /// What a retraction did, for the log line.

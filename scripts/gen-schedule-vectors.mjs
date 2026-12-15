@@ -440,3 +440,82 @@ writeFileSync(
   ) + "\n",
 );
 console.log("wrote", timesClausePath, `(${validClauses.length} valid, ${invalidClauses.length} invalid, ${compositionVectors.length} composition, ${paramVectors.length} params)`);
+
+// ---------------------------------------------------------------------------
+// USAGE_SYNC payload vectors (spec/contract.md §USAGE_SYNC, union-rule and
+// chargeable-minutes extensions). Consumers: charter-proto
+// tests/usage_sync_vectors.rs and the guardian app's usageSyncVectors test.
+// The first vectors were frozen by hand; they are kept as they were, in
+// order, and new ones are added at the end.
+// ---------------------------------------------------------------------------
+
+const USAGE_SYNC_DIR = join(__dirname, "..", "core", "crates", "charter-testkit", "vectors", "usage_sync");
+mkdirSync(USAGE_SYNC_DIR, { recursive: true });
+
+// MinuteSet wire form (core/crates/charter-schedule/src/minutes.rs): 1440
+// bits, bit i = minute i of the local day, 180 bytes LSB-first, base64url
+// without padding (240 chars).
+function minuteSet(minutes) {
+  const bytes = new Uint8Array(180);
+  for (const m of minutes) bytes[m >> 3] |= 1 << (m & 7);
+  return Buffer.from(bytes).toString("base64url");
+}
+
+const WARD_SUBJECT = "cd".repeat(32);
+const usageSync = (fields) => ({ v: 1, subject: WARD_SUBJECT, ...fields });
+const usageSyncVectors = [
+  ["scalar-only", usageSync({ ts: 1782734400, dayKey: "2026-06-29", spentElsewhereTodaySecs: 1800 })],
+  [
+    "with-week-scalars",
+    usageSync({
+      ts: 1782734460,
+      dayKey: "2026-06-29",
+      spentElsewhereTodaySecs: 5400,
+      weekKey: "2026-06-29",
+      spentElsewhereWeekSecs: 21600,
+    }),
+  ],
+  [
+    "with-union-bitmap",
+    usageSync({
+      ts: 1782734520,
+      dayKey: "2026-06-29",
+      spentElsewhereTodaySecs: 180,
+      elsewhereMinutesToday: minuteSet([718, 719, 720]),
+    }),
+  ],
+  // The other devices were active 18:00-18:03, the first minute in a
+  // learning app: four minutes spent, three of them chargeable.
+  [
+    "with-chargeable-bitmap",
+    usageSync({
+      ts: 1782734580,
+      dayKey: "2026-06-29",
+      spentElsewhereTodaySecs: 240,
+      elsewhereChargeableMinutesToday: minuteSet([1081, 1082, 1083]),
+    }),
+  ],
+];
+const usageSyncInvalid = [
+  ["wrong-version", { ...usageSync({ ts: 1782734400, dayKey: "2026-06-29", spentElsewhereTodaySecs: 0 }), v: 2 }],
+  ["missing-day-key", usageSync({ ts: 1782734400, spentElsewhereTodaySecs: 0 })],
+  [
+    "non-hex-subject",
+    { v: 1, subject: "not-a-pubkey", ts: 1782734400, dayKey: "2026-06-29", spentElsewhereTodaySecs: 0 },
+  ],
+];
+
+const usageSyncPath = join(USAGE_SYNC_DIR, "usage_sync_vectors.json");
+writeFileSync(
+  usageSyncPath,
+  JSON.stringify(
+    {
+      note: "Frozen cross-stack vectors for the USAGE_SYNC (kind 31115) payload — spec/contract.md §USAGE_SYNC incl. the union-rule extension. Rust consumer: charter-proto/tests/usage_sync_vectors.rs (parse + reserialize must preserve every field, unknown-field tolerant). TS producer: the PWA's usageSyncToPayload must emit deep-equal JSON. 'invalid' payloads must be rejected by UsageSyncPayload::from_json (fail-closed).",
+      vectors: usageSyncVectors.map(([name, payload]) => ({ name, payload })),
+      invalid: usageSyncInvalid.map(([name, payload]) => ({ name, payload })),
+    },
+    null,
+    2,
+  ) + "\n",
+);
+console.log("wrote", usageSyncPath, `(${usageSyncVectors.length} valid, ${usageSyncInvalid.length} invalid)`);

@@ -994,6 +994,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                         now as i64,
                     )
                 }),
+                caller_uid: rec.caller_uid,
             };
             // M8: a transient enact failure may retry the SAME in-memory verified
             // grant (never re-verify, never re-consume). A terminal failure or an
@@ -1720,6 +1721,26 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let mut st = self.state.lock().expect("state lock");
         if st.pairing_floor_refused.len() < MAX_PAIRING_FLOOR_REFUSALS {
             st.pairing_floor_refused.insert(id);
+        }
+    }
+
+    /// When the last poll that read its whole window finished (`None` before
+    /// one), for the caller to keep across a restart.
+    pub fn last_ok_poll(&self) -> Option<u64> {
+        self.state.lock().expect("state lock").last_ok_poll
+    }
+
+    /// Carry a kept [`Broker::last_ok_poll`] over from before a restart, so
+    /// a quick restart does not ask for the whole 30 days again. A stamp
+    /// ahead of this clock is ignored (the long lookback stands), and so is
+    /// one older than the poll already recorded.
+    pub fn restore_last_ok_poll(&self, at: u64) {
+        if at > self.now() {
+            return;
+        }
+        let mut st = self.state.lock().expect("state lock");
+        if st.last_ok_poll.is_none_or(|t| t < at) {
+            st.last_ok_poll = Some(at);
         }
     }
 

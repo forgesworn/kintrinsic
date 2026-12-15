@@ -32,6 +32,16 @@ expect_eq "$(grep -cx 'deny_log perm=execute uid=1002 : all' <<< "$rules")" 1 "d
 expect_eq "$(grep -c 'deny_log perm=execute all' <<< "$rules")" 0 "never a default-deny for everyone"
 expect_eq "$(tail -n1 <<< "$rules")" "allow perm=any all : all" "everyone else falls through to allow, last"
 expect_eq "$(grep -cx 'allow perm=any all : all' <<< "$rules")" 1 "the fall-through is emitted once"
+# Approved programs: each ward's own directory, never another ward's, and the
+# shared entries from before per-ward storage, in that order.
+expect_eq "$(grep -c '@UID@\|@OTHER@' <<< "$rules")" 0 "no ward placeholder survives rendering"
+approved="$(grep 'perm=execute uid=1001 : dir=/var/lib/charter/approved/' <<< "$rules")"
+expect_eq "$approved" "allow perm=execute uid=1001 : dir=/var/lib/charter/approved/1001/
+deny_log perm=execute uid=1001 : dir=/var/lib/charter/approved/1002/
+allow perm=execute uid=1001 : dir=/var/lib/charter/approved/" "ward 1001 runs its own approvals and the shared ones, not 1002's"
+expect_eq "$(grep -cx 'deny_log perm=execute auid=1002 : dir=/var/lib/charter/approved/1001/' <<< "$rules")" 1 "ward 1002 is denied 1001's approvals"
+expect_eq "$(grep -c 'perm=open uid=1002 .* dir=/var/lib/charter/approved/1001/' <<< "$rules")" 1 "and may not load a library from them"
+expect_eq "$(render_rules "$TEMPLATE" 1001 | grep -c 'approved/[0-9][0-9]*/$')" 4 "a lone ward gets only its own directory (open and execute, by uid and auid)"
 # The rendered file is stamped with the template's hash, and a changed
 # template (a later release) reads as stale; the same template does not.
 printf '%s\n' "$rules" > "$TMP/rendered.rules"
@@ -72,9 +82,10 @@ if [ -n "$ld_at" ] && [ "$ld_at" -lt "$allow_at" ]; then
 else
     bad "the ld.so pattern deny precedes the allows"
 fi
-# Every dir= allow in the template is a tree the arm audit checks.
+# Every dir= allow in the template is a tree the arm audit checks (a ward's
+# own approved/<uid>/ lies inside the audited approved tree).
 while IFS= read -r d; do
-    d="${d%/}"
+    d="${d%/}"; d="${d%/@UID@}"; d="${d%/@OTHER@}"
     found=0
     for t in "${ALLOWED_TREES[@]}"; do [ "$t" = "$d" ] && found=1; done
     if [ "$found" = 1 ]; then ok "dir=$d/ is audited for ward-writability"; else bad "dir=$d/ is not in ALLOWED_TREES"; fi

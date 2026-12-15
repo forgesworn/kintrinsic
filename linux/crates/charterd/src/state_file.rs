@@ -45,6 +45,12 @@ pub struct PublishedState {
     /// Whether a guardian's phone is bound to this child. `false` is the
     /// standalone case — the console is the only management surface there is.
     pub paired: bool,
+    /// The guardian's own time rules (a schedule or budget clause) govern
+    /// this child now, so the limits kept on this computer are only the
+    /// fallback. `false` for a standalone child, and for a paired one the
+    /// guardian has not set time rules for: the local limits are in force.
+    #[serde(default)]
+    pub guardian_rules_in_force: bool,
     /// An administrator has PAUSED enforcement on this machine (the Recovery
     /// tool). Nothing is being enforced against this child right now, and the
     /// numbers above are frozen where the pause found them.
@@ -195,6 +201,7 @@ mod tests {
             time_left: view(),
             local_adjust_minutes: -20,
             paired: false,
+            guardian_rules_in_force: false,
             paused_by_admin: false,
             enforcement_gap_secs: None,
             transport_unavailable: false,
@@ -207,6 +214,7 @@ mod tests {
         let wire = serde_json::to_string(&s).unwrap();
         assert!(wire.contains("\"localAdjustMinutes\":-20"), "{wire}");
         assert!(wire.contains("\"timeLeft\""), "{wire}");
+        assert!(wire.contains("\"guardianRulesInForce\":false"), "{wire}");
         let back: PublishedState = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, s);
     }

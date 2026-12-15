@@ -112,6 +112,7 @@ fn ctx() -> EnactContext {
         now_unix: Some(IN_WINDOW),
         // The broker supplies the clause-tz end-of-day; here clause tz == TZ.
         eod_unix: Some(eod()),
+        caller_uid: None,
     }
 }
 

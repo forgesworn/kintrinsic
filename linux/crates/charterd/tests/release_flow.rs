@@ -73,6 +73,20 @@ fn release_event(g: &TestGuardian, machine: PubKey, issued_at: u64) -> NostrEven
     )
 }
 
+/// The ward's stored clauses after a release, but for the record of used
+/// gift ids, which a release keeps (every gift in it retired).
+fn rules_left(b: &Broker<MockSystem, MockTransport, ScriptedEntropy>) -> Vec<u16> {
+    b.sys()
+        .child_clauses()
+        .clauses_for(&SUBJECT.to_hex())
+        .unwrap()
+        .clauses
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| *k != charter_proto::PENDING_GIFTS_STORE_KEY)
+        .collect()
+}
+
 fn still_managed(b: &Broker<MockSystem, MockTransport, ScriptedEntropy>) -> bool {
     b.sys().pairing().load().ok().flatten().is_some()
 }
@@ -91,12 +105,7 @@ async fn a_guardian_release_unpairs_the_device_and_forgets_its_clauses() {
     assert!(counts.released, "the caller must be told to stand down");
     assert!(!still_managed(&b), "the pairing is gone");
     assert!(
-        b.sys()
-            .child_clauses()
-            .clauses_for(&SUBJECT.to_hex())
-            .unwrap()
-            .clauses
-            .is_empty(),
+        rules_left(&b).is_empty(),
         "and so are the rules it carried — a released device enforces nothing"
     );
 }
@@ -218,13 +227,7 @@ async fn a_clause_in_the_same_round_as_a_release_is_not_ingested() {
         counts.clauses_accepted, 0,
         "no rules land on a freed device"
     );
-    assert!(b
-        .sys()
-        .child_clauses()
-        .clauses_for(&SUBJECT.to_hex())
-        .unwrap()
-        .clauses
-        .is_empty());
+    assert!(rules_left(&b).is_empty());
 }
 
 #[tokio::test]
@@ -233,4 +236,46 @@ async fn an_ordinary_round_reports_no_release() {
     let b = broker(&guardian);
     assert!(!b.poll_once().await.released);
     assert!(still_managed(&b));
+}
+
+/// What a release clears on Linux: every ward's clauses and floors, the
+/// machine-wide clauses (web rules) and their floors, and every gift still
+/// waiting, which is retired rather than forgotten so a re-paired device
+/// cannot apply it.
+#[tokio::test]
+async fn a_release_clears_every_clause_and_floor_and_retires_waiting_gifts() {
+    use charter_sys::persistence::ClauseStore;
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let subject = SUBJECT.to_hex();
+    let gift = json!({
+        "v": 1, "issuedAt": NOW - 10, "id": "g1", "minutes": 15, "expiresAt": NOW + 3600,
+    });
+    assert!(charter_spine::gifts::record_pending_gift(
+        b.sys().child_clauses(),
+        &subject,
+        &gift,
+        NOW
+    )
+    .unwrap());
+    b.sys()
+        .clauses()
+        .put_clause(3, PAIRED_AT + 1, "{\"v\":1}")
+        .expect("web rules stored");
+    b.transport().deliver_release(
+        release_event(&guardian, machine_pk(), NOW),
+        guardian.pubkey(),
+    );
+
+    assert!(b.poll_once().await.released);
+
+    let cs = b.sys().child_clauses();
+    assert!(charter_spine::gifts::live_gifts(cs, &subject, NOW).is_empty());
+    assert_eq!(cs.highest_issued_at(&subject, 1).unwrap(), None);
+    assert!(
+        !charter_spine::gifts::record_pending_gift(cs, &subject, &gift, NOW).unwrap(),
+        "the released gift's id is kept, so a replay is not filed again"
+    );
+    assert_eq!(b.sys().clauses().get_clause(3).unwrap(), None);
+    assert_eq!(b.sys().clauses().highest_issued_at(3).unwrap(), None);
 }

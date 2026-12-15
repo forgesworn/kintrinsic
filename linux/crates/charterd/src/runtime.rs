@@ -49,7 +49,7 @@ use crate::enforcer_runtime::{lock_message, managed_freeze_target, EnforcerRunti
 use crate::managed_guard::ManagedRoster;
 use crate::multi_child::{ChildDecision, ExtensionInbox, MultiChildEnforcer};
 use crate::ports::EventSink;
-use crate::transport_facade::{classify_inbound, LocalInbound, TransportFacade};
+use crate::transport_facade::{classify_inbound, LocalInbound, PolledInbox, TransportFacade};
 use crate::web_content::WebContentEnforcer;
 
 /// STATUS-feed heartbeat: re-publish an unchanged child's state at least this
@@ -387,6 +387,25 @@ impl TransportFacade for RealTransportFacade {
         self.inner
             .unwrap_inbound(wrap, now)
             .map(|(event, seal_author)| classify_inbound(event, seal_author))
+    }
+    /// The whole inbox in ONE relay read, opened once and sorted by kind
+    /// (the per-kind polls above each read the window again, and cannot
+    /// resume a window a relay left unfinished). An unreachable relay set
+    /// is an empty, unfinished read, so the broker keeps its `since`.
+    async fn poll_inbox(&self, since: u64, now: u64) -> Option<PolledInbox> {
+        let read = self.inner.poll_inbox(since, now).await;
+        crate::watchdog::ping_from_enforcement_task();
+        Some(match read {
+            Ok(read) => PolledInbox {
+                flooded_seconds: u32::try_from(read.flooded.len()).unwrap_or(u32::MAX),
+                ..PolledInbox::sort(read.events, read.complete)
+            },
+            Err(RelayIoError::Unreachable(_)) => {
+                self.relay_unreachable
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                PolledInbox::default()
+            }
+        })
     }
     fn poll_health(&self) -> PollHealth {
         PollHealth {
@@ -831,12 +850,110 @@ fn save_child_usage(
 /// much of them is spent — with the same durability and mode as the usage
 /// one. A failure here means a reboot loses today's grants, which is
 /// fail-closed for the ward, so it is reported and never fatal.
-fn save_child_extension(uid: u32, extension: &str) {
-    if let Err(e) = atomic_write(&child_extension_path(uid), extension.as_bytes(), 0o600) {
-        eprintln!(
-            "charterd: could not persist the extension ledger for uid {uid} ({e}) — \
-             a restart would lose any time given today"
-        );
+fn save_child_extension(uid: u32, extension: &str) -> bool {
+    match atomic_write(&child_extension_path(uid), extension.as_bytes(), 0o600) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "charterd: could not persist the extension ledger for uid {uid} ({e}) — \
+                 a restart would lose any time given today"
+            );
+            false
+        }
+    }
+}
+
+/// Step 1c for one ward: apply every live gift filed for `subject` (see
+/// `charter_spine::gifts::live_gifts`) to its extension ledger, returning
+/// the ids applied, for retirement once that ledger is saved. The ledger's
+/// id keeps a gift re-read on a later tick to one application.
+fn apply_live_gifts<S: SystemLayer>(
+    sys: &S,
+    multi: &mut MultiChildEnforcer,
+    uid: u32,
+    subject: &str,
+    now: i64,
+    buckets: Option<&charter_schedule::GrantBuckets>,
+    times: Option<&charter_spine::times::GrantTimes>,
+) -> Vec<String> {
+    let mut applied = Vec::new();
+    for body in charter_spine::gifts::live_gifts(sys.child_clauses(), subject, now as u64) {
+        let Some(minutes) = body.minutes_now(now as u64) else {
+            continue;
+        };
+        // A named-times gift tops up that bucket's own pool; a plain gift
+        // (no groupId — every gift before named-times, and any gift a
+        // guardian still addresses to the whole device) lands exactly as
+        // before. Named-times gifts never touch stand-down: a stand-down
+        // is checked separately by the enforcer core and a bucket pool
+        // has no bearing on it. A groupId naming a bucket that no longer
+        // exists (deleted, or the buckets clause never arrived) must NOT
+        // vanish silently — that is exactly "Mum gave me time and
+        // nothing happened" — so it falls back to the whole-device pool,
+        // generously, exactly like a groupId-less gift.
+        let reqid = format!("gift:{}", body.id);
+        let lock_reason = multi.remaining(uid, now).and_then(|r| r.reason);
+        match gift_route(&body, lock_reason, buckets) {
+            GiftRoute::Bucket(group_id) => {
+                multi.apply_bucket_extension(uid, now, &reqid, minutes, &group_id);
+            }
+            // §Times: minutes of a NAMED time land in that time's own pool
+            // and run as that time. An id the device's `times` clause does
+            // not define enacts no extra time (banked for a clause that
+            // lands later today, never run as Free) — logged once, on the
+            // application, not on every re-read of the clause.
+            GiftRoute::Time(time_id) => {
+                let newly = multi.apply_time_extension(uid, now, &reqid, minutes, &time_id);
+                if newly && !crate::times_routing::is_known(times, &time_id) {
+                    eprintln!(
+                        "charterd: gift {} for uid {uid} names time {time_id:?}, which this \
+                         device's times clause does not define — no extra time until it does",
+                        body.id
+                    );
+                }
+            }
+            GiftRoute::Dimension(dim) => {
+                if body.group_id.is_some() {
+                    eprintln!(
+                        "charterd: gift {} named unknown group {:?} for uid {uid} — \
+                         routing to the whole-device pool instead",
+                        body.id, body.group_id
+                    );
+                }
+                multi.apply_extension(uid, now, &reqid, minutes, dim);
+            }
+        }
+        applied.push(body.id.clone());
+    }
+    applied
+}
+
+/// Stamp a ward's STATUS with today's minute journals, each omitted while
+/// empty rather than sent as an all-zero bitmap: every active minute (the
+/// union-rule input) and the chargeable ones (learning excluded, which the
+/// guardian pools into USAGE_SYNC). Also the count of clauses the pairing
+/// floor refused, absent while none.
+fn stamp_status_journals(
+    status: &mut charter_proto::StatusPayload,
+    multi: &MultiChildEnforcer,
+    uid: u32,
+    now: i64,
+    floor_refusals: u32,
+) {
+    status.active_minutes_today = multi.minutes_today_b64(uid, now);
+    status.chargeable_minutes_today = multi.chargeable_minutes_today_b64(uid, now);
+    status.pairing_floor_refusals = (floor_refusals > 0).then_some(floor_refusals);
+}
+
+/// Retire the gifts applied this tick to a ward whose extension ledger has
+/// just been saved: from now on that ledger holds them, so the pending gift
+/// record need not. A gift whose retirement fails stays live and is applied
+/// again (the ledger's id makes that a no-op) and retired on a later save.
+fn retire_applied_gifts<S: SystemLayer>(sys: &S, applied: Option<Vec<(String, String)>>, now: u64) {
+    for (subject, id) in applied.unwrap_or_default() {
+        if let Err(e) = charter_spine::gifts::retire_gift(sys.child_clauses(), &subject, &id, now) {
+            eprintln!("charterd: could not retire applied gift {id} ({e}); it is retried");
+        }
     }
 }
 
@@ -2415,6 +2532,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     // to construct, B4) still leaves every cached clause on disk enforced by
     // the rest of this loop, which reads them straight from `sys`, not
     // through the broker.
+    // The last good relay poll, kept across restarts (see `LastPollFile`).
+    let mut last_poll = crate::local_link::LastPollFile::new(&link_state_dir(&config.key_path));
+    let mut poll_window_log = crate::local_link::PollWindowLog::default();
     let (broker, signal_rx): (Option<Arc<RealBroker>>, Option<_>) = match (pairing_opt, secret) {
         // G3: paired, but no usable machine key. There is nothing to sign with,
         // so there is no broker and no pair listener — and, exactly as in the
@@ -2440,6 +2560,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                         pairing.subject_pubkey,
                         extension_inbox.clone(),
                     ));
+                    if let Some(at) = last_poll.load() {
+                        broker.restore_last_ok_poll(at);
+                    }
                     eprintln!("charterd: paired — guardian grants + per-child limits enforced");
                     (Some(broker), Some(rx))
                 }
@@ -2681,6 +2804,12 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                 } else {
                     0
                 };
+                if let Some(line) = poll_window_log.observe(&round) {
+                    eprintln!("{line}");
+                }
+            }
+            if let Some(b) = broker.as_ref() {
+                last_poll.keep(b.last_ok_poll());
             }
         }
         // A guardian RELEASE authenticated on either route — the relay poll
@@ -2695,6 +2824,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             if n > 0 {
                 eprintln!("charterd: withdrew {n} approved program(s) on release");
             }
+            last_poll.forget();
             restart_after_release(poller.as_ref(), ward_link.as_deref());
             return Ok(());
         }
@@ -3086,67 +3216,31 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         // 1c) Minutes the guardian GAVE, with no ask outstanding — the same
         //     ledger a granted ask lands in, so nothing downstream needs a new
         //     case. Every configured child, not just the brokered one: a gift
-        //     is addressed to a child, not to whoever last asked. The clause is
-        //     re-read every tick and the ledger's id keeps it to one application.
+        //     is addressed to a child, not to whoever last asked. Every live
+        //     gift filed for the child is applied, not just the slot's (two in
+        //     one poll would otherwise lose the first); each is re-read every
+        //     tick until it is retired, the ledger's id keeping it to one
+        //     application, and retired only once that ledger is saved (4).
+        let mut applied_gifts: std::collections::BTreeMap<u32, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
         for (user, cfg) in configs.iter() {
             let (Some(subject), Some(uid)) = (cfg.subject.as_deref(), uid_for_user(&passwd, user))
             else {
                 continue;
             };
-            let Ok(Some(json)) = sys
-                .child_clauses()
-                .get_child_clause(subject, ClauseKind::Gift.store_key())
-            else {
-                continue;
-            };
-            let Ok(body) = serde_json::from_str::<charter_proto::GiftBody>(&json) else {
-                continue;
-            };
-            let Some(minutes) = body.minutes_now(now as u64) else {
-                continue;
-            };
-            // A named-times gift tops up that bucket's own pool; a plain gift
-            // (no groupId — every gift before named-times, and any gift a
-            // guardian still addresses to the whole device) lands exactly as
-            // before. Named-times gifts never touch stand-down: a stand-down
-            // is checked separately by the enforcer core and a bucket pool
-            // has no bearing on it. A groupId naming a bucket that no longer
-            // exists (deleted, or the buckets clause never arrived) must NOT
-            // vanish silently — that is exactly "Mum gave me time and
-            // nothing happened" — so it falls back to the whole-device pool,
-            // generously, exactly like a groupId-less gift.
-            let reqid = format!("gift:{}", body.id);
-            let lock_reason = multi.remaining(uid, now).and_then(|r| r.reason);
-            match gift_route(&body, lock_reason, buckets_by_uid.get(&uid)) {
-                GiftRoute::Bucket(group_id) => {
-                    multi.apply_bucket_extension(uid, now, &reqid, minutes, &group_id);
-                }
-                // §Times: minutes of a NAMED time land in that time's own pool
-                // and run as that time. An id the device's `times` clause does
-                // not define enacts no extra time (banked for a clause that
-                // lands later today, never run as Free) — logged once, on the
-                // application, not on every re-read of the clause.
-                GiftRoute::Time(time_id) => {
-                    let newly = multi.apply_time_extension(uid, now, &reqid, minutes, &time_id);
-                    if newly && !crate::times_routing::is_known(times_by_uid.get(&uid), &time_id) {
-                        eprintln!(
-                            "charterd: gift {} for uid {uid} names time {time_id:?}, which this \
-                             device's times clause does not define — no extra time until it does",
-                            body.id
-                        );
-                    }
-                }
-                GiftRoute::Dimension(dim) => {
-                    if body.group_id.is_some() {
-                        eprintln!(
-                            "charterd: gift {} named unknown group {:?} for uid {uid} — \
-                             routing to the whole-device pool instead",
-                            body.id, body.group_id
-                        );
-                    }
-                    multi.apply_extension(uid, now, &reqid, minutes, dim);
-                }
-            }
+            let ids = apply_live_gifts(
+                &sys,
+                &mut multi,
+                uid,
+                subject,
+                now,
+                buckets_by_uid.get(&uid),
+                times_by_uid.get(&uid),
+            );
+            applied_gifts
+                .entry(uid)
+                .or_default()
+                .extend(ids.into_iter().map(|id| (subject.to_string(), id)));
         }
 
         // 1d) Minutes given or TAKEN BACK at this computer, by an admin who
@@ -3614,6 +3708,8 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                             local_adjust_minutes: crate::local_adjust::AdjustRecord::load(*uid)
                                 .net_minutes_since(now - 24 * 3600),
                             paired,
+                            guardian_rules_in_force: pol.source
+                                == charter_spine::child_policy::PolicySource::Guardian,
                             paused_by_admin: false,
                             enforcement_gap_secs,
                             transport_unavailable,
@@ -4052,7 +4148,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             for (uid, usage, ext) in multi.snapshots() {
                 save_child_usage(&mut usage_saves, uid, &usage, mono_secs);
                 multi.set_usage_unsaved(uid, usage_saves.is_unsaved(uid));
-                save_child_extension(uid, &ext);
+                if save_child_extension(uid, &ext) {
+                    retire_applied_gifts(&sys, applied_gifts.remove(&uid), now as u64);
+                }
             }
         }
 
@@ -4187,6 +4285,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             }
         };
         if let (true, Some(stx), Some(machine)) = (status_batch_due, &status_tx, status_machine) {
+            // Clauses the pairing floor refused: device-wide, so every ward's
+            // STATUS carries it.
+            let floor_refusals = broker.as_ref().map_or(0, |b| b.pairing_floor_refusals());
             let mut batch: Vec<(u32, String, bool, Option<u64>)> = Vec::new();
             for (uid, pol) in &policies {
                 // Only a guardian-bound child (has a `subject`) gets STATUS —
@@ -4287,9 +4388,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                         })
                         .collect()
                 });
-                // The union-rule input (B3): today's active-minutes journal,
-                // omitted while empty rather than sent as an all-zero bitmap.
-                status.active_minutes_today = multi.minutes_today_b64(*uid, now);
+                stamp_status_journals(&mut status, &multi, *uid, now, floor_refusals);
                 // Capped HERE too, not only on parse. `StatusPayload::from_json`
                 // truncating at MAX_STATUS_APPS protects a RECEIVER; it does
                 // nothing about what this daemon puts on the wire. A ward with
@@ -4724,6 +4823,123 @@ mod tests {
             &mut undelivered
         ));
         assert!(undelivered.is_empty());
+    }
+
+    /// Two gifts filed in one poll both land in the ward's ledger, and each
+    /// stays live (re-applied as a no-op) until it is retired once that
+    /// ledger is saved.
+    #[test]
+    fn every_live_gift_is_applied_and_retired_only_when_asked() {
+        use charter_spine::child_policy::{EffectivePolicy, PolicySource};
+        use charter_spine::multi_child::MultiChildEnforcer;
+        use charter_sys::SystemLayer as _;
+        const UID: u32 = 1001;
+        const NOW: i64 = 1_782_691_200 + 20 * 3600;
+        let subject = "bb".repeat(32);
+        let sys = charter_sys::MockSystem::new(NOW as u64);
+        for (id, minutes) in [("a", 10), ("b", 20)] {
+            let gift = serde_json::json!({
+                "v": 1, "issuedAt": NOW - 60, "id": id, "minutes": minutes,
+                "expiresAt": NOW + 3600,
+            });
+            assert!(charter_spine::gifts::record_pending_gift(
+                sys.child_clauses(),
+                &subject,
+                &gift,
+                NOW as u64
+            )
+            .unwrap());
+        }
+        let schedule: charter_schedule::GrantSchedule = serde_json::from_str(
+            r#"{"v":1,"tz":"Etc/UTC","weekly":{"mon":[{"start":"16:00","end":"19:00"}]},"issuedAt":1}"#,
+        )
+        .unwrap();
+        let mut multi = MultiChildEnforcer::new();
+        multi.sync(
+            &[(
+                UID,
+                EffectivePolicy {
+                    schedule: Some(schedule),
+                    budget: None,
+                    learning: None,
+                    source: PolicySource::Guardian,
+                },
+            )],
+            NOW,
+            |_| (None, None),
+        );
+        let applied = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(applied, ["a", "b"]);
+        let ledger = |m: &MultiChildEnforcer| m.snapshots().into_iter().next().unwrap().2;
+        let first = ledger(&multi);
+        assert!(first.contains("gift:a") && first.contains("gift:b"));
+        // Not yet retired: read again, applied again, the ledger unchanged.
+        let again = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(again, ["a", "b"]);
+        assert_eq!(ledger(&multi), first);
+        super::retire_applied_gifts(&sys, Some(vec![(subject.clone(), "a".into())]), NOW as u64);
+        let left = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(left, ["b"]);
+    }
+
+    /// STATUS carries the ward's chargeable minutes (the guardian pools them
+    /// into USAGE_SYNC) and the pairing floor's refusals, each absent while
+    /// there is nothing to say.
+    #[test]
+    fn status_carries_chargeable_minutes_and_pairing_floor_refusals() {
+        use charter_spine::child_policy::{EffectivePolicy, PolicySource};
+        use charter_spine::multi_child::MultiChildEnforcer;
+        const UID: u32 = 1001;
+        const NOW: i64 = 1_782_691_200 + 17 * 3600;
+        let mut status = crate::status_emit::build_status(
+            charter_primitives::PubKey::from_hex(&"11".repeat(32)).expect("subject"),
+            charter_primitives::PubKey::from_hex(&"22".repeat(32)).expect("machine"),
+            NOW as u64,
+            &charter_schedule::Remaining {
+                schedule_secs: 60,
+                budget_secs: 120,
+                effective_secs: 60,
+                extension_secs: 0,
+                locked: false,
+                reason: None,
+                next_open_secs: None,
+                budget_day_secs: 120,
+                budget_week_secs: -1,
+            },
+            0,
+            None,
+            "2026-06-29".into(),
+            None,
+            PolicySource::Guardian,
+        );
+        let mut multi = MultiChildEnforcer::new();
+        multi.sync(
+            &[(
+                UID,
+                EffectivePolicy {
+                    schedule: None,
+                    budget: None,
+                    learning: None,
+                    source: PolicySource::Guardian,
+                },
+            )],
+            NOW,
+            |_| (None, None),
+        );
+        super::stamp_status_journals(&mut status, &multi, UID, NOW, 0);
+        assert_eq!(status.chargeable_minutes_today, None);
+        assert_eq!(status.pairing_floor_refusals, None);
+
+        multi.tick(Some(UID), NOW, 0);
+        multi.tick(Some(UID), NOW + 60, 60);
+        super::stamp_status_journals(&mut status, &multi, UID, NOW + 60, 3);
+        assert!(status.active_minutes_today.is_some());
+        assert_eq!(
+            status.chargeable_minutes_today,
+            multi.chargeable_minutes_today_b64(UID, NOW + 60)
+        );
+        assert!(status.chargeable_minutes_today.is_some());
+        assert_eq!(status.pairing_floor_refusals, Some(3));
     }
 
     #[test]

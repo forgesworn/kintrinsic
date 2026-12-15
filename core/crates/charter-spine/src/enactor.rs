@@ -27,6 +27,11 @@ pub struct EnactContext {
     /// broker computes this so the today-only check matches `compute_remaining`,
     /// not the daemon's ambient runtime tz).
     pub eod_unix: Option<i64>,
+    /// The kernel-attested uid recorded as asking (`RequestRecord::caller_uid`),
+    /// so an enactor that acts for one ward (Linux `exec.allow`) is told whose
+    /// request it is rather than working it out. `None` on a single-user
+    /// platform, or for a record from before the field existed.
+    pub caller_uid: Option<u32>,
 }
 
 /// Turns an allow grant into an OS effect, acting on the **signed grant params**.

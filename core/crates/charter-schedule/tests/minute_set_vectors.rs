@@ -81,3 +81,27 @@ fn invalid_strings_are_rejected() {
         );
     }
 }
+
+/// The USAGE_SYNC vectors' bitmaps decode to the minutes their generator
+/// set: the union one to 11:58-12:00, the chargeable one to 18:01-18:03.
+#[test]
+fn usage_sync_vector_bitmaps_decode_to_their_minutes() {
+    let doc: Value = charter_testkit::golden::load_json("usage_sync/usage_sync_vectors.json");
+    let bitmap = |name: &str, field: &str| {
+        let v = doc["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("no vector {name}"));
+        MinuteSet::from_b64url(v["payload"][field].as_str().unwrap()).expect("decodes")
+    };
+    assert_eq!(
+        bitmap("with-union-bitmap", "elsewhereMinutesToday"),
+        set_of(&[718, 719, 720])
+    );
+    assert_eq!(
+        bitmap("with-chargeable-bitmap", "elsewhereChargeableMinutesToday"),
+        set_of(&[1081, 1082, 1083])
+    );
+}

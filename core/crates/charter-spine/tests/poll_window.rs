@@ -238,3 +238,24 @@ async fn a_window_no_relay_read_in_full_is_asked_for_again() {
     assert_eq!(counts.flooded_seconds, 0);
     assert_eq!(b.cursor(), NOW - MAX_JITTER_SECS);
 }
+
+/// The last good poll is kept across a restart: a broker given it back asks
+/// for two days, not thirty. A stamp ahead of the clock is not trusted.
+#[tokio::test]
+async fn a_restored_last_good_poll_spares_the_long_lookback() {
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    b.poll_once().await;
+    let kept = b.last_ok_poll().expect("a good poll is recorded");
+    assert_eq!(kept, NOW);
+
+    let fresh = broker(&guardian);
+    assert_eq!(fresh.cursor(), NOW - CLAUSE_WRAP_MAX_AGE_SECS);
+    fresh.restore_last_ok_poll(kept);
+    assert_eq!(fresh.cursor(), NOW - MAX_JITTER_SECS);
+
+    let ahead = broker(&guardian);
+    ahead.restore_last_ok_poll(NOW + 60);
+    assert_eq!(ahead.last_ok_poll(), None);
+    assert_eq!(ahead.cursor(), NOW - CLAUSE_WRAP_MAX_AGE_SECS);
+}

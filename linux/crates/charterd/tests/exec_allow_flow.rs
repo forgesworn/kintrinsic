@@ -66,6 +66,7 @@ fn ctx(path: &str) -> EnactContext {
         source_path: Some(path.to_string()),
         now_unix: Some(NOW as i64),
         eod_unix: None,
+        caller_uid: None,
     }
 }
 
@@ -181,6 +182,42 @@ async fn an_approval_is_the_asking_wards_alone() {
     assert_eq!(n, 3);
     assert!(store.owned().is_empty());
     assert!(trust.trusted_paths().is_empty());
+}
+
+/// The approval goes to the uid the request record holds as asking, not to
+/// whoever the path's owner looks like; only a record without one (from
+/// before the field existed) is placed by the path.
+#[tokio::test]
+async fn an_approval_goes_to_the_recorded_asker() {
+    const ASKER: u32 = 1003;
+    let store = Arc::new(MockApprovedExecStore::new());
+    let trust = Arc::new(MockTrustDb::new());
+    let sha = sha_hex(b"asked game");
+    let path = real_source(&store, "recorded-asker", b"asked game");
+    let nobody = ExecAllowEnactor::with_owner(store.clone(), trust.clone(), Box::new(|_| None));
+    let asked = EnactContext {
+        caller_uid: Some(ASKER),
+        ..ctx(&path)
+    };
+    nobody
+        .enact(&exec_grant("Game", &sha, 10), &asked)
+        .await
+        .unwrap();
+    assert_eq!(store.owned(), vec![(Some(ASKER), sha.clone())]);
+
+    let by_path = enactor(store.clone(), trust.clone());
+    let unrecorded = EnactContext {
+        caller_uid: None,
+        ..ctx(&path)
+    };
+    by_path
+        .enact(&exec_grant("Game", &sha, 10), &unrecorded)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.owned(),
+        vec![(Some(ASKER), sha.clone()), (Some(WARD), sha.clone())]
+    );
 }
 
 #[tokio::test]
@@ -475,6 +512,34 @@ async fn flow_b_golden() {
     assert_eq!(broker.status(&req.to_hex())[0].state, RequestState::Enacted);
     assert_eq!(store.list().await.unwrap(), vec![sha.clone()]);
     assert_eq!(trust.trusted(), vec![sha]);
+}
+
+/// The broker hands the enactor the uid recorded as asking: the approval
+/// lands under that ward, whatever the path's owner looks like.
+#[tokio::test]
+async fn flow_b_files_the_approval_under_the_recorded_asker() {
+    const ASKER: u32 = 1004;
+    let store = Arc::new(MockApprovedExecStore::new());
+    let path = real_source(&store, "asker-loop", b"asked bytes");
+    let trust = Arc::new(MockTrustDb::new());
+    let (broker, guardian) = build_loop(store.clone(), trust.clone());
+
+    let sha = sha_hex(b"asked bytes");
+    let params = serde_json::json!({"name": "STK", "sha256": sha, "size": 11});
+    let req = broker
+        .submit_as(OpType::ExecAllow, params.clone(), Some(path), Some(ASKER))
+        .await
+        .unwrap();
+    let (r, n) = ids(&broker, &req.to_hex());
+    let grant = GrantBuilder::install_allow(r, n)
+        .op(OpType::ExecAllow)
+        .params(params)
+        .build(&guardian);
+    broker.transport().deliver_grant(grant, guardian.pubkey());
+    broker.poll_once().await;
+
+    assert_eq!(broker.status(&req.to_hex())[0].state, RequestState::Enacted);
+    assert_eq!(store.owned(), vec![(Some(ASKER), sha)]);
 }
 
 #[tokio::test]

@@ -406,6 +406,93 @@ fn set(slot: &Mutex<Option<Instant>>, v: Option<Instant>) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
+/// How often the last good poll is written down at most. A stale stamp only
+/// makes the first poll after a restart look further back, so it is never
+/// written per round.
+pub const LAST_POLL_KEEP_EVERY_SECS: u64 = 5 * 60;
+
+/// The broker's last good poll ([`Broker::last_ok_poll`]), kept in the
+/// state dir so a restart does not ask every relay for 30 days again.
+pub struct LastPollFile {
+    path: std::path::PathBuf,
+    written: Option<u64>,
+}
+
+impl LastPollFile {
+    pub fn new(state_dir: &std::path::Path) -> Self {
+        LastPollFile {
+            path: state_dir.join("last-good-poll"),
+            written: None,
+        }
+    }
+
+    /// The kept stamp; `None` when absent or unreadable (the long lookback).
+    pub fn load(&mut self) -> Option<u64> {
+        let at = std::fs::read_to_string(&self.path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        self.written = Some(at);
+        Some(at)
+    }
+
+    /// Write `at` down if it has moved on by [`LAST_POLL_KEEP_EVERY_SECS`]
+    /// since the last write. A failed write is retried on the next call.
+    pub fn keep(&mut self, at: Option<u64>) {
+        let Some(at) = at else { return };
+        if self
+            .written
+            .is_some_and(|w| at < w.saturating_add(LAST_POLL_KEEP_EVERY_SECS))
+        {
+            return;
+        }
+        let Some(path) = self.path.to_str() else {
+            return;
+        };
+        match crate::atomic_file::atomic_write(path, format!("{at}\n").as_bytes(), 0o600) {
+            Ok(()) => self.written = Some(at),
+            Err(e) => eprintln!("charterd: could not keep the last good poll ({e})"),
+        }
+    }
+
+    /// On a release: the next pairing starts with the long lookback.
+    pub fn forget(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.written = None;
+    }
+}
+
+/// Says when relay rounds stop or start reading their whole window, or the
+/// number of flooded seconds changes: once per change, not once per round.
+#[derive(Debug, Default)]
+pub struct PollWindowLog {
+    last: Option<(bool, u32)>,
+}
+
+impl PollWindowLog {
+    pub fn observe(&mut self, counts: &PollCounts) -> Option<String> {
+        let now = (counts.window_incomplete, counts.flooded_seconds);
+        let before = self.last.replace(now).unwrap_or((false, 0));
+        if now == before {
+            return None;
+        }
+        let flood = |n: u32| format!("{n} second(s) were too full for a relay to read");
+        Some(match now {
+            (false, 0) => "charterd: the relays read the whole poll window again".into(),
+            (false, n) => format!("charterd: {}; that relay is asked for them again", flood(n)),
+            (true, 0) => "charterd: no relay read the whole poll window; it is asked for \
+                          again until one does"
+                .into(),
+            (true, n) => format!(
+                "charterd: no relay read the whole poll window ({}); it is asked for \
+                 again until one does",
+                flood(n)
+            ),
+        })
+    }
+}
+
 /// Whether the cumulative suspended-time counter moved enough between two
 /// loop iterations to mean the machine was asleep (and the network may have
 /// changed under it): the link resets its back-off and retries at once.
@@ -894,6 +981,51 @@ mod tests {
         assert!(!poll_overdue(Some(Duration::from_secs(179))));
         assert!(poll_overdue(Some(POLL_OVERDUE)));
         assert!(poll_overdue(Some(Duration::from_secs(3600))));
+    }
+
+    #[test]
+    fn the_last_good_poll_survives_a_restart_and_is_not_written_every_round() {
+        let dir = std::env::temp_dir().join(format!(
+            "charterd-last-poll-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut kept = LastPollFile::new(&dir);
+        assert_eq!(kept.load(), None);
+        kept.keep(None);
+        kept.keep(Some(1_000));
+        kept.keep(Some(1_000 + LAST_POLL_KEEP_EVERY_SECS - 1));
+        assert_eq!(LastPollFile::new(&dir).load(), Some(1_000));
+        kept.keep(Some(1_000 + LAST_POLL_KEEP_EVERY_SECS));
+        assert_eq!(
+            LastPollFile::new(&dir).load(),
+            Some(1_000 + LAST_POLL_KEEP_EVERY_SECS)
+        );
+        std::fs::write(dir.join("last-good-poll"), "junk").unwrap();
+        assert_eq!(LastPollFile::new(&dir).load(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unfinished_window_is_logged_once_per_change() {
+        let mut log = PollWindowLog::default();
+        let round = |incomplete, flooded| PollCounts {
+            window_incomplete: incomplete,
+            flooded_seconds: flooded,
+            ..PollCounts::default()
+        };
+        assert!(log.observe(&round(false, 0)).is_none());
+        let first = log.observe(&round(true, 2)).expect("a change is logged");
+        assert!(first.contains("no relay read") && first.contains("2 second(s)"));
+        assert!(log.observe(&round(true, 2)).is_none(), "not every round");
+        assert!(log.observe(&round(true, 1)).is_some());
+        assert!(log.observe(&round(false, 1)).is_some());
+        assert!(log
+            .observe(&round(false, 0))
+            .is_some_and(|l| l.contains("whole poll window again")));
+        assert!(log.observe(&round(false, 0)).is_none());
     }
 
     #[test]

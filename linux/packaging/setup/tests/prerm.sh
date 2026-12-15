@@ -26,11 +26,16 @@ for action in upgrade deconfigure failed-upgrade; do
 done
 
 # postrm purge: everything goes except saved cron/at jobs.
-sed "s#/var/lib/charter#$WORK/lib#g" "$HERE/../../debian/postrm" > "$WORK/postrm"
-mkdir -p "$WORK/lib/cron-guard/kid" "$WORK/lib/dns"
+sed -e "s#/var/lib/charter#$WORK/lib#g" -e "s#/usr/share/applications#$WORK/apps#g" \
+    "$HERE/../../debian/postrm" > "$WORK/postrm"
+mkdir -p "$WORK/lib/cron-guard/kid" "$WORK/lib/dns" "$WORK/apps"
 echo job > "$WORK/lib/cron-guard/kid/crontab"; echo 1 > "$WORK/lib/cron-guard/kid.state"; echo k > "$WORK/lib/keys"
+: > "$WORK/apps/charter-approved-1001-abc.desktop"; : > "$WORK/apps/charter-approved-abc.desktop"; : > "$WORK/apps/firefox.desktop"
+PATH="$WORK/bin:$PATH" sh "$WORK/postrm" remove >/dev/null 2>&1
+if [ -e "$WORK/apps/charter-approved-1001-abc.desktop" ]; then echo "ok   - remove keeps approved launchers with their programs"; else echo "FAIL - remove dropped launchers"; fails=$((fails + 1)); fi
 PATH="$WORK/bin:$PATH" sh "$WORK/postrm" purge >/dev/null 2>&1
 if [ -f "$WORK/lib/cron-guard/kid/crontab" ] && [ ! -e "$WORK/lib/keys" ] && [ ! -e "$WORK/lib/dns" ]; then echo "ok   - purge keeps saved jobs, removes the rest"; else echo "FAIL - purge lost saved jobs or kept state"; fails=$((fails + 1)); fi
+if [ -z "$(ls "$WORK/apps" | grep charter-approved)" ] && [ -e "$WORK/apps/firefox.desktop" ]; then echo "ok   - purge removes approved launchers, and only those"; else echo "FAIL - purge left approved launchers or removed another"; fails=$((fails + 1)); fi
 rm -rf "$WORK/lib"; mkdir -p "$WORK/lib/cron-guard"; : > "$WORK/lib/cron-guard/kid.optout"; echo k > "$WORK/lib/keys"
 PATH="$WORK/bin:$PATH" sh "$WORK/postrm" purge >/dev/null 2>&1
 if [ ! -e "$WORK/lib" ]; then echo "ok   - purge with nothing saved removes everything"; else echo "FAIL - purge left state"; fails=$((fails + 1)); fi

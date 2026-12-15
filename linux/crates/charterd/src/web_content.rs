@@ -132,7 +132,7 @@ const LEGACY_DNS_PLAN_COMMENT_HEADER: &str =
 ///
 /// Pure — no filesystem access — so both branches are unit-testable without
 /// touching `/etc`.
-fn firefox_policies_is_ours(content: &str) -> bool {
+pub fn firefox_policies_is_ours(content: &str) -> bool {
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
         return false;
     };
@@ -170,7 +170,7 @@ fn firefox_policies_is_ours(content: &str) -> bool {
 /// `DnsFilterPlan` has always serialized (a pre-marker install's file has no
 /// marker at all, just that object). Pure for the same reason as
 /// [`firefox_policies_is_ours`].
-fn dns_plan_is_ours(content: &str) -> bool {
+pub fn dns_plan_is_ours(content: &str) -> bool {
     if content.starts_with(LEGACY_DNS_PLAN_COMMENT_HEADER) {
         return true;
     }

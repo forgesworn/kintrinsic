@@ -11,8 +11,10 @@
 #
 # How it is rendered: every rule line containing @WARD@ is emitted once per
 # ward selector — `uid=N` and then `auid=N` for each member of the
-# charter-managed group — and the rule lines without @WARD@ are emitted once,
-# at the end. Comments and blank lines are dropped.
+# charter-managed group — with @UID@ read as that ward's own uid N; a line
+# containing @OTHER@ is emitted once for every OTHER ward's uid in its place.
+# The rule lines without @WARD@ are emitted once, at the end. Comments and
+# blank lines are dropped.
 #
 # Model. The lock applies to the WARDS ONLY. Root, the guardian's own account,
 # the login screen and every system service fall through to the final
@@ -76,6 +78,8 @@ allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,
 allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/opt/
 allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/snap/
 allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/var/lib/flatpak/
+allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/var/lib/charter/approved/@UID@/
+deny_log perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/var/lib/charter/approved/@OTHER@/
 allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf dir=/var/lib/charter/approved/
 allow perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf trust=1
 deny_log perm=open @WARD@ : ftype=application/x-sharedlib,application/x-executable,application/x-bad-elf
@@ -87,7 +91,12 @@ allow perm=execute @WARD@ : dir=/opt/
 allow perm=execute @WARD@ : dir=/snap/
 # The system flatpak install tree (charterd's broker installs here).
 allow perm=execute @WARD@ : dir=/var/lib/flatpak/
-# The charterd approved-exec store (content-addressed, root 0700).
+# The charterd approved-exec store (root 0711). Each ward's approvals are
+# kept in approved/<uid>/, theirs alone: another ward's directory is denied
+# before the store-wide allow, which stays for the shared entries
+# (approved/<sha256>/) approved before per-ward storage.
+allow perm=execute @WARD@ : dir=/var/lib/charter/approved/@UID@/
+deny_log perm=execute @WARD@ : dir=/var/lib/charter/approved/@OTHER@/
 allow perm=execute @WARD@ : dir=/var/lib/charter/approved/
 # Anything fapolicyd trusts: charterd's per-binary approvals
 # (trust.d/charter) and the session binaries seeded at arm time
