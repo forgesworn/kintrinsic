@@ -54,21 +54,31 @@ fun homePlan(
     return HomePlan(system, HomePin(fallback, third), null)
 }
 
-/** Where the Home pin we hold is remembered, so only our own is ever cleared. */
-class HomePinStore(context: Context) {
-    private val prefs = context.getSharedPreferences("home_pin", Context.MODE_PRIVATE)
-
-    fun read(): HomePin? {
-        val system = prefs.getString(SYSTEM, null) ?: return null
-        val forPkg = prefs.getString(FOR, null) ?: return null
-        return HomePin(system, forPkg)
+/**
+ * Where the Home pin we hold is remembered, so only our own is ever cleared.
+ * Device-protected storage, opened on first use: the warden starts and ticks
+ * before the first unlock, when credential-encrypted storage is not there.
+ * Every call reports a failure rather than throwing; the caller then changes
+ * nothing that tick and tries again on the next.
+ */
+class HomePinStore(private val context: Context) {
+    private val prefs by lazy {
+        context.createDeviceProtectedStorageContext().getSharedPreferences("home_pin", Context.MODE_PRIVATE)
     }
 
-    fun write(pin: HomePin?): Boolean {
+    /** The pin recorded (null for none), or a failure when it cannot be read. */
+    fun read(): Result<HomePin?> = runCatching {
+        val system = prefs.getString(SYSTEM, null)
+        val forPkg = prefs.getString(FOR, null)
+        if (system != null && forPkg != null) HomePin(system, forPkg) else null
+    }
+
+    /** Record [pin] (null for none); false when it could not be saved. */
+    fun write(pin: HomePin?): Boolean = runCatching {
         val e = prefs.edit()
         if (pin == null) e.clear() else e.putString(SYSTEM, pin.system).putString(FOR, pin.forPkg)
-        return e.commit()
-    }
+        e.commit()
+    }.getOrDefault(false)
 
     private companion object {
         const val SYSTEM = "system"

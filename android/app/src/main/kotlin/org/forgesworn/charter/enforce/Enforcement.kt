@@ -958,6 +958,12 @@ class DpmAppGateOps(
         alwaysAvailable: Set<String>,
         suspendOnly: Boolean,
     ): List<String> {
+        // Whose Home pin stands must be known before anything moves: a record
+        // that will not read changes nothing this tick, and is tried again.
+        val pinned = homePins.read().getOrElse {
+            Log.w(TAG, "the Home pin record will not read; changing nothing this tick (${it.javaClass.simpleName})")
+            return emptyList()
+        }
         val pm = context.packageManager
         val base = baseDenyList(context)
         val suspendedNow = LinkedHashMap(launchableSuspension(context))
@@ -968,7 +974,6 @@ class DpmAppGateOps(
         val considered = suspendedNow.keys.filter { it !in base }
         val thirdHomes = homes.filter { !it.system }.map { it.pkg }.toSet()
         val namedSet = appSuspendSet(considered, false, appPolicy, ruleSuspensions, emptySet(), bucketSuspensions)
-        val pinned = homePins.read()
         val currentHome = resolveDefaultLauncher(pm)
         var plan = homePlan(
             currentHome = currentHome,
