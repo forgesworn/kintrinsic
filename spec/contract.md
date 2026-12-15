@@ -555,6 +555,9 @@ still waiting at the release is never applied. A retired `id` is refused
 unless it is the gift the slot already holds. If the device's record of gift
 ids is damaged (present but unreadable), it is started again and every gift
 whose `issuedAt` is before that moment is refused: the ids it held are lost.
+The new record is saved at once, so that moment does not move on, and the
+damaged one is copied aside (`103.json.damaged`) and logged; if the save
+fails, the first such moment holds until the process ends.
 
 Because the clause slot holds only the latest gift, a device files each
 accepted gift under its `id` (a device-local record, store key `103`; a

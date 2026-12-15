@@ -210,6 +210,12 @@ pub trait ChildClauseStore: Send + Sync {
         let _ = keep;
         self.clear_all()
     }
+    /// Copy a damaged `(subject_hex, kind)` record aside, for diagnosis,
+    /// before a put replaces it. Default: nothing is kept.
+    fn set_aside(&self, subject_hex: &str, kind: u16) -> SysResult<()> {
+        let _ = (subject_hex, kind);
+        Ok(())
+    }
 }
 
 /// Usage-accounting snapshot store (opaque JSON; shape owned by Phase 6).
@@ -266,6 +272,8 @@ mod mock {
         unreadable_kinds: std::collections::BTreeSet<u16>,
         /// Fault injection — see [`MockDisk::tear_clause_records`].
         records_torn: bool,
+        /// Per-child records set aside as damaged.
+        set_aside: BTreeMap<(String, u16), String>,
     }
 
     /// A shared in-memory "disk". Cloning shares the same backing state, so a
@@ -337,6 +345,16 @@ mod mock {
 
         fn records_torn(&self) -> bool {
             self.0.lock().expect("disk lock").records_torn
+        }
+
+        /// The per-child record last set aside as damaged, if any.
+        pub fn set_aside_record(&self, subject_hex: &str, kind: u16) -> Option<String> {
+            self.0
+                .lock()
+                .expect("disk lock")
+                .set_aside
+                .get(&(subject_hex.to_string(), kind))
+                .cloned()
         }
 
         fn floor_of(&self, floor: Option<u64>) -> Option<ReplayFloor> {
@@ -653,6 +671,17 @@ mod mock {
                 .expect("disk lock")
                 .child_clauses
                 .retain(|(_, k), _| *k == keep);
+            Ok(())
+        }
+        fn set_aside(&self, subject_hex: &str, kind: u16) -> SysResult<()> {
+            if self.disk.clause_writes_broken() {
+                return Err(unwritable());
+            }
+            let mut g = self.disk.0.lock().expect("disk lock");
+            let key = (subject_hex.to_string(), kind);
+            if let Some((_, json)) = g.child_clauses.get(&key).cloned() {
+                g.set_aside.insert(key, json);
+            }
             Ok(())
         }
     }
@@ -1312,6 +1341,18 @@ mod real {
             }
             Ok(())
         }
+        /// Copied to `<kind>.json.damaged` (the last one kept), which no
+        /// read takes for a record.
+        fn set_aside(&self, subject_hex: &str, kind: u16) -> SysResult<()> {
+            let _g = self.lock.lock().expect("child clause lock");
+            let file = self.file(subject_hex, kind)?;
+            let aside = file.with_extension("json.damaged");
+            match fs::copy(&file, &aside) {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_err("set a damaged child clause aside", e)),
+            }
+        }
     }
 
     // ---- curator lists ----------------------------------------------------
@@ -1573,6 +1614,32 @@ mod real {
                 ChildClauses::default(),
                 "an absent directory is a child nobody has set anything for"
             );
+        }
+
+        #[test]
+        fn a_damaged_record_is_copied_aside_and_not_read_as_one() {
+            let base = tmp("set-aside");
+            let c = RealChildClauseStore::with_base(&base);
+            let aa = subj("a");
+            assert!(c.put_child_clause(&aa, 103, 7, r#"{"g":1}"#).unwrap());
+            let file = base.join("children").join(&aa).join("clauses");
+            fs::write(file.join("103.json"), "{\"issued_at\":").unwrap();
+            c.set_aside(&aa, 103).unwrap();
+            assert_eq!(
+                fs::read_to_string(file.join("103.json.damaged")).unwrap(),
+                "{\"issued_at\":"
+            );
+            assert!(!c.put_child_clause(&aa, 103, 6, "{}").unwrap());
+            assert!(c.put_child_clause(&aa, 103, 8, "{}").unwrap());
+            assert_eq!(c.get_child_clause(&aa, 103).unwrap().as_deref(), Some("{}"));
+            assert_eq!(
+                c.clauses_for(&aa).unwrap().clauses,
+                vec![(103, "{}".to_string())],
+                "the copy is not read as a record"
+            );
+            // Nothing there: nothing to do.
+            c.set_aside(&aa, 104).unwrap();
+            let _ = fs::remove_dir_all(&base);
         }
 
         #[test]
