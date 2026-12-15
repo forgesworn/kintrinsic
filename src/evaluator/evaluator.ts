@@ -96,8 +96,10 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
   let initialized = false
   // True once any relay has sent end-of-stored-events or a clause arrived.
   let relayAnswered = false
-  let initTimer: ReturnType<typeof setTimeout> | null = null
-  let initTimerResolve: (() => void) | null = null
+  // Bumped by every init() and shutdown(); retires all earlier work.
+  let generation = 0
+  // Ends the current init's wait early (clears its deadline timer).
+  let cancelInitWait: (() => void) | null = null
   const clauseCache = new Map<string, ClauseRecord>()
   const seenEventIds = new Set<string>()
   const relayHandles: RelayHandle[] = []
@@ -291,9 +293,8 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
   }
 
   async function init(input: ChartedSession): Promise<{ relayConnected: boolean; hasInitialClause: boolean }> {
-    if (initialized) await shutdown()
-    seenEventIds.clear()
-    clauseCache.clear()
+    retireAll()
+    const myGen = generation
 
     if (
       !input ||
@@ -323,6 +324,7 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
     const subPromises = session.charterRelays.map((url) => connectAndSubscribe(url, filter))
 
     const cachedP = loadCachedClauseFromIdb(subjectKey, appPubkey).then((cached) => {
+      if (myGen !== generation) return
       if (cached && cached.payload && validateClausePayload(cached.payload)) {
         // Never let the cache replace a newer clause already received.
         const existing = clauseCache.get(`${subjectKey}:${appPubkey}`)
@@ -339,18 +341,20 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
 
     // Wait for end-of-stored-events from every relay (or its failure), or the
     // cold-start deadline, whichever comes first.
+    let timer: ReturnType<typeof setTimeout> | null = null
     await Promise.race([
-      Promise.all([...subPromises, cachedP]),
+      Promise.all([...subPromises, cachedP.catch(() => { /* cache is best-effort */ })]),
       new Promise<void>((r) => {
-        initTimerResolve = r
-        initTimer = setTimeout(r, coldStartMs)
+        timer = setTimeout(r, coldStartMs)
+        cancelInitWait = () => { if (timer) clearTimeout(timer); r() }
       }),
     ])
-    if (initTimer) clearTimeout(initTimer)
-    initTimer = null
-    initTimerResolve = null
+    if (timer) clearTimeout(timer)
+    if (myGen !== generation) return { relayConnected: false, hasInitialClause: false }
+    cancelInitWait = null
     // Give the message loop a moment to deliver buffered events before reporting.
     await new Promise<void>((r) => setTimeout(r, 0))
+    if (myGen !== generation) return { relayConnected: false, hasInitialClause: false }
 
     initialized = true
     return {
@@ -392,11 +396,12 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
     return { allow: false, reason: result.reason as 'clause_revoked' | 'clause_expired' | 'schedule_locked' }
   }
 
-  async function shutdown(): Promise<void> {
-    if (initTimer) clearTimeout(initTimer)
-    initTimer = null
-    initTimerResolve?.()
-    initTimerResolve = null
+  /** Synchronously retire every earlier init, handle and timer, and reset state. */
+  function retireAll(): void {
+    generation++
+    const cancel = cancelInitWait
+    cancelInitWait = null
+    cancel?.()
     for (const h of relayHandles) {
       h.dead = true
       h.live = false
@@ -412,6 +417,10 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
     relayAnswered = false
     clauseCache.clear()
     seenEventIds.clear()
+  }
+
+  async function shutdown(): Promise<void> {
+    retireAll()
   }
 
   return { init, check, shutdown }

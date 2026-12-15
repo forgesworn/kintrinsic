@@ -519,3 +519,136 @@ describe('createCharterEvaluator.shutdown', () => {
     expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
   })
 })
+
+describe('createCharterEvaluator init generations', () => {
+  const SUPERSEDED = { relayConnected: false, hasInitialClause: false }
+  function mk(coldStartTimeoutMs = 5000) {
+    const app = generateKeypair()
+    const parent = generateKeypair()
+    const subject = generateKeypair().pubkey
+    const ev = createCharterEvaluator({
+      appKeypair: app, dbName: uniqueDbName(), webSocketFactory: factory, coldStartTimeoutMs,
+    })
+    const session = (url: string) => ({
+      charterAuthors: [parent.pubkey], charterRelays: [url],
+      depCanonicalPubkey: null, subjectPubkey: subject,
+    })
+    return { app, parent, subject, ev, session }
+  }
+
+  test('init(A) then init(B): A answering does not satisfy B, A resolves superseded', async () => {
+    const { subject, ev, session } = mk()
+    const pA = ev.init(session('wss://a'))
+    await Promise.resolve()
+    const wsA = FakeWebSocket.byUrl['wss://a']!
+    const pB = ev.init(session('wss://b'))
+    // A is retired promptly, without waiting for its relay.
+    expect(await pA).toEqual(SUPERSEDED)
+    await Promise.resolve()
+    const wsB = FakeWebSocket.byUrl['wss://b']!
+
+    // A's late traffic is ignored.
+    wsA.fireOpen()
+    wsA.deliverEose('whatever')
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
+
+    let done = false
+    void pB.then(() => { done = true })
+    wsB.fireOpen()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(done).toBe(false)
+    expect(ev.check(subject).reason).not.toBe('no_clause')
+
+    wsB.deliverEose(parseReq(wsB.sent[0]!).subId)
+    const r = await pB
+    expect(r.relayConnected).toBe(true)
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_clause' })
+    await ev.shutdown()
+  })
+
+  test('B keeps its own deadline when A is superseded', async () => {
+    const { subject, ev, session } = mk(60)
+    const pA = ev.init(session('wss://a'))
+    await Promise.resolve()
+    const pB = ev.init(session('wss://b'))
+    await Promise.resolve()
+    FakeWebSocket.byUrl['wss://b']!.fireOpen()
+    await pA
+    // B never gets EOSE; its deadline still fires and it reports unavailable.
+    const r = await pB
+    expect(r.relayConnected).toBe(true)
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
+    await ev.shutdown()
+  })
+
+  test('shutdown() during init resolves it superseded and leaves it uninitialised', async () => {
+    const { subject, ev, session } = mk()
+    const p = ev.init(session('wss://a'))
+    await Promise.resolve()
+    FakeWebSocket.byUrl['wss://a']!.fireOpen()
+    await ev.shutdown()
+    expect(await p).toEqual(SUPERSEDED)
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
+  })
+
+  test('shutdown() then init() un-awaited: only the new session counts', async () => {
+    const { subject, ev, session } = mk()
+    const pA = ev.init(session('wss://a'))
+    await Promise.resolve()
+    const wsA = FakeWebSocket.byUrl['wss://a']!
+    wsA.fireOpen()
+    const subA = parseReq(wsA.sent[0]!).subId
+    void ev.shutdown()
+    const pB = ev.init(session('wss://b'))
+    await Promise.resolve()
+    expect(await pA).toEqual(SUPERSEDED)
+    wsA.deliverEose(subA)
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
+
+    const wsB = FakeWebSocket.byUrl['wss://b']!
+    wsB.fireOpen()
+    wsB.deliverEose(parseReq(wsB.sent[0]!).subId)
+    expect((await pB).relayConnected).toBe(true)
+    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_clause' })
+    await ev.shutdown()
+  })
+
+  test('a late cache read from a retired session does not seed the new one', async () => {
+    const { app, parent, subject, ev, session } = mk()
+    const dbName = uniqueDbName()
+    // Seed the cache with a revoked clause via a first evaluator.
+    const seeder = createCharterEvaluator({ appKeypair: app, dbName, webSocketFactory: factory, coldStartTimeoutMs: 5000 })
+    const p0 = seeder.init(session('wss://seed'))
+    await Promise.resolve()
+    const ws0 = FakeWebSocket.byUrl['wss://seed']!
+    ws0.fireOpen()
+    const sub0 = parseReq(ws0.sent[0]!).subId
+    ws0.deliverEvent(sub0, makeClauseEvent({
+      parent, appPubkey: app.pubkey, subjectPubkey: subject,
+      payload: baseSchedulePayload({ revoked: true }),
+    }))
+    ws0.deliverEose(sub0)
+    await p0
+    await new Promise((r) => setTimeout(r, 50))
+    await seeder.shutdown()
+
+    // Same db: init, retire immediately (cache read still in flight), re-init
+    // with a subject that has no cached clause.
+    const ev2 = createCharterEvaluator({ appKeypair: app, dbName, webSocketFactory: factory, coldStartTimeoutMs: 5000 })
+    const pA = ev2.init(session('wss://a'))
+    const other = generateKeypair().pubkey
+    const pB = ev2.init({ ...session('wss://b'), subjectPubkey: other })
+    await pA
+    await Promise.resolve()
+    const wsB = FakeWebSocket.byUrl['wss://b']!
+    wsB.fireOpen()
+    wsB.deliverEose(parseReq(wsB.sent[0]!).subId)
+    await pB
+    await new Promise((r) => setTimeout(r, 50))
+    // Subject-A's revoked clause must not leak into session B.
+    expect(ev2.check(other)).toEqual({ allow: true, reason: 'no_clause' })
+    expect(ev2.check(subject).allow).toBe(true)
+    await ev2.shutdown()
+    void ev
+  })
+})
