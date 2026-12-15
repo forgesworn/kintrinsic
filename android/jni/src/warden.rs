@@ -3695,7 +3695,23 @@ impl Warden {
             if !m.is_empty() {
                 status.active_minutes_today = Some(m.to_b64url());
             }
+            // The pooled budget's union input: the minutes that drained this
+            // device's own budget (learning excluded), omitted while empty.
+            let c = u.chargeable_minutes_today(now as i64);
+            if !c.is_empty() {
+                status.chargeable_minutes_today = Some(c.to_b64url());
+            }
         }
+        // Clauses refused as issued before this pairing, by the broker and by
+        // this warden's own path: a run of them means the clock was wrong
+        // when the device paired.
+        let refused = self
+            .broker
+            .as_ref()
+            .map_or(0, |b| b.pairing_floor_refusals() as usize)
+            .saturating_add(self.floor_refused.len())
+            .min(MAX_PAIRING_FLOOR_REFUSALS);
+        status.pairing_floor_refusals = (refused > 0).then_some(refused as u32);
         // The onboarding echo — only within the post-pairing window.
         if let Some((token, expires)) = &self.pair_token {
             if now < *expires {
@@ -6658,6 +6674,8 @@ mod tests {
         );
         assert!(!w.ingest_clause(&json, paired + 20).accepted);
         assert_eq!(w.floor_refused.len(), 1, "counted once per clause");
+        let status = w.build_status(paired + 20).expect("status");
+        assert_eq!(status.pairing_floor_refusals, Some(1), "STATUS says so");
         let fresh = ClauseBuilder::budget(paired - 3600).build(&guardian);
         let res = w.ingest_clause(&serde_json::to_string(&fresh).unwrap(), paired + 30);
         assert!(res.accepted, "within the grace: {}", res.reason);
@@ -14672,6 +14690,7 @@ mod times_tests {
         );
         let st = w.build_status(end as u64).expect("status");
         assert!(st.active_minutes_today.is_none());
+        assert!(st.chargeable_minutes_today.is_none());
 
         // The same ticks in Free time ARE journalled (the control).
         let (mut w, hex) = warden(
@@ -14683,6 +14702,11 @@ mod times_tests {
             w.tick(Some(&hex), true, t + i * 60, None);
         }
         assert!(!w.usage.as_ref().unwrap().minutes_today(end).is_empty());
+        // STATUS carries the chargeable journal for the pooled budget.
+        let chargeable = w.usage.as_ref().unwrap().chargeable_minutes_today(end);
+        assert!(!chargeable.is_empty());
+        let st = w.build_status(end as u64).expect("status");
+        assert_eq!(st.chargeable_minutes_today, Some(chargeable.to_b64url()));
     }
 
     #[test]
