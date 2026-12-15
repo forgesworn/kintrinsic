@@ -411,9 +411,9 @@ jobs:
         working-directory: linux
         run: rustup show
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: linux
+      # No rust-cache here: this job builds the root binary that is attested
+      # and shipped, and a shared actions cache is writable by any workflow run
+      # in the repo.
 
       - name: Build the .deb
         id: build
