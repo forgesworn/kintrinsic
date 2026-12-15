@@ -37,8 +37,10 @@ tag pushed  ──▶  CI builds + signs  ──▶  DRAFT GitHub Release
 
 Bump the version in the source of truth for that artifact
 (`android/app/build.gradle.kts` `versionName`, `android/carrier/build.gradle.kts`
-`versionName`, or `linux/Cargo.toml` `version`), then push a tag whose
-version matches exactly:
+`versionName`, or `linux/Cargo.toml` `version`). After a Linux bump, run
+`cargo update --workspace` in both `linux/` and `apps/charter-tray-xapp/` and
+commit the lockfiles: release builds use `--locked` and stop on a stale one.
+Then push a tag whose version matches exactly:
 
 ```
 git tag ward-v0.6.13        # android/app
