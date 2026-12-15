@@ -57,6 +57,21 @@ pub struct PendingInstall {
     /// non-identifying — it goes out on STATUS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// A url install the platform refused for good: kept, so the standing
+    /// update clause does not park it afresh and download it again every
+    /// round, and reported on STATUS. Retried only after [`Self::retry_at`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+    /// Not drained before this (unix secs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+}
+
+impl PendingInstall {
+    /// Whether it is due an attempt at `now`.
+    pub fn due(&self, now: u64) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
 }
 
 /// Directives older than this are swept — a week-stale approval to install an
@@ -124,7 +139,11 @@ impl InstallQueue {
                 continue;
             };
             match serde_json::from_str::<PendingInstall>(&text) {
-                Ok(item) if now.saturating_sub(item.at) <= MAX_AGE_SECS => out.push(item),
+                // A url install lives as long as the clause that names it
+                // (`check_self_update` drops it); a staged one for a week.
+                Ok(item) if item.source == "url" || now.saturating_sub(item.at) <= MAX_AGE_SECS => {
+                    out.push(item)
+                }
                 _ => {
                     let _ = std::fs::remove_file(&path);
                 }
@@ -147,6 +166,16 @@ impl InstallQueue {
     pub fn remove(&self, req_id: &str) {
         if let Some(p) = self.path(req_id) {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Drop every directive (a release: they were approved by the guardian
+    /// whose authority has just ended).
+    pub fn clear(&self) {
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
 
@@ -217,6 +246,8 @@ impl Enactor for InstallApkEnactor {
             at: (self.now)(),
             attempts: 0,
             last_error: None,
+            terminal: false,
+            retry_at: None,
         });
         Ok(EnactOutcome {
             detail: Some("queued for install".into()),
@@ -247,6 +278,8 @@ mod tests {
             at,
             attempts: 0,
             last_error: None,
+            terminal: false,
+            retry_at: None,
         }
     }
 

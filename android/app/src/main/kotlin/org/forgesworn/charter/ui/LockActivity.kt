@@ -19,6 +19,7 @@ import android.widget.TextView
 import org.forgesworn.charter.native.CharterCore
 import org.forgesworn.charter.native.wardMessageOr
 import org.forgesworn.charter.service.ActivityLockController
+import org.forgesworn.charter.service.usageAccessHeldNow
 
 /**
  * The undismissable lock surface (port-spec §3.6). Pinned via LockTask so the
@@ -54,6 +55,10 @@ class LockActivity : Activity() {
 
     /** One-shot per lock: latched once the ward has asked on THIS lock spell. */
     private var asked = false
+    /** The ward opened the usage-access setting from the shade this spell. */
+    private var usageAccessPressed = false
+    /** The usage-access row's line, to report what the press did on return. */
+    private var usageAccessStatus: TextView? = null
     private var askReqId: String? = null
     /** The type the ward picked for the ask (§Times); null = the default. */
     private var askTimeId: String? = null
@@ -186,6 +191,11 @@ class LockActivity : Activity() {
      *  edge into unlocked, however the phone was unlocked. */
     @Volatile private var userWasUnlocked: Boolean? = null
 
+    /** The lifeline the current render was built from: [callPoll] repaints the
+     *  shade when the core's differs, so a number, the emergency button or the
+     *  emergency unlock the guardian changes reaches a shade already up. */
+    @Volatile private var renderedLifeline: CharterCore.LifelineView? = null
+
     /** The Wi-Fi and Bluetooth row of the current render, kept so [callPoll] can
      *  hide it the moment the while-locked restrictions stop being in force. */
     private var connectionsRow: android.view.View? = null
@@ -250,8 +260,11 @@ class LockActivity : Activity() {
             }.getOrDefault(true)
             val repaint = userWasUnlocked == false && userUnlocked
             userWasUnlocked = userUnlocked
-            if (repaint) {
-                Log.i(TAG, "storage unlocked: repainting the shade")
+            // The lifeline, every pass: a repaint rebuilds the call buttons and
+            // calls off a countdown whose number has changed or gone.
+            val lifelineChanged = lifelineRepaintWanted(renderedLifeline, CharterCore.lifelineViewOrNull())
+            if (repaint || lifelineChanged) {
+                Log.i(TAG, if (repaint) "storage unlocked: repainting the shade" else "lifeline changed: repainting the shade")
                 runOnUiThread { if (!isDestroyed && !isFinishing) render() }
             }
             runOnUiThread {
@@ -339,6 +352,11 @@ class LockActivity : Activity() {
     override fun onResume() {
         super.onResume()
         shadeResumed = true
+        // Back from the usage-access setting with the lock still up: say
+        // whether it took, rather than leave the ward guessing.
+        if (usageAccessPressed && intent?.getStringExtra("reason") == CharterCore.USAGE_ACCESS_REASON) {
+            usageAccessStatus?.text = usageAccessAfterPress(usageAccessHeldNow(this))
+        }
         // A call route waiting for the shade to be clear (see CallSequencer).
         // The focus usually follows, through onWindowFocusChanged.
         callSequencer?.onClear()
@@ -354,11 +372,10 @@ class LockActivity : Activity() {
         askWorker.post {
             val tl = runCatching { CharterCore.timeLeft(null, System.currentTimeMillis() / 1000) }
                 .getOrNull()
-            // A lock standing in for a failed app gate is not the core's lock,
-            // so the core's "unlocked" does not dismiss it; the warden's
-            // HideLock does, once the app gate recovers.
-            val standIn = intent?.getStringExtra("reason") ==
-                org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON
+            // A lock standing in for a failed app gate or a blind meter is not
+            // the core's schedule lock, so the core's "unlocked" does not
+            // dismiss it; the warden's HideLock does, once it recovers.
+            val standIn = standInReason(intent?.getStringExtra("reason"))
             runOnUiThread {
                 if (!standIn && tl != null && tl.known && !tl.locked) {
                     runCatching { stopLockTask() }
@@ -626,16 +643,12 @@ class LockActivity : Activity() {
      * digit string for this on the wire and never keep a country table.
      * `null` when the platform won't tell us (no permission / no telephony).
      */
-    private fun emergencyNumber(): String? = runCatching {
-        val tm = getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            tm.emergencyNumberList.values.flatten()
-                .firstOrNull { it.number.isNotEmpty() }
-                ?.number
-        } else {
-            null
-        }
-    }.getOrNull()
+    private fun emergencyNumber(): String = LifelineOffer.emergencyNumberOf(
+        runCatching {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
+            tm.emergencyNumberList.values.flatten().map { it.number }
+        }.getOrDefault(emptyList()),
+    )
 
     /**
      * The emergency dialler action (Intent.ACTION_DIAL_EMERGENCY, not in the
@@ -909,15 +922,18 @@ class LockActivity : Activity() {
         // The lock copy + pairing flag come from the Rust core (JNI); read them
         // on the worker — never the main thread (port-spec §2.3/§3.2) — then
         // build the views back on the UI thread.
-        val standIn = intent?.getStringExtra("reason") ==
-            org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON
+        val reason = intent?.getStringExtra("reason")
+        val standIn = standInReason(reason)
+        val usageAccess = reason == CharterCore.USAGE_ACCESS_REASON
+        val ledger = reason == CharterCore.LEDGER_UNREADABLE_REASON
         askWorker.post {
             val info = runCatching { CharterCore.lockInfo(null, System.currentTimeMillis() / 1000) }
                 .getOrNull()
-                .let { shadeInfo(it, standIn) }
+                .let { shadeInfo(it, standIn, usageAccess, ledger) }
             val paired = runCatching { CharterCore.pairingState().paired }.getOrDefault(false)
             val lifeline = runCatching { CharterCore.lifelineView() }
                 .getOrDefault(CharterCore.LifelineView())
+            renderedLifeline = lifeline
             val emergency = if (lifeline.emergencyServices) emergencyNumber() else null
             // Re-read this spell's ask from the core, so a rebuilt view tree
             // shows the real answer instead of a remembered "Asked!".
@@ -1053,6 +1069,31 @@ class LockActivity : Activity() {
      * over the SAME warden state `applyDecision` reads — the same seam
      * `CharterCore.alwaysAvailable` above already uses.
      */
+    /** The way out of the usage-access lock: the setting itself, behind the
+     *  phone's own lock if it has one. The lock lifts on the next tick that
+     *  finds access back. */
+    private fun paintUsageAccessRow(root: LinearLayout) {
+        val page = Connections.systemPage(this, Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        val status = text("", CharterTheme.FS_SMALL, CharterTheme.INK_TEXT_2, 6)
+        usageAccessStatus = status
+        if (page == null) {
+            status.text = USAGE_ACCESS_NO_PAGE
+        } else {
+            root.addView(
+                CharterTheme.secondaryButton(this, "Turn usage access on", onInk = true).apply {
+                    setOnClickListener {
+                        openBehindLock("usage access settings", Intent(page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) { ok ->
+                            usageAccessPressed = ok
+                            status.text = if (ok) "" else "Couldn’t open the setting — tell your guardian."
+                        }
+                    }
+                },
+            )
+        }
+        if (usageAccessPressed) status.text = usageAccessAfterPress(usageAccessHeldNow(this))
+        root.addView(status)
+    }
+
     private fun paintOpenRow(root: LinearLayout, info: CharterCore.LockInfo?) {
         val open = runCatching {
             val now = System.currentTimeMillis() / 1000
@@ -1260,6 +1301,7 @@ class LockActivity : Activity() {
         if (!info?.usedLine.isNullOrEmpty()) {
             root.addView(text(info!!.usedLine, CharterTheme.FS_SMALL, CharterTheme.INK_TEXT_2, 20))
         }
+        if (intent?.getStringExtra("reason") == CharterCore.USAGE_ACCESS_REASON) paintUsageAccessRow(root)
         // The guardian reset this phone's screen lock: the child sees why their
         // old PIN is refused, here as on the lock screen's notification.
         screenLockLine = text("", CharterTheme.FS_SMALL, CharterTheme.WARN_ON_INK, 20).also {
@@ -1595,6 +1637,8 @@ class LockActivity : Activity() {
         if (bg != null) {
             val bgStatus = text("", 14f, CharterTheme.INK_TEXT_2, 8)
             breakGlassStatusView = bgStatus
+            // Only numbers actually drawn above may be pointed to.
+            val numbersAbove = offer.showCallButtons && lifeline.isNotEmpty()
             root.addView(CharterTheme.secondaryButton(this, "", onInk = true).apply {
                 val mins = bg.durationMinutes
                 val fullScope = bg.scope == "full"
@@ -1611,23 +1655,9 @@ class LockActivity : Activity() {
                             v.performHapticFeedback(
                                 android.view.HapticFeedbackConstants.VIRTUAL_KEY,
                             )
-                            // Say plainly what the hold does.
-                            //
-                            // Only `full` actually opens the phone (the warden
-                            // lifts the lock on SCOPE_FULL alone), so that text
-                            // says only that. Under `calls` the shade stays and
-                            // telling the guardian is what the button does, so
-                            // the promise has to be the one the device can
-                            // keep: calling for help, not an unlock. That text
-                            // names it as the action, not as a warning.
-                            bgStatus.text = if (fullScope) {
-                                "Keep holding: this opens your whole phone for " +
-                                    "$mins minutes."
-                            } else {
-                                "Keep holding: this tells your guardian you need them " +
-                                    "now. The phone stays locked — the numbers above " +
-                                    "still call, as they always do."
-                            }
+                            // Say plainly what the hold does (see
+                            // breakGlassHoldLine).
+                            bgStatus.text = breakGlassHoldLine(fullScope, mins, numbersAbove)
                             val r = Runnable {
                                 v.performHapticFeedback(
                                     android.view.HapticFeedbackConstants.LONG_PRESS,
@@ -1658,7 +1688,8 @@ class LockActivity : Activity() {
                                     }
                                     ui.post {
                                         if (isDestroyed) return@post
-                                        (breakGlassStatusView ?: bgStatus).text = breakGlassLine(res)
+                                        (breakGlassStatusView ?: bgStatus).text =
+                                            breakGlassLine(res, numbersAbove)
                                         if (res != null && res.allowed && res.scope == "full") {
                                             runCatching { stopLockTask() }
                                             finish()
@@ -1729,28 +1760,58 @@ class LockActivity : Activity() {
 }
 
 /**
+ * Whether the shade must repaint for its lifeline: the core's ([current], null
+ * when it could not be read) differs from the one the shade was built from
+ * ([rendered], null before the first render). A failed read never repaints.
+ */
+internal fun lifelineRepaintWanted(
+    rendered: CharterCore.LifelineView?,
+    current: CharterCore.LifelineView?,
+): Boolean = rendered != null && current != null && rendered != current
+
+/**
  * What the break-glass line says once the core has answered ([res] null: the
- * call threw).
+ * call threw). [numbersAbove]: the shade drew lifeline numbers above it.
  *
  * - The full scope unlocks the phone: "Unlocked.".
  * - The calls scope changes nothing about enforcement, so it is NOT
  *   "Unlocked": telling a child otherwise while the shade sits in front of
- *   them is the silent lie this whole screen exists to avoid. It is the one
- *   place the ward is told about the guardian, so it says the guardian has
- *   been told only when the core journaled the press for them.
+ *   them is the silent lie this whole screen exists to avoid. Journaled means
+ *   saved on this phone, not delivered: the alert goes out when the phone is
+ *   online, and nothing here can know the guardian has seen it. So it never
+ *   says the guardian has been told, only that the alert is saved and will be
+ *   sent, or that it could not be saved.
+ * - It points to the numbers above only when there are some.
  * - Only the core's "not-enabled" means the family switched it off. Any other
  *   refusal, an error, an empty answer or one that would not parse is a fault
  *   the ward can retry, never "switched off".
  */
-internal fun breakGlassLine(res: CharterCore.BreakGlassResult?): String = when {
-    res == null -> BREAK_GLASS_TRY_AGAIN
-    res.allowed && res.scope == "full" -> "Unlocked."
-    res.allowed && res.journaled ->
-        "Your guardian has been told you need them. You can call the numbers above now."
-    res.allowed ->
-        "Your guardian may not have been told you need them. You can call the numbers above now."
-    res.reason == "not-enabled" -> "Emergency unlock isn't switched on for this phone."
-    else -> BREAK_GLASS_TRY_AGAIN
+internal fun breakGlassLine(res: CharterCore.BreakGlassResult?, numbersAbove: Boolean): String {
+    val call = if (numbersAbove) " You can call the numbers above now." else ""
+    return when {
+        res == null -> BREAK_GLASS_TRY_AGAIN
+        res.allowed && res.scope == "full" -> "Unlocked."
+        res.allowed && res.journaled ->
+            "Your alert is saved. It will be sent to your guardian when this phone is online.$call"
+        res.allowed ->
+            "Your alert couldn't be saved, so your guardian may not get it.$call"
+        res.reason == "not-enabled" -> "Emergency unlock isn't switched on for this phone."
+        else -> BREAK_GLASS_TRY_AGAIN
+    }
+}
+
+/**
+ * What the emergency unlock says while it is held. Only the full scope opens
+ * the phone (the warden lifts the lock on it alone). Under the calls scope the
+ * hold sends the guardian an alert and the shade stays, so that is the promise,
+ * and the numbers above are pointed to only when there are some.
+ */
+internal fun breakGlassHoldLine(fullScope: Boolean, mins: Int, numbersAbove: Boolean): String = when {
+    fullScope -> "Keep holding: this opens your whole phone for $mins minutes."
+    numbersAbove ->
+        "Keep holding: this sends your guardian an alert that you need them. The phone " +
+            "stays locked — the numbers above still call, as they always do."
+    else -> "Keep holding: this sends your guardian an alert that you need them. The phone stays locked."
 }
 
 internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. Try again."
@@ -1769,9 +1830,48 @@ internal const val BREAK_GLASS_TRY_AGAIN = "Couldn't use the emergency unlock. T
  *  that lock is up: with none, or once unlocked, there is nothing to enter. */
 internal fun unlockOffered(secure: Boolean, keyguardLocked: Boolean): Boolean = secure && keyguardLocked
 
-internal fun shadeInfo(info: CharterCore.LockInfo?, standIn: Boolean): CharterCore.LockInfo? {
+internal const val USAGE_ACCESS_NO_PAGE =
+    "This phone has no usage access page to open. Ask your guardian to turn it back on for Kintrinsic. " +
+        "The emergency unlock and emergency calls still work."
+
+/** What the usage-access row says once the ward is back from the setting. */
+internal fun usageAccessAfterPress(held: Boolean): String = if (held) {
+    "Usage access is back on. This lifts in a moment."
+} else {
+    "Usage access is still off. If it won’t switch on, tell your guardian. " +
+        "The emergency unlock and emergency calls still work."
+}
+
+/** A lock the warden puts up in place of something that failed, not the core's
+ *  own: a failing app gate, usage access switched off on a metered ward, or a
+ *  usage ledger that will not read. */
+internal fun standInReason(reason: String?): Boolean =
+    reason == org.forgesworn.charter.service.DegradedAppGate.DEGRADED_REASON ||
+        reason == CharterCore.USAGE_ACCESS_REASON ||
+        reason == CharterCore.LEDGER_UNREADABLE_REASON
+
+internal fun shadeInfo(
+    info: CharterCore.LockInfo?,
+    standIn: Boolean,
+    usageAccess: Boolean = false,
+    ledger: Boolean = false,
+): CharterCore.LockInfo? {
     if (info == null || info.locked) return info
-    return if (standIn) {
+    return if (usageAccess) {
+        info.copy(
+            locked = true,
+            title = "Locked for now",
+            comeBack = "Usage access is off, so this phone can't count screen time. Turn it back on to carry on.",
+            dormant = false,
+        )
+    } else if (ledger) {
+        info.copy(
+            locked = true,
+            title = "Locked for now",
+            comeBack = "This phone can't read its screen-time record at the moment. It opens again as soon as it can.",
+            dormant = false,
+        )
+    } else if (standIn) {
         info.copy(
             locked = true,
             title = "Locked for now",

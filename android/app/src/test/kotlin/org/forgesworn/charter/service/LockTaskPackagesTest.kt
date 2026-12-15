@@ -64,4 +64,17 @@ class LockTaskPackagesTest {
         val b = lockTaskAllowlist("self", listOf("d"), setOf("com.a", "com.b"))
         assertEquals(a, b)
     }
+
+    @Test
+    fun `the usage-access page joins only when it is given`() {
+        val out = lockTaskAllowlist(
+            "org.forgesworn.charter",
+            emptyList(),
+            emptySet(),
+            listOf("com.android.settings"),
+            listOf("com.oem.settings"),
+        )
+        assertTrue("com.oem.settings" in out)
+        assertTrue("com.oem.settings" !in lockTaskAllowlist("org.forgesworn.charter", emptyList(), emptySet()))
+    }
 }

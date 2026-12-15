@@ -123,6 +123,11 @@ pub struct ChildDecision {
     pub active_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_label: Option<String>,
+    /// The clause store or a ledger could not be read this tick, so the
+    /// decision only holds what stood: `configured` may be the latch's guess,
+    /// and Kotlin must never clear the baseline on it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// The `charterTimeLeft` view. Unknown is LOCKED, never unlimited (I10).

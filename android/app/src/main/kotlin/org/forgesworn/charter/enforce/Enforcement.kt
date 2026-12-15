@@ -47,6 +47,14 @@ interface AppGateOps {
     ): List<String>
     fun isSuspended(pkg: String): Boolean
 
+    /** Apps a guardian rule names that the last [reconcile] could not suspend
+     *  (a third-party Home with no system launcher to stand in), for STATUS. */
+    fun unenforceableApps(): Set<String> = emptySet()
+
+    /** Take down our Home pin, if any, for a release whatever the mode: the
+     *  app it stood in for is unsuspended first. Never throws. */
+    fun releaseHome() {}
+
     /**
      * Level-triggered "remove from device" (2026-08-27). [desired] is the set
      * that must be HIDDEN right now — gone from the launcher, the drawer and
@@ -172,7 +180,8 @@ fun lockTaskAllowlist(
     dialers: List<String>,
     alwaysAvailable: Set<String>,
     connections: List<String> = emptyList(),
-): List<String> = (listOf(self) + dialers + connections + alwaysAvailable.sorted()).distinct()
+    usageAccessPage: List<String> = emptyList(),
+): List<String> = (listOf(self) + dialers + connections + usageAccessPage + alwaysAvailable.sorted()).distinct()
 
 /**
  * The device owner's LockTask features with [DevicePolicyManager.LOCK_TASK_FEATURE_KEYGUARD]
@@ -233,9 +242,16 @@ internal val LOCKED_RESTRICTIONS = listOf(
     UserManager.DISALLOW_CONFIG_DEFAULT_APPS,
 )
 
-/** Every locked restriction at [locked]: on while locked, off otherwise. */
-internal fun lockedRestrictionTargets(locked: Boolean): List<Pair<String, Boolean>> =
-    LOCKED_RESTRICTIONS.map { it to locked }
+/** Every locked restriction at [locked]: on while locked, off otherwise. The
+ *  usage-access lock ([usageAccessLock]) leaves DISALLOW_APPS_CONTROL off, so
+ *  the setting it sends the ward to can be switched back on. */
+internal fun lockedRestrictionTargets(
+    locked: Boolean,
+    usageAccessLock: Boolean = false,
+): List<Pair<String, Boolean>> =
+    LOCKED_RESTRICTIONS.map {
+        it to (locked && !(usageAccessLock && it == UserManager.DISALLOW_APPS_CONTROL))
+    }
 
 /**
  * Whether the platform really has every locked restriction in force, which is
@@ -360,7 +376,18 @@ interface RestrictionOps {
      * implementation for why one of them is not enough.
      */
     fun setInstallLock(locked: Boolean)
-    fun clearBaseline()
+
+    /**
+     * Clear every Kintrinsic restriction ([RESTRICTIONS_CLEARED_ON_RELEASE])
+     * against the platform's REAL state, not a remembered flag: Device Owner
+     * policy outlives the process, so a release that the process died in the
+     * middle of must still be cleaned up by the next one. Each key is cleared
+     * on its own, only where it is set (all of them when the state will not
+     * read); the report's `failed` is what the platform refused, to retry.
+     * With [keepInstallLock] the install-lock keys are left as they are: the
+     * tick has already set them, and a paired phone keeps them.
+     */
+    fun clearBaseline(keepInstallLock: Boolean = false): PostureReport
     fun isRestrictionActive(key: String): Boolean
 
     /**
@@ -392,7 +419,7 @@ interface RestrictionOps {
      * Level-triggered [LOCKED_RESTRICTIONS]: on while the ward is locked in
      * Enforce, off otherwise. The report names any key the platform refused.
      */
-    fun applyLockedRestrictions(locked: Boolean): PostureReport
+    fun applyLockedRestrictions(locked: Boolean, usageAccessLock: Boolean = false): PostureReport
 }
 
 /**
@@ -445,7 +472,131 @@ internal fun tetherTargets(mode: String): List<Pair<String, Boolean>> = when (mo
 interface UsageSource {
     fun foregroundPackage(): String?
     fun screenInteractive(): Boolean
+
+    /** Every package with a visible activity, the foreground one included:
+     *  picture-in-picture and split screen show more than one. Read after
+     *  [foregroundPackage], from the same events. */
+    fun visiblePackages(): List<String> = emptyList()
+
+    /** Forget the visible set; the next read rebuilds it from a long look
+     *  back, so an app already open is still seen. */
+    fun resetVisible() {}
 }
+
+/**
+ * Which activities are visible, from the platform's usage events: resumed, or
+ * paused but not yet stopped (a picture-in-picture window is paused and still
+ * showing). Fed incrementally, so an activity resumed long before the last
+ * query is still known. Not thread-safe: one reader.
+ */
+internal class VisibleActivities {
+    private val state = LinkedHashMap<String, Pair<String, Int>>()
+
+    /** One event, in order: [type] is a `UsageEvents.Event` type. */
+    fun feed(type: Int, pkg: String, cls: String?) {
+        val key = "$pkg/${cls.orEmpty()}"
+        when (type) {
+            android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED,
+            android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED,
+            -> {
+                state.remove(key)
+                state[key] = pkg to type
+            }
+            android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED,
+            ACTIVITY_DESTROYED,
+            -> state.remove(key)
+            // Nothing outlives a restart of the phone.
+            android.app.usage.UsageEvents.Event.DEVICE_SHUTDOWN,
+            android.app.usage.UsageEvents.Event.DEVICE_STARTUP,
+            -> state.clear()
+        }
+    }
+
+    fun clear() = state.clear()
+
+    /** The visible packages, the latest resumed first. */
+    fun packages(): List<String> =
+        state.values.reversed().sortedByDescending { it.second == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED }
+            .map { it.first }.distinct()
+
+    private companion object {
+        /** `UsageEvents.Event.ACTIVITY_DESTROYED`, a system-API constant. */
+        const val ACTIVITY_DESTROYED = 24
+    }
+}
+
+/**
+ * Feeds [VisibleActivities] from repeated usage-event queries. The platform
+ * stores an event after stamping it, so one stamped just before a query can
+ * land after it: each read goes back [OVERLAP_MS] over the last, and an event
+ * already fed (same stamp, type, package and class) is not fed twice. Not
+ * thread-safe: one reader.
+ */
+internal class VisibleUsageReader {
+    data class Row(val timeStamp: Long, val type: Int, val pkg: String, val cls: String?)
+
+    private val visible = VisibleActivities()
+
+    /** Where the last read ended (ms); 0 before the first, or after a reset. */
+    private var queriedTo = 0L
+
+    /** Rows fed whose stamp the next read may cover again. */
+    private val seen = HashSet<Row>()
+
+    /**
+     * Read the events up to [now] through [query] (from, to) and feed the new
+     * ones. Returns the latest package resumed in the last [LOOKBACK_MS], if
+     * any. A query that throws resets the set and rethrows.
+     */
+    fun read(now: Long, query: (Long, Long) -> List<Row>): String? {
+        val from = if (queriedTo == 0L) now - VISIBLE_LOOKBACK_MS else minOf(queriedTo - OVERLAP_MS, now - LOOKBACK_MS)
+        val rows = try {
+            query(from, now)
+        } catch (t: Throwable) {
+            reset()
+            throw t
+        }
+        var latest: String? = null
+        for (r in rows) {
+            if (seen.add(r)) visible.feed(r.type, r.pkg, r.cls)
+            if (r.type == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED && r.timeStamp >= now - LOOKBACK_MS) {
+                latest = r.pkg
+            }
+        }
+        seen.removeAll { it.timeStamp < now - OVERLAP_MS }
+        queriedTo = now
+        return latest
+    }
+
+    fun packages(): List<String> = visible.packages()
+
+    fun reset() {
+        visible.clear()
+        seen.clear()
+        queriedTo = 0L
+    }
+
+    companion object {
+        /** How far back the latest resume is looked for. */
+        const val LOOKBACK_MS = 10_000L
+
+        /** How far each read goes back over the last. */
+        const val OVERLAP_MS = 10_000L
+
+        /** The first look back for visible activities, and after a reset. */
+        const val VISIBLE_LOOKBACK_MS = 6 * 60 * 60_000L
+    }
+}
+
+/**
+ * Whether the visible set should be dropped and rebuilt this tick: on the way
+ * into usage access or the screen being off, and on the way back out, so an
+ * app opened while it was off (picture-in-picture, split screen) is seen from
+ * the long look back. [wasOk] is whether both were on at the last tick; a
+ * tick that stays on, or stays off, keeps the set.
+ */
+internal fun visibleResetWanted(usageAccess: Boolean, screenOn: Boolean, wasOk: Boolean): Boolean =
+    (usageAccess && screenOn) != wasOk
 
 /**
  * The packages Kintrinsic must NEVER suspend — suspending them would break the
@@ -453,27 +604,67 @@ interface UsageSource {
  */
 fun denyListPackages(context: Context): Set<String> {
     val pm = context.packageManager
-    val deny = mutableSetOf(
-        context.packageName, // never suspend ourselves / the lock UI
-        "com.android.settings",
-        "com.android.systemui",
-        "com.android.phone",
-        "com.android.dialer",
-        "com.android.emergency",
-        "com.android.inputmethod.latin",
-    )
-    // The current default launcher + IME are load-bearing; add them dynamically.
-    resolveDefaultLauncher(pm)?.let { deny.add(it) }
-    return deny
+    // The current default launcher and every system one are load-bearing:
+    // never hidden, whatever the clause says.
+    return baseDenyList(context) + listOfNotNull(resolveDefaultLauncher(pm)) +
+        homeLaunchers(pm).filter { it.system }.map { it.pkg }
 }
 
+/** The fixed part of [denyListPackages]: Kintrinsic, the phone stack, the
+ *  settings app and the keyboard. Home is decided per tick ([homePlan]). */
+internal fun baseDenyList(context: Context): Set<String> = setOf(
+    context.packageName, // never suspend ourselves / the lock UI
+    "com.android.settings",
+    "com.android.systemui",
+    "com.android.phone",
+    "com.android.dialer",
+    "com.android.emergency",
+    "com.android.inputmethod.latin",
+)
+
+/** The package Home resolves to now, or null when none is chosen (the
+ *  platform's chooser answers as `android`). */
 private fun resolveDefaultLauncher(pm: PackageManager): String? {
     val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
         addCategory(android.content.Intent.CATEGORY_HOME)
     }
     return pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        ?.activityInfo?.packageName
+        ?.activityInfo?.packageName?.takeIf { it != "android" }
 }
+
+/** One installed, enabled Home activity. */
+internal data class HomeLauncher(
+    val pkg: String,
+    val activity: String,
+    val system: Boolean,
+    val suspended: Boolean,
+)
+
+/**
+ * Every installed, enabled Home activity, highest priority first. Settings'
+ * boot-time FallbackHome and the platform's chooser are not launchers.
+ */
+private fun homeLaunchers(pm: PackageManager): List<HomeLauncher> {
+    val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_HOME)
+    }
+    return runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+        .sortedByDescending { it.priority }
+        .mapNotNull { ri ->
+            val ai = ri.activityInfo ?: return@mapNotNull null
+            val app = ai.applicationInfo ?: return@mapNotNull null
+            if (ai.packageName in NOT_LAUNCHERS || !app.enabled || !ai.enabled) return@mapNotNull null
+            val flags = app.flags
+            HomeLauncher(
+                pkg = ai.packageName,
+                activity = ai.name,
+                system = flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0,
+                suspended = flags and android.content.pm.ApplicationInfo.FLAG_SUSPENDED != 0,
+            )
+        }
+}
+
+private val NOT_LAUNCHERS = setOf("android", "com.android.settings")
 
 /** Enumerate launchable packages in this user (live, never a stale list, I23). */
 fun launchablePackages(context: Context): List<String> = launchableSuspension(context).keys.toList()
@@ -630,7 +821,8 @@ fun hiddenAppsPairs(context: Context, hidden: Set<String>): List<Pair<String, St
  */
 fun launchableAppsPairs(context: Context): List<Pair<String, String>> {
     val pm = context.packageManager
-    val deny = denyListPackages(context)
+    // A third-party Home is listed, so a guardian can name it ([homePlan]).
+    val deny = baseDenyList(context) + homeLaunchers(pm).filter { it.system }.map { it.pkg }
     val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
         addCategory(android.content.Intent.CATEGORY_LAUNCHER)
     }
@@ -756,6 +948,17 @@ class DpmAppGateOps(
      *  launcher queries, so this memory is the only route home. */
     private val hiddenStore = HiddenAppsStore(context)
 
+    /** The system launcher we pinned as Home, if any. */
+    private val homePins = HomePinStore(context)
+
+    @Volatile private var unenforceable: Set<String> = emptySet()
+
+    /** Whether a recorded pin has been set in this process. The platform
+     *  cannot be asked, so the first pass after a start sets it again. */
+    private var pinSetThisProcess = false
+
+    override fun unenforceableApps(): Set<String> = unenforceable
+
     override fun reconcile(
         locked: Boolean,
         appPolicy: org.forgesworn.charter.native.CharterCore.AppPolicy?,
@@ -765,37 +968,146 @@ class DpmAppGateOps(
         alwaysAvailable: Set<String>,
         suspendOnly: Boolean,
     ): List<String> {
-        val deny = denyListPackages(context)
-        val suspendedNow = launchableSuspension(context)
-        val launchable = suspendedNow.keys.filter { it !in deny }
-        if (launchable.isEmpty()) return emptyList()
-        // The set to suspend: the UNION of the whole-device lock, the standing
-        // per-app policy (blocklist ⇒ its blocked apps; allowlist ⇒ everything
-        // outside allowed), the schedule-driven per-app rule suspensions, and
-        // the named-times bucket suspensions — so the sources never fight (a
-        // package blocked by ANY stays suspended).
-        val suspendSet: Set<String> = appSuspendSet(
-            launchable,
-            locked,
-            appPolicy,
-            ruleSuspensions,
-            listeningExempt,
-            bucketSuspensions,
-            alwaysAvailable,
+        // Whose Home pin stands must be known before anything moves: a record
+        // that will not read changes nothing this tick, and is tried again.
+        val pinned = homePins.read().getOrElse {
+            Log.w(TAG, "the Home pin record will not read; changing nothing this tick (${it.javaClass.simpleName})")
+            return emptyList()
+        }
+        val pm = context.packageManager
+        val base = baseDenyList(context)
+        val suspendedNow = LinkedHashMap(launchableSuspension(context))
+        // Every Home app is in play, launchable or not: a third-party one a
+        // rule names is suspended like any app (see [homePlan]).
+        val homes = homeLaunchers(pm)
+        for (h in homes) if (!h.system) suspendedNow[h.pkg] = (suspendedNow[h.pkg] ?: false) || h.suspended
+        val considered = suspendedNow.keys.filter { it !in base }
+        val thirdHomes = homes.filter { !it.system }.map { it.pkg }.toSet()
+        val namedSet = appSuspendSet(considered, false, appPolicy, ruleSuspensions, emptySet(), bucketSuspensions)
+        val currentHome = resolveDefaultLauncher(pm)
+        var plan = homePlan(
+            currentHome = currentHome,
+            systemLaunchers = homes.filter { it.system }.map { it.pkg }.distinct(),
+            pinned = pinned,
+            named = { it in namedSet },
+            installed = { it in thirdHomes },
+            degraded = suspendOnly,
         )
-        // Only what is not suspended already: see [suspendWrites].
-        val toSuspend = suspendWrites(launchable, suspendSet) { suspendedNow[it] == true }.toTypedArray()
-        // Degraded (F1): never lift a suspension on a tick that could not read
-        // every per-app input — the previous state is the stricter answer.
-        val toUnsuspend =
-            if (suspendOnly) emptyArray() else launchable.filter { it !in suspendSet }.toTypedArray()
-        // setPackagesSuspended returns the packages it FAILED to change — treat
-        // as "does not exist / retry next tick", log every one, never swallow.
         val failed = mutableListOf<String>()
-        if (toSuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toSuspend, true)
-        if (toUnsuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toUnsuspend, false)
+        // A Home that is exempt, or will stand in, must not stay suspended
+        // (the exempt set is left out of the reconcile below).
+        fun unsuspendExempt() {
+            val stuck = homes.filter { it.suspended && it.pkg in plan.exempt && it.pkg !in failed }
+                .map { it.pkg }.distinct()
+            if (stuck.isEmpty()) return
+            failed += runCatching { dpm.setPackagesSuspended(admin, stuck.toTypedArray(), false).toList() }
+                .getOrDefault(stuck)
+        }
+        unsuspendExempt()
+        // The pin goes up BEFORE the third-party Home is suspended, so the
+        // phone is never left without one, and is recorded before it is set,
+        // so a pin of ours is never one nothing knows to clear. If it cannot
+        // be set, that Home is not suspended and STATUS says so.
+        var recorded = pinned
+        val want = plan.pin
+        if (want != null && homePinDue(want, pinned, currentHome, pinSetThisProcess)) {
+            val target = homes.firstOrNull { it.system && it.pkg == want.system }
+            val (record, ok) = if (target == null || want.system in failed) {
+                pinned to false
+            } else {
+                setHomePin(want, pinned, pinOps(target))
+            }
+            recorded = record
+            if (ok) {
+                if (!pinSetThisProcess || want != pinned) Log.i(TAG, "pinned ${want.system} as Home in place of ${want.forPkg}")
+                pinSetThisProcess = true
+            } else {
+                if (want.forPkg !in unenforceable) {
+                    Log.w(TAG, "could not pin ${want.system} as Home; leaving ${want.forPkg} unsuspended")
+                }
+                plan = HomePlan(plan.exempt + want.forPkg, null, want.forPkg)
+                unsuspendExempt()
+            }
+        }
+        unenforceable = setOfNotNull(plan.unenforceable)
+
+        val deny = base + plan.exempt
+        val launchable = considered.filter { it !in deny }
+        if (launchable.isNotEmpty()) {
+            // The set to suspend: the UNION of the whole-device lock, the standing
+            // per-app policy (blocklist ⇒ its blocked apps; allowlist ⇒ everything
+            // outside allowed), the schedule-driven per-app rule suspensions, and
+            // the named-times bucket suspensions — so the sources never fight (a
+            // package blocked by ANY stays suspended).
+            val suspendSet: Set<String> = appSuspendSet(
+                launchable,
+                locked,
+                appPolicy,
+                ruleSuspensions,
+                listeningExempt,
+                bucketSuspensions,
+                alwaysAvailable,
+            )
+            // Only what is not suspended already: see [suspendWrites].
+            val toSuspend = suspendWrites(launchable, suspendSet) { suspendedNow[it] == true }.toTypedArray()
+            // Degraded (F1): never lift a suspension on a tick that could not read
+            // every per-app input — the previous state is the stricter answer.
+            val toUnsuspend =
+                if (suspendOnly) emptyArray() else launchable.filter { it !in suspendSet }.toTypedArray()
+            // setPackagesSuspended returns the packages it FAILED to change — treat
+            // as "does not exist / retry next tick", log every one, never swallow.
+            if (toSuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toSuspend, true)
+            if (toUnsuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toUnsuspend, false)
+        }
+        // Our pin comes down only once the third-party Home is unsuspended
+        // (above, or exempt and never suspended), and only our own.
+        val lift = recorded
+        if (plan.pin == null && lift != null && lift.forPkg !in failed) liftPin(lift)
         if (failed.isNotEmpty()) Log.w(TAG, "could not update: ${failed.joinToString()}")
         return failed
+    }
+
+    /** The pin calls, against the platform and [homePins]; [target] is the
+     *  launcher activity an add pins. */
+    private fun pinOps(target: HomeLauncher? = null) = object : HomePinOps {
+        override fun record(pin: HomePin?) = homePins.write(pin)
+        override fun clear(system: String) =
+            runCatching { dpm.clearPackagePersistentPreferredActivities(admin, system) }.isSuccess
+        override fun add(pin: HomePin) = target != null && runCatching {
+            dpm.addPersistentPreferredActivity(admin, homeFilter(), ComponentName(target.pkg, target.activity))
+        }.isSuccess
+    }
+
+    /** Clear [pin], ours, then its record; false (retried) if either fails. */
+    private fun liftPin(pin: HomePin): Boolean {
+        val ops = pinOps()
+        val cleared = ops.clear(pin.system) && ops.record(null)
+        if (cleared) {
+            pinSetThisProcess = false
+            Log.i(TAG, "Home pin on ${pin.system} lifted")
+        } else {
+            Log.w(TAG, "could not lift the Home pin on ${pin.system}; retrying")
+        }
+        return cleared
+    }
+
+    override fun releaseHome() {
+        val pin = homePins.read().getOrNull() ?: return
+        val done = releaseHomePin(pin, unsuspend = {
+            val stuck = runCatching { dpm.setPackagesSuspended(admin, arrayOf(pin.forPkg), false).toList() }
+                .getOrDefault(listOf(pin.forPkg))
+            // A package that is gone needs nothing lifted.
+            pin.forPkg !in stuck || installedAmong(context, listOf(pin.forPkg)).isEmpty()
+        }, ops = pinOps())
+        if (done) {
+            pinSetThisProcess = false
+            Log.i(TAG, "Home pin on ${pin.system} lifted on release")
+        }
+    }
+
+    private fun homeFilter() = android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_HOME)
+        addCategory(android.content.Intent.CATEGORY_DEFAULT)
     }
 
     override fun isSuspended(pkg: String): Boolean =
@@ -910,6 +1222,18 @@ internal val RESTRICTIONS_CLEARED_ON_RELEASE = BASELINE_RESTRICTIONS + listOf(
     UserManager.DISALLOW_CONFIG_BLUETOOTH,
 ) + LOCKED_RESTRICTIONS
 
+/** The install lock: set and lifted only by [RestrictionOps.setInstallLock]. */
+internal val INSTALL_LOCK_RESTRICTIONS = listOf(
+    UserManager.DISALLOW_INSTALL_APPS,
+    UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+)
+
+/** What clearing the baseline clears: everything Kintrinsic sets, less the
+ *  install lock when it is to stay. */
+internal fun baselineClearKeys(keepInstallLock: Boolean): List<String> =
+    if (keepInstallLock) RESTRICTIONS_CLEARED_ON_RELEASE - INSTALL_LOCK_RESTRICTIONS.toSet()
+    else RESTRICTIONS_CLEARED_ON_RELEASE
+
 class DpmRestrictionOps(
     private val dpm: DevicePolicyManager,
     private val admin: ComponentName,
@@ -992,10 +1316,7 @@ class DpmRestrictionOps(
      * Owner's own silent session was never unknown-sources-gated, which is why
      * [ApkInstallOps] still lifts `DISALLOW_INSTALL_APPS` alone.
      */
-    private val installLock = listOf(
-        UserManager.DISALLOW_INSTALL_APPS,
-        UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
-    )
+    private val installLock = INSTALL_LOCK_RESTRICTIONS
 
     /** The standing part of the baseline that [reassertPosture] owns: all of
      *  it except the install lock ([setInstallLock]) and the tethering config
@@ -1018,12 +1339,33 @@ class DpmRestrictionOps(
         }
     }
 
-    override fun clearBaseline() {
-        RESTRICTIONS_CLEARED_ON_RELEASE.forEach { dpm.clearUserRestriction(admin, it) }
+    override fun clearBaseline(keepInstallLock: Boolean): PostureReport {
+        val current = runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
+        val isSet: ((String) -> Boolean)? = current?.let { b -> { k: String -> b.getBoolean(k, false) } }
+        val done = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        for ((key, _) in restrictionWrites(baselineClearKeys(keepInstallLock).map { it to false }, isSet)) {
+            runCatching { dpm.clearUserRestriction(admin, key) }
+                .onSuccess { done += key }
+                .onFailure {
+                    failed += key
+                    Log.e(TAG, "could not clear $key", it)
+                }
+        }
         runCatching {
             dpm.setMinimumRequiredWifiSecurityLevel(DevicePolicyManager.WIFI_SECURITY_OPEN)
         }
-        dpm.setAutoTimeRequired(admin, false)
+        @Suppress("DEPRECATION")
+        runCatching {
+            if (dpm.autoTimeRequired) {
+                dpm.setAutoTimeRequired(admin, false)
+                done += AUTO_TIME_REQUIRED
+            }
+        }.onFailure {
+            failed += AUTO_TIME_REQUIRED
+            Log.e(TAG, "could not stop requiring automatic time", it)
+        }
+        return PostureReport(done, failed)
     }
 
     /**
@@ -1075,10 +1417,10 @@ class DpmRestrictionOps(
 
     /** Level-triggered like [applyTetherMode], and every key on its own: see
      *  [pushRestrictions]. */
-    override fun applyLockedRestrictions(locked: Boolean): PostureReport {
+    override fun applyLockedRestrictions(locked: Boolean, usageAccessLock: Boolean): PostureReport {
         val current = runCatching { dpm.getUserRestrictions(admin) }.getOrNull()
         val isSet: ((String) -> Boolean)? = current?.let { b -> { k: String -> b.getBoolean(k, false) } }
-        return pushRestrictions(lockedRestrictionTargets(locked), isSet) { key, on ->
+        return pushRestrictions(lockedRestrictionTargets(locked, usageAccessLock), isSet) { key, on ->
             if (on) dpm.addUserRestriction(admin, key) else dpm.clearUserRestriction(admin, key)
         }
     }
@@ -1100,25 +1442,39 @@ class UsageStatsSource(private val context: Context) : UsageSource {
 
     @Volatile private var lastForeground: String? = null
 
+    /** The visible activities, fed from every event read since the last reset. */
+    private val visible = VisibleUsageReader()
+
+    override fun visiblePackages(): List<String> = synchronized(visible) { visible.packages() }
+
+    override fun resetVisible() = synchronized(visible) { visible.reset() }
+
     override fun foregroundPackage(): String? {
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE)
-            as? android.app.usage.UsageStatsManager ?: return lastForeground
+            as? android.app.usage.UsageStatsManager
+        if (usm == null) {
+            resetVisible()
+            return lastForeground
+        }
         return try {
-            val now = System.currentTimeMillis()
-            val events = usm.queryEvents(now - LOOKBACK_MS, now)
-            val ev = android.app.usage.UsageEvents.Event()
-            var latestPkg: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(ev)
-                if (ev.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) {
-                    latestPkg = ev.packageName
+            val latestPkg = synchronized(visible) {
+                visible.read(System.currentTimeMillis()) { from, to ->
+                    val events = usm.queryEvents(from, to) ?: throw IllegalStateException("no usage events")
+                    val ev = android.app.usage.UsageEvents.Event()
+                    val rows = ArrayList<VisibleUsageReader.Row>()
+                    while (events.hasNextEvent()) {
+                        events.getNextEvent(ev)
+                        rows += VisibleUsageReader.Row(ev.timeStamp, ev.eventType, ev.packageName, ev.className)
+                    }
+                    rows
                 }
             }
             // A successful query with a fresh resume updates our memory; an empty
             // window keeps the last-known (the app may have resumed before the
             // lookback and is still foreground). A read FAILURE (below) also
             // preserves it — so a transient UsageStats failure never looks like
-            // "idle" and silently stops budget accrual (I22 — fail closed).
+            // "idle" and silently stops budget accrual (I22 — fail closed). The
+            // visible set is dropped then, and rebuilt by the next good read.
             if (latestPkg != null) lastForeground = latestPkg
             lastForeground
         } catch (t: Throwable) {
@@ -1134,6 +1490,5 @@ class UsageStatsSource(private val context: Context) : UsageSource {
 
     private companion object {
         const val TAG = "UsageStatsSource"
-        const val LOOKBACK_MS = 10_000L
     }
 }

@@ -1,5 +1,6 @@
 package org.forgesworn.charter.service
 
+import org.forgesworn.charter.native.CharterCore
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,5 +46,25 @@ class DegradedAppGateTest {
         gate.record("w", ok = false, nowUnix = 1_000)
         assertFalse(gate.record("w", ok = false, nowUnix = 500))
         assertTrue(gate.record("w", ok = false, nowUnix = 560))
+    }
+
+    /** Repeated gate failures throughout an emergency unlock: the stand-in
+     *  lock and its restrictions stay down until the window closes. */
+    @Test
+    fun `an open emergency unlock outranks the stand-in lock`() {
+        gate.record("w", ok = false, nowUnix = 1_000)
+        for (t in 1_060L..1_660L step 2) {
+            val failing = gate.record("w", ok = false, nowUnix = t)
+            assertTrue(failing)
+            val standIn = standInLockWanted(failing, locked = false, reason = BREAK_GLASS_REASON)
+            assertFalse(standIn)
+            assertFalse(lockedRestrictionsWanted(CharterCore.Mode.ENFORCE, locked = false, degraded = standIn))
+        }
+        // The window closes: an unlocked decision brings the stand-in back.
+        val failing = gate.record("w", ok = false, nowUnix = 1_662)
+        assertTrue(standInLockWanted(failing, locked = false, reason = "none"))
+        // A locked decision is the core's own lock, stand-in or not.
+        assertTrue(standInLockWanted(failing, locked = true, reason = "schedule"))
+        assertFalse(standInLockWanted(gateFailing = false, locked = false, reason = "none"))
     }
 }

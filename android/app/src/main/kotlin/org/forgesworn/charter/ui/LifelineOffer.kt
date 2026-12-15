@@ -47,6 +47,17 @@ object LifelineOffer {
     }
 
     /**
+     * The emergency number the shade offers: the platform's first, or 112 when
+     * it lists none (no SIM, a read that failed). 112 is an emergency number
+     * on every GSM and 3GPP phone, so the button is never dropped for want of
+     * a list.
+     */
+    fun emergencyNumberOf(platform: List<String>): String =
+        platform.firstOrNull { it.isNotBlank() } ?: FALLBACK_EMERGENCY_NUMBER
+
+    const val FALLBACK_EMERGENCY_NUMBER = "112"
+
+    /**
      * Does this device have voice calling? `FEATURE_TELEPHONY_CALLING` is the
      * precise question from API 33 (a device can carry a modem for data and
      * still not place calls); below that the coarse telephony feature is the

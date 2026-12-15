@@ -68,6 +68,16 @@ class LockedRestrictionsTest {
     }
 
     @Test
+    fun `the usage-access lock leaves apps control off so the setting can be switched`() {
+        val on = mutableMapOf<String, Boolean>()
+        pushRestrictions(lockedRestrictionTargets(true, usageAccessLock = true), { false }) { k, v -> on[k] = v }
+        assertEquals(locked.associateWith { it != UserManager.DISALLOW_APPS_CONTROL }.filterValues { it }, on)
+        val off = mutableMapOf<String, Boolean>()
+        pushRestrictions(lockedRestrictionTargets(true, usageAccessLock = true), { true }) { k, v -> off[k] = v }
+        assertEquals(mapOf(UserManager.DISALLOW_APPS_CONTROL to false), off)
+    }
+
+    @Test
     fun `locking sets them all and unlocking lifts them all`() {
         val on = mutableMapOf<String, Boolean>()
         pushRestrictions(lockedRestrictionTargets(true), { false }) { k, v -> on[k] = v }

@@ -8,29 +8,48 @@ import org.junit.Test
 
 /**
  * What the shade says after the emergency unlock's hold: "switched off" only
- * when the family switched it off, and "your guardian has been told" only when
- * the core journaled the press for them (review 9, LO-1 and LO-7).
+ * when the family switched it off; never that the guardian has been told,
+ * because a saved alert is not a delivered one; and the numbers above only
+ * when there are some (review 9, LO-1 and LO-7).
  */
 class BreakGlassLineTest {
 
-    private val told = "Your guardian has been told you need them. You can call the numbers above now."
-    private val notTold = "Your guardian may not have been told you need them. You can call the numbers above now."
+    private val saved = "Your alert is saved. It will be sent to your guardian when this phone is online."
+    private val notSaved = "Your alert couldn't be saved, so your guardian may not get it."
+    private val call = " You can call the numbers above now."
     private val switchedOff = "Emergency unlock isn't switched on for this phone."
     private val tryAgain = "Couldn't use the emergency unlock. Try again."
 
-    private fun lineFor(raw: String) = breakGlassLine(CharterCore.parseBreakGlass(raw))
+    private fun lineFor(raw: String, numbersAbove: Boolean = true) =
+        breakGlassLine(CharterCore.parseBreakGlass(raw), numbersAbove)
 
     @Test
-    fun `the calls scope says the guardian was told only when the press was journaled`() {
-        assertEquals(told, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":true}"""))
-        assertEquals(notTold, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":false}"""))
+    fun `the calls scope says the alert is saved, never that the guardian was told`() {
+        assertEquals(saved + call, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":true}"""))
+        assertEquals(notSaved + call, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":false}"""))
+        for (j in listOf(true, false)) {
+            val line = lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":$j}""")
+            assertFalse(line, line.contains("has been told"))
+        }
+    }
+
+    @Test
+    fun `with no numbers on the shade it points to none`() {
+        assertEquals(saved, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":true}""", false))
+        assertEquals(notSaved, lineFor("""{"allowed":true,"scope":"calls","secsLeft":600,"journaled":false}""", false))
+        assertFalse(breakGlassHoldLine(fullScope = false, mins = 10, numbersAbove = false).contains("numbers"))
+        assertTrue(breakGlassHoldLine(fullScope = false, mins = 10, numbersAbove = true).contains("numbers above"))
+        assertEquals(
+            "Keep holding: this opens your whole phone for 10 minutes.",
+            breakGlassHoldLine(fullScope = true, mins = 10, numbersAbove = false),
+        )
     }
 
     @Test
     fun `a core that does not say whether it journaled is taken as having done so`() {
         val res = CharterCore.parseBreakGlass("""{"allowed":true,"scope":"calls","secsLeft":600}""")
         assertTrue(res.journaled)
-        assertEquals(told, breakGlassLine(res))
+        assertEquals(saved + call, breakGlassLine(res, numbersAbove = true))
     }
 
     @Test
@@ -57,7 +76,7 @@ class BreakGlassLineTest {
         )) {
             assertEquals(raw, tryAgain, lineFor(raw))
         }
-        assertEquals(tryAgain, breakGlassLine(null))
+        assertEquals(tryAgain, breakGlassLine(null, numbersAbove = true))
     }
 
     @Test

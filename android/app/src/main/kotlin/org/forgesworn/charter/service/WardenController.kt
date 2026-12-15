@@ -12,6 +12,7 @@ import org.forgesworn.charter.enforce.blockedUnder
 import org.forgesworn.charter.enforce.holdNotices
 import org.forgesworn.charter.enforce.memoryOf
 import org.forgesworn.charter.enforce.ruleNotices
+import org.forgesworn.charter.enforce.visibleResetWanted
 import org.forgesworn.charter.enforce.DnsFilterOps
 import org.forgesworn.charter.enforce.DpmApkInstallOps
 import org.forgesworn.charter.enforce.DpmAppGateOps
@@ -67,7 +68,13 @@ class WardenController(
      *  init is retried from the tick at [INIT_RETRY_SECS], not abandoned. */
     private var lastInitAttempt = 0L
     private var enforceMode = "enforce"
-    private var baselineApplied = false
+    /** The Device Owner baseline: applied, re-asserted and cleared. */
+    private val baseline = BaselineSync(restrictions) { error, message ->
+        if (error) Log.e(TAG, message) else Log.i(TAG, message)
+    }
+    /** Whether this tick wants the install lock up ([installLockWanted]), so
+     *  clearing the baseline never takes it down. True until a tick decides. */
+    private var installLockNow = true
     /** Whether we believe the hotspot service is running. Starts null (UNKNOWN):
      *  after a process restart a sticky-restarted service may be up while a
      *  fresh controller's `false` would swallow the stop edge — an expired
@@ -75,8 +82,11 @@ class WardenController(
      *  one reconciling start/stop either way (both are idempotent). */
     private var hotspotServiceRunning: Boolean? = null
     private var appliedDnsRevision: String? = null
-    /** Latched true once the usage-access app-op is VERIFIED allowed. */
-    private var usageAccessOk = false
+    /** The usage-access app-op at the last check, null before the first; kept
+     *  only to log when it changes. Never a latch: it is read every tick. */
+    private var usageAccessHeld: Boolean? = null
+    /** Whether usage access and the screen were both on at the last tick. */
+    private var visibleWasOk = true
     /** The per-app inputs last read successfully, so a read error keeps them
      *  rather than lifting every block for the tick (F1). */
     private val appGateMemory = org.forgesworn.charter.enforce.AppGateMemory()
@@ -93,8 +103,6 @@ class WardenController(
     /** What the platform last refused of the while-locked restrictions. For the
      *  log only: the state itself is always read back from the platform. */
     private var lockedRestrictionsRefused: List<String> = emptyList()
-    /** When the standing baseline was last re-read (05-G2), unix secs. */
-    private var lastPostureAt = 0L
     /** When a pinned-but-dead DNS filter was last re-dispatched (05-B7). */
     private var lastDnsRedispatchAt = 0L
 
@@ -200,36 +208,47 @@ class WardenController(
      * the foreground read rejected, the budget silently never accrues, and
      * the daily limit is dead (fail-safe, but dead). Caught on-metal twice:
      * spike T6, then again on GrapheneOS/bramble (2026-07-21, issue #42).
-     * Level-triggered from every tick until it holds; logs loudly meanwhile.
-     * Manual fallback:
+     * Checked every tick, with no latch: the ward can switch it off in
+     * Settings at any time, so a check that once passed proves nothing. When
+     * it is missing a Device Owner re-grants it, and the core is told either
+     * way (it charges all screen-on time to the budget and, after a short
+     * grace, locks a ward with a budget or groups until it is back). Manual
+     * fallback:
      * `adb shell appops set org.forgesworn.charter android:get_usage_stats allow`.
+     * Whether it is held now.
      */
-    private fun ensureUsageAccess() {
-        if (usageAccessOk || !Provisioning.isDeviceOwner(context)) return
-        val granted = runCatching {
-            dpm.setPermissionGrantState(
-                admin,
-                context.packageName,
-                android.Manifest.permission.PACKAGE_USAGE_STATS,
-                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
-            )
-        }.getOrDefault(false)
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
-        val mode = appOps.unsafeCheckOpNoThrow(
-            android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-            android.os.Process.myUid(),
-            context.packageName,
-        )
-        usageAccessOk = mode == android.app.AppOpsManager.MODE_ALLOWED
-        if (!usageAccessOk) {
-            Log.e(
-                TAG,
-                "usage access NOT held (grant=$granted opMode=$mode) — the daily-limit " +
-                    "meter cannot accrue; retrying each tick. Manual fallback: adb shell " +
-                    "appops set ${context.packageName} android:get_usage_stats allow",
-            )
+    private fun ensureUsageAccess(): Boolean {
+        var held = usageAccessAllowed()
+        var granted: Boolean? = null
+        if (!held && Provisioning.isDeviceOwner(context)) {
+            granted = runCatching {
+                dpm.setPermissionGrantState(
+                    admin,
+                    context.packageName,
+                    android.Manifest.permission.PACKAGE_USAGE_STATS,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
+                )
+            }.getOrDefault(false)
+            held = usageAccessAllowed()
         }
+        if (held != usageAccessHeld) {
+            if (held) {
+                Log.i(TAG, "usage access held")
+            } else {
+                Log.e(
+                    TAG,
+                    "usage access NOT held (grant=$granted) — the meter cannot read the " +
+                        "foreground; charging screen-on time instead and retrying each tick. " +
+                        "Manual fallback: adb shell appops set ${context.packageName} " +
+                        "android:get_usage_stats allow",
+                )
+            }
+            usageAccessHeld = held
+        }
+        return held
     }
+
+    private fun usageAccessAllowed(): Boolean = usageAccessHeldNow(context)
 
     /**
      * Hand the warden the platform boot counter so it can tally the boots it
@@ -428,7 +447,8 @@ class WardenController(
             }
             if (!initialized) return emptyList()
         }
-        ensureUsageAccess()
+        val usageAccess = ensureUsageAccess()
+        runCatching { CharterCore.setUsageAccess(usageAccess) }
         // The install lock, every tick and independent of the one-shot
         // baseline: a guardian's signed, expiring maintenance window stands it
         // down so a cabled phone can be repaired without removing Device
@@ -463,6 +483,7 @@ class WardenController(
         if (Provisioning.isDeviceOwner(context)) {
             val maintenance = runCatching { CharterCore.maintenanceOpen(nowUnix) }.getOrDefault(false)
             val locked = installLockWanted(pairing, maintenance)
+            installLockNow = locked
             runCatching { restrictions.setInstallLock(locked) }
             // Never let the account or the ward's notice break enforcement: a
             // PackageManager that throws must not stop the lock coming back.
@@ -482,7 +503,15 @@ class WardenController(
         // time credits zero in the core (FrozenByCharter). A null foreground
         // (idle or read failure) credits nothing (I22 — never let an
         // unreadable UsageStats stall the lock or fail open the budget).
+        // The visible set is dropped while usage access or the screen is off,
+        // and rebuilt from a long look back once both are on again.
+        val screenOn = usage.screenInteractive()
+        if (visibleResetWanted(usageAccess, screenOn, visibleWasOk)) usage.resetVisible()
+        visibleWasOk = usageAccess && screenOn
         val fg = usage.foregroundPackage()
+        // Picture-in-picture and split screen: the other visible apps, whose
+        // groups are charged too. Reported every tick, so it never goes stale.
+        runCatching { CharterCore.setVisiblePackages(usage.visiblePackages().filter { it != fg }) }
         val active = if (fg != null && subject != null) subject else null
         // The core credits the interval SINCE THE LAST TICK, so what matters is
         // whether the screen was lit for *that interval* — not what it reads
@@ -507,7 +536,7 @@ class WardenController(
             val ward = d.subject ?: ""
             val applied = guard.run("decision", ward) { applyDecision(d, nowUnix) }
             if (!applied && d.locked && d.enforceMode == CharterCore.Mode.ENFORCE) {
-                guard.run("lockedRestrictions", ward) { syncLockedRestrictions(true) }
+                guard.run("lockedRestrictions", ward) { syncLockedRestrictions(true, usageAccessLock(d)) }
                 guard.run("lock", ward) { lock.show(d.reason) }
             }
         }
@@ -529,7 +558,7 @@ class WardenController(
      * a one-shot call until 2026-08-03, which would have pinned whatever the
      * set happened to be at boot.
      */
-    private fun lockTaskPackages(alwaysAvailable: Set<String>): Array<String> {
+    private fun lockTaskPackages(alwaysAvailable: Set<String>, usageAccessLock: Boolean): Array<String> {
         val dialers = buildList {
             runCatching {
                 val telecom = context.getSystemService(Context.TELECOM_SERVICE)
@@ -546,11 +575,25 @@ class WardenController(
         val connections = connectionPackages
             ?: org.forgesworn.charter.ui.Connections.settingsPackages(context)
                 .also { if (it.isNotEmpty()) connectionPackages = it }
+        // While the usage-access lock stands, the app serving its setting too
+        // (Settings itself on most phones, already above), so the shade's
+        // button can open it; dropped as soon as that lock lifts.
+        val usageAccessPage = if (usageAccessLock) {
+            listOfNotNull(
+                org.forgesworn.charter.ui.Connections.systemPage(
+                    context,
+                    Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS),
+                )?.`package`,
+            )
+        } else {
+            emptyList()
+        }
         return org.forgesworn.charter.enforce.lockTaskAllowlist(
             context.packageName,
             dialers,
             alwaysAvailable,
             connections,
+            usageAccessPage,
         ).toTypedArray()
     }
 
@@ -577,8 +620,8 @@ class WardenController(
     /** The settings package(s) behind the shade's Wi-Fi / Bluetooth buttons. */
     @Volatile private var connectionPackages: List<String>? = null
 
-    private fun syncLockTaskPackages(alwaysAvailable: Set<String>) {
-        val next = lockTaskPackages(alwaysAvailable).toList()
+    private fun syncLockTaskPackages(alwaysAvailable: Set<String>, usageAccessLock: Boolean = false) {
+        val next = lockTaskPackages(alwaysAvailable, usageAccessLock).toList()
         lastLockTaskPackages = org.forgesworn.charter.enforce.syncOnChange(
             next,
             lastLockTaskPackages,
@@ -635,7 +678,10 @@ class WardenController(
         // (the critical fail-open the review caught). Observe applies nothing.
         val applyRestrictions = d.configured && d.enforceMode != CharterCore.Mode.OBSERVE
         val ward = d.subject ?: ""
-        guard.run("baseline", ward) { syncBaseline(applyRestrictions, nowUnix) }
+        guard.run("baseline", ward) { syncBaseline(applyRestrictions, d.held, nowUnix) }
+        // A release takes our Home pin down whatever the mode, Observe
+        // included, where the app gate below does not run.
+        if (d.subject == null) guard.run("homePin", ward) { appGate.releaseHome() }
 
         // Each effect on its own: a notification that throws must not swallow
         // the ones after it either.
@@ -719,7 +765,7 @@ class WardenController(
             // Level-triggered, exactly like the suspend set below: the clause
             // changes and entries expire, so the allowlist is re-derived here
             // rather than pinned at boot.
-            syncLockTaskPackages(alwaysAvailable)
+            syncLockTaskPackages(alwaysAvailable, usageAccessLock(d))
             // A reconcile that throws leaves the suspensions already in force
             // standing (the DPM state persists) and is retried next tick; the
             // lock surface below is reached regardless.
@@ -732,6 +778,9 @@ class WardenController(
                 alwaysAvailable = alwaysAvailable,
                 suspendOnly = inputs.degraded,
             )
+            // A rule the phone cannot carry out (a third-party Home with no
+            // system launcher to stand in) is named in STATUS.
+            runCatching { CharterCore.setUnenforceableApps(appGate.unenforceableApps()) }
 
             // "Remove from device" (2026-08-27): the apps clause's `hidden` list,
             // enacted OUTSIDE the union above because it answers a different
@@ -902,7 +951,10 @@ class WardenController(
         // Reached whatever failed above (05-B1). An app gate that has failed
         // for a minute on end is stood in for by the lock ("degraded"), and
         // released on the first reconcile that succeeds.
-        val degraded = degradedAppGate.record(ward, appGateOk, nowUnix)
+        val gateFailing = degradedAppGate.record(ward, appGateOk, nowUnix)
+        // An open full-scope emergency unlock outranks the stand-in lock, as
+        // it outranks the core's own: the ward's way out must stay out.
+        val degraded = standInLockWanted(gateFailing, d.locked, d.reason)
         if (degraded && degradedWards.add(ward)) {
             Log.e(TAG, "app gate failing for ${DegradedAppGate.DEGRADED_AFTER_SECS}s: locking until it recovers")
         } else if (!degraded && degradedWards.remove(ward)) {
@@ -913,7 +965,10 @@ class WardenController(
         // so a stand-in lock is closed too, and runs in every mode: Observe never
         // asks for them, and a move to it lifts whatever a locked Enforce left.
         guard.run("lockedRestrictions", ward) {
-            syncLockedRestrictions(lockedRestrictionsWanted(d.enforceMode, d.locked, degraded))
+            syncLockedRestrictions(
+                lockedRestrictionsWanted(d.enforceMode, d.locked, degraded),
+                usageAccessLock(d),
+            )
         }
         if (d.enforceMode == CharterCore.Mode.ENFORCE) {
             guard.run("lock", ward) {
@@ -941,31 +996,9 @@ class WardenController(
      * asks, needs a JNI entry point and a contract field; that is not done
      * here.
      */
-    private fun syncBaseline(apply: Boolean, nowUnix: Long) {
+    private fun syncBaseline(apply: Boolean, held: Boolean, nowUnix: Long) {
         if (!Provisioning.isDeviceOwner(context)) return
-        if (apply && !baselineApplied) {
-            // Latched before the call on purpose: a partial apply must still
-            // be cleared if the charter goes away, and the keys that failed
-            // are retried by the posture pass below.
-            baselineApplied = true
-            lastPostureAt = nowUnix
-            val report = restrictions.applyBaseline()
-            if (report.failed.isNotEmpty()) {
-                Log.e(TAG, "baseline: the platform refused ${report.failed}; retrying on the posture cadence")
-            }
-        } else if (apply && postureDue(nowUnix, lastPostureAt, POSTURE_INTERVAL_SECS)) {
-            lastPostureAt = nowUnix
-            val report = restrictions.reassertPosture()
-            if (report.reasserted.isNotEmpty()) {
-                Log.w(TAG, "posture drift: re-asserted ${report.reasserted}")
-            }
-            if (report.failed.isNotEmpty()) {
-                Log.e(TAG, "posture: the platform refused ${report.failed}")
-            }
-        } else if (!apply && baselineApplied) {
-            restrictions.clearBaseline()
-            baselineApplied = false
-        }
+        baseline.sync(apply, installLockNow, nowUnix, held)
     }
 
     /**
@@ -974,9 +1007,9 @@ class WardenController(
      * tried again next tick. The shade reads the same real state for itself, so
      * a refusal hides its Wi-Fi and Bluetooth row for as long as it lasts.
      */
-    private fun syncLockedRestrictions(wanted: Boolean) {
+    private fun syncLockedRestrictions(wanted: Boolean, usageAccessLock: Boolean = false) {
         if (!Provisioning.isDeviceOwner(context)) return
-        val refused = restrictions.applyLockedRestrictions(wanted).failed
+        val refused = restrictions.applyLockedRestrictions(wanted, usageAccessLock).failed
         // Logged when the answer changes, not on every retry.
         if (refused != lockedRestrictionsRefused) {
             if (refused.isNotEmpty()) {
@@ -1371,6 +1404,99 @@ internal fun shadeRaiseWanted(
 /** See [shadeRaiseWanted]. */
 internal const val RAISE_GRACE_MS = 2_000L
 
+/** The usage-access app-op, read from the platform (see [usageAccessHeld]). A
+ *  read that throws is read as not held: the strict direction, since it only
+ *  charges time. */
+internal fun usageAccessHeldNow(context: Context): Boolean = runCatching {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+    val mode = appOps.unsafeCheckOpNoThrow(
+        android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+        android.os.Process.myUid(),
+        context.packageName,
+    )
+    usageAccessHeld(mode) {
+        context.checkSelfPermission(android.Manifest.permission.PACKAGE_USAGE_STATS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+}.getOrDefault(false)
+
+/**
+ * Whether an app-op [mode] grants usage access. `MODE_DEFAULT` means "fall back
+ * to the permission", so it is held exactly when [permissionGranted] says so
+ * (asked only then).
+ */
+internal fun usageAccessHeld(mode: Int, permissionGranted: () -> Boolean): Boolean = when (mode) {
+    android.app.AppOpsManager.MODE_ALLOWED -> true
+    android.app.AppOpsManager.MODE_DEFAULT -> permissionGranted()
+    else -> false
+}
+
+/** Whether [d] is the usage-access stand-in lock, whose way out is a setting. */
+internal fun usageAccessLock(d: CharterCore.ChildDecision): Boolean =
+    d.locked && d.reason == CharterCore.USAGE_ACCESS_REASON
+
+/**
+ * Whether the baseline must be cleared this tick: no charter to apply it for
+ * ([apply] false), and not yet verified clear since the last time one was
+ * ([cleared], false at process start). Not keyed on what this process applied:
+ * Device Owner restrictions outlive the process, so a release the process
+ * died in must still be cleaned up, and a refused clear is retried.
+ */
+internal fun baselineClearDue(apply: Boolean, cleared: Boolean): Boolean = !apply && !cleared
+
+/**
+ * The Device Owner baseline: applied in full when a charter first appears,
+ * then its standing part re-read and re-asserted every
+ * [WardenController.POSTURE_INTERVAL_SECS] for as long as the charter exists
+ * (05-G2, the spec's `posture()`), and cleared against the platform's real
+ * state when there is none.
+ *
+ * The clear runs after the tick has set the install lock, so it leaves the
+ * install-lock keys alone whenever that lock is wanted: a paired phone with no
+ * charter, or in Observe, keeps it.
+ */
+internal class BaselineSync(
+    private val restrictions: RestrictionOps,
+    private val log: (error: Boolean, message: String) -> Unit,
+) {
+    private var applied = false
+    /** Verified clear since the baseline last applied; false at start, so the
+     *  first uncharted tick reconciles (see [baselineClearDue]). */
+    private var cleared = false
+    /** When the standing baseline was last re-read, unix secs. */
+    private var lastPostureAt = 0L
+
+    /** [held]: the core could not read its store this tick, so an unconfigured
+     *  answer is a guess and nothing is cleared on it. */
+    fun sync(apply: Boolean, installLock: Boolean, nowUnix: Long, held: Boolean = false) {
+        if (apply && !applied) {
+            // Latched before the call on purpose: a partial apply must still
+            // be cleared if the charter goes away, and the keys that failed
+            // are retried by the posture pass below.
+            applied = true
+            lastPostureAt = nowUnix
+            val report = restrictions.applyBaseline()
+            if (report.failed.isNotEmpty()) {
+                log(true, "baseline: the platform refused ${report.failed}; retrying on the posture cadence")
+            }
+        } else if (apply && postureDue(nowUnix, lastPostureAt, WardenController.POSTURE_INTERVAL_SECS)) {
+            lastPostureAt = nowUnix
+            val report = restrictions.reassertPosture()
+            if (report.reasserted.isNotEmpty()) log(true, "posture drift: re-asserted ${report.reasserted}")
+            if (report.failed.isNotEmpty()) log(true, "posture: the platform refused ${report.failed}")
+        } else if (!held && baselineClearDue(apply, cleared)) {
+            // Against the real state, not [applied]: a process that died
+            // mid-release left restrictions this one never applied.
+            val report = restrictions.clearBaseline(keepInstallLock = installLock)
+            applied = false
+            cleared = report.failed.isEmpty()
+            if (report.reasserted.isNotEmpty()) log(false, "baseline cleared: ${report.reasserted}")
+            if (!cleared) log(true, "baseline: the platform refused to clear ${report.failed}; retrying each tick")
+        }
+        if (apply) cleared = false
+    }
+}
+
 /**
  * Whether the while-locked restrictions should hold: exactly when the lock
  * surface is up, which is only ever in Enforce. [degraded] is the stand-in lock
@@ -1381,6 +1507,19 @@ internal fun lockedRestrictionsWanted(
     locked: Boolean,
     degraded: Boolean,
 ): Boolean = mode == CharterCore.Mode.ENFORCE && (locked || degraded)
+
+/** The core's reason for an unlocked decision while a full-scope emergency
+ *  unlock is open. */
+internal const val BREAK_GLASS_REASON = "breakglass"
+
+/**
+ * Whether the stand-in lock for a failing app gate goes up this tick: while the
+ * gate has been failing long enough ([gateFailing]), unless the core has lifted
+ * the lock for an open full-scope emergency unlock. The emergency unlock
+ * outranks every lock, the stand-in included, and its restrictions with it.
+ */
+internal fun standInLockWanted(gateFailing: Boolean, locked: Boolean, reason: String): Boolean =
+    gateFailing && !(!locked && reason == BREAK_GLASS_REASON)
 
 /**
  * Whether [ActivityLockController.show] must (re)launch the shade: it was never

@@ -25,7 +25,7 @@ use charter_spine::multi_child::ExtensionInbox;
 use charter_spine::ports::NullEventSink;
 use charter_spine::{Broker, EnactorRegistry};
 use charter_sys::persistence::{
-    ChildClauseStore, ClauseStore, CuratorListStore, ExtensionStore, PairingStore,
+    ChildClauseStore, ChildClauses, ClauseStore, CuratorListStore, ExtensionStore, PairingStore,
     RealChildClauseStore, RealClauseStore, RealConsumedIdStore, RealCuratorListStore,
     RealExtensionStore, RealPairingStore, RealPendingStore, RealUsageStore, UsageStore,
 };
@@ -214,13 +214,228 @@ struct TimesCtx {
 }
 
 impl TimesCtx {
-    fn from_clauses(clauses: &[(u16, String)], fallback_tz: &str) -> TimesCtx {
-        let (schedule, budget) = resolve_effective(clauses, fallback_tz);
+    fn from_clauses(found: &ChildClauses, fallback_tz: &str) -> TimesCtx {
+        let (schedule, budget) = resolve_effective(found, fallback_tz);
         TimesCtx {
             schedule,
             budget,
-            times: times_from(clauses),
+            times: times_from(&found.clauses),
         }
+    }
+}
+
+/// The clause kinds that make a ward configured: anything the warden enforces
+/// on the device. Not gift, update, lifeline or stand-down (a stand-down still
+/// locks, but lapses by tonight and latches nothing), nor learning, listening,
+/// alwaysavailable, maintenance or debugging, which only loosen or report.
+const ENFORCEABLE_KINDS: [charter_proto::ClauseKind; 9] = [
+    charter_proto::ClauseKind::Schedule,
+    charter_proto::ClauseKind::Budget,
+    charter_proto::ClauseKind::Buckets,
+    charter_proto::ClauseKind::Times,
+    charter_proto::ClauseKind::Apps,
+    charter_proto::ClauseKind::AppRules,
+    charter_proto::ClauseKind::Content,
+    charter_proto::ClauseKind::Connections,
+    charter_proto::ClauseKind::Tethering,
+];
+
+/// Whether any enforceable clause is stored for the ward, readable or not
+/// ([`ENFORCEABLE_KINDS`]): a family that set only blocked apps or web rules
+/// has a charter as surely as one that set hours.
+fn any_enforceable(stored: &[u16]) -> bool {
+    ENFORCEABLE_KINDS
+        .iter()
+        .any(|k| stored.contains(&k.store_key()))
+}
+
+/// How long a url update the platform refused for good waits before it is
+/// tried again: the same six hours the Linux warden keeps.
+const TERMINAL_RETRY_SECS: u64 = 6 * 3600;
+
+/// The lock reason while usage access is off on a metered ward.
+pub(crate) const USAGE_ACCESS_REASON: &str = "usage-access";
+/// How long usage access may be off on a metered ward before the lock stands
+/// in for the meter it stopped.
+const USAGE_ACCESS_GRACE_SECS: i64 = 120;
+
+/// The lock reason while a ledger will not read on a ward with a budget or
+/// groups, and no copy of it is held in memory.
+pub(crate) const LEDGER_UNREADABLE_REASON: &str = "ledger-unreadable";
+/// How long an unreadable ledger is waited out before the lock stands in for
+/// the limits it carries.
+const LEDGER_GRACE_SECS: i64 = 120;
+/// How long reads may keep failing before the unreadable file is moved aside
+/// and a fresh ledger starts.
+const LEDGER_MOVE_ASIDE_SECS: i64 = 600;
+
+/// What Android adds to STATUS beyond the shared payload. Each is additive and
+/// absent in the ordinary state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StatusExtras {
+    /// `usageAccessOff: true` while the platform denies this app usage access.
+    usage_access_off: bool,
+    /// `unreadableClauses: [kind, …]`: stored clause kinds that will not read.
+    unreadable: Vec<u16>,
+    /// `ledgerUnreadable: true` while a usage or extension ledger will not
+    /// read and a fresh stand-in is metering in its place.
+    ledger_unreadable: bool,
+    /// `unenforceableApps: [pkg, …]`: apps a guardian rule names that this
+    /// phone cannot suspend (a third-party Home with no system launcher to
+    /// fall back to).
+    unenforceable_apps: Vec<String>,
+}
+
+/// Every clause kind, to name a store key in STATUS.
+const ALL_KINDS: [charter_proto::ClauseKind; 18] = [
+    charter_proto::ClauseKind::Schedule,
+    charter_proto::ClauseKind::Budget,
+    charter_proto::ClauseKind::Content,
+    charter_proto::ClauseKind::Apps,
+    charter_proto::ClauseKind::Learning,
+    charter_proto::ClauseKind::AppRules,
+    charter_proto::ClauseKind::Tethering,
+    charter_proto::ClauseKind::Update,
+    charter_proto::ClauseKind::Lifeline,
+    charter_proto::ClauseKind::Buckets,
+    charter_proto::ClauseKind::Gift,
+    charter_proto::ClauseKind::Maintenance,
+    charter_proto::ClauseKind::StandDown,
+    charter_proto::ClauseKind::Listening,
+    charter_proto::ClauseKind::AlwaysAvailable,
+    charter_proto::ClauseKind::Debugging,
+    charter_proto::ClauseKind::Times,
+    charter_proto::ClauseKind::Connections,
+];
+
+/// A store key's wire name (the clause's `kind`), or the number for one this
+/// build does not know.
+fn kind_name(key: u16) -> String {
+    ALL_KINDS
+        .iter()
+        .find(|k| k.store_key() == key)
+        .and_then(|k| serde_json::to_value(k).ok())
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// The STATUS JSON as published: the payload plus [`StatusExtras`]. The
+/// ordinary state serialises exactly as before.
+fn status_json(status: &StatusPayload, extras: &StatusExtras) -> serde_json::Result<String> {
+    if *extras == StatusExtras::default() {
+        return serde_json::to_string(status);
+    }
+    let mut v = serde_json::to_value(status)?;
+    if let Some(o) = v.as_object_mut() {
+        if extras.usage_access_off {
+            o.insert("usageAccessOff".into(), serde_json::Value::Bool(true));
+        }
+        if !extras.unreadable.is_empty() {
+            let names: Vec<String> = extras.unreadable.iter().map(|k| kind_name(*k)).collect();
+            o.insert("unreadableClauses".into(), serde_json::json!(names));
+        }
+        if extras.ledger_unreadable {
+            o.insert("ledgerUnreadable".into(), serde_json::Value::Bool(true));
+        }
+        if !extras.unenforceable_apps.is_empty() {
+            o.insert(
+                "unenforceableApps".into(),
+                serde_json::json!(extras.unenforceable_apps),
+            );
+        }
+    }
+    serde_json::to_string(&v)
+}
+
+/// What a stored ledger snapshot comes back as: `Some(Some(ledger))` restored,
+/// `Some(None)` start a fresh one (none stored, or a damaged one now copied
+/// aside as `<file>.bad-<now>`), `None` hold: it could not be read, or a
+/// damaged one could not be copied aside, so nothing may be written over it.
+fn restore_ledger<T>(
+    base: &std::path::Path,
+    file: &str,
+    loaded: charter_sys::SysResult<Option<String>>,
+    now: i64,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<Option<T>> {
+    match loaded {
+        Ok(None) => Some(None),
+        Ok(Some(raw)) => match parse(&raw) {
+            Some(l) => Some(Some(l)),
+            None => {
+                let aside = base.join(format!("{file}.bad-{now}"));
+                match std::fs::write(&aside, raw.as_bytes()) {
+                    Ok(()) => {
+                        eprintln!("charter: {file} is damaged; kept aside, starting afresh");
+                        Some(None)
+                    }
+                    Err(e) => {
+                        eprintln!("charter: {file} is damaged and could not be kept aside ({:?}); holding", e.kind());
+                        None
+                    }
+                }
+            }
+        },
+        Err(_) => {
+            eprintln!("charter: {file} could not be read; holding and retrying");
+            None
+        }
+    }
+}
+
+/// Whose the stored usage and extension ledgers are: `<guardian> <subject>
+/// <paired_at>`, so another family's are never restored.
+fn ledger_owner_path(base: &Path) -> PathBuf {
+    base.join("ledger-owner")
+}
+
+/// Set when the ledgers were restored with their owner record lost: the day
+/// (ledger tz) the usage may be kept to. Nothing records whose they are, so
+/// at that day's end the usage starts afresh.
+fn usage_provisional_path(base: &Path) -> PathBuf {
+    base.join("ledger-provisional")
+}
+
+/// Where today's usage-access off-time is kept: `<day> <secs>`.
+fn usage_access_spent_path(base: &Path) -> PathBuf {
+    base.join("usage-access-off")
+}
+
+/// Today's usage-access off-time as last saved. Missing or unreadable is
+/// none spent: the meter it guards has its own records.
+fn load_usage_access_spent(base: &Path) -> (String, i64) {
+    std::fs::read_to_string(usage_access_spent_path(base))
+        .ok()
+        .and_then(|s| {
+            let (day, secs) = s.trim().split_once(' ')?;
+            Some((day.to_string(), secs.parse().ok()?))
+        })
+        .unwrap_or_default()
+}
+
+fn save_usage_access_spent(base: &Path, spent: &(String, i64)) {
+    let path = usage_access_spent_path(base);
+    let tmp = path.with_extension("tmp");
+    let body = format!("{} {}", spent.0, spent.1);
+    if std::fs::write(&tmp, body)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .is_err()
+    {
+        eprintln!("charter: could not save the usage-access off-time");
+    }
+}
+
+/// The marker that persists `ever_configured` across restarts.
+fn ever_configured_path(base: &std::path::Path) -> PathBuf {
+    base.join("ever_configured")
+}
+
+/// The persisted latch. A marker that exists, or cannot be checked, reads as
+/// set: the strict direction, since it only keeps restrictions up.
+fn load_ever_configured(base: &std::path::Path) -> bool {
+    match std::fs::metadata(ever_configured_path(base)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -243,8 +458,10 @@ fn times_from(clauses: &[(u16, String)]) -> Option<charter_proto::GrantTimes> {
 /// as given, so a `times` clause arriving later the same day honours them, but
 /// nothing is announced and nothing runs until the device defines the id.
 /// `"free"` is Free time's own id and routes like an untyped grant.
+#[allow(clippy::too_many_arguments)]
 fn land_typed(
     e: &mut ExtensionLedger,
+    used: Option<(u64, u64)>,
     now: i64,
     req_id: &str,
     minutes: u16,
@@ -258,7 +475,7 @@ fn land_typed(
         } else {
             charter_schedule::Dimension::Budget
         };
-        return if e.apply(now, req_id, minutes, dim) {
+        return if apply_device(e, used, now, req_id, minutes, dim) {
             minutes as u32
         } else {
             0
@@ -269,6 +486,27 @@ fn land_typed(
     } else {
         0
     }
+}
+
+/// Land a whole-device grant. A budget one newly landed records where usage
+/// stood ([`ExtensionLedger::note_budget_baseline`], the first of the day
+/// only), so a grant to a ward already past a lowered allowance buys the
+/// minutes it says. `used` is `(today, week)` in seconds.
+fn apply_device(
+    e: &mut ExtensionLedger,
+    used: Option<(u64, u64)>,
+    now: i64,
+    req_id: &str,
+    minutes: u16,
+    dim: charter_schedule::Dimension,
+) -> bool {
+    let newly = e.apply(now, req_id, minutes, dim);
+    if newly && dim == charter_schedule::Dimension::Budget {
+        if let Some((today, week)) = used {
+            e.note_budget_baseline(now, today, week);
+        }
+    }
+    newly
 }
 
 /// The whole warden. One per process; behind a global Mutex — the single-writer
@@ -444,13 +682,53 @@ pub struct Warden {
     default_browser: Option<String>,
     usage: Option<UsageLedger>,
     extension: Option<ExtensionLedger>,
+    /// `usage` / `extension` is a fresh stand-in for one that would not read:
+    /// never written to disk, and dropped at the next tick so the real one is
+    /// read again.
+    usage_stand_in: bool,
+    extension_stand_in: bool,
+    /// When this spell of an unreadable ledger began (the first tick that
+    /// needed a stand-in).
+    ledger_unreadable_since: Option<i64>,
+    /// The stored ledgers have been checked against this pairing (see
+    /// [`LedgerOwner`]) since init or the last release.
+    ledger_bound: bool,
+    /// The owner record would not read and was moved aside: the next bind
+    /// cannot tell whose the stored ledgers are.
+    ledger_owner_lost: bool,
+    /// The day the usage of an unknown owner is kept to (see
+    /// [`usage_provisional_path`]).
+    usage_provisional_day: Option<String>,
     ledger_tz: String,
     ledger_week_start: WeekStart,
     last_tick_unix: Option<i64>,
-    /// Latches true once a charter has been resolved for the ward this session,
-    /// so a later unreadable tick still reports `configured=true` and the
-    /// install-lockdown is preserved rather than torn down (I22).
+    /// Latches true once a charter has been resolved for the ward, so a later
+    /// unreadable tick still reports `configured=true` and the install-lockdown
+    /// is preserved rather than torn down (I22). Persisted, so a restart keeps
+    /// it; cleared only by a release.
     ever_configured: bool,
+    /// Whether the latch has reached the disk; retried each tick until it has.
+    ever_configured_saved: bool,
+    /// Kotlin's report, each tick, that the platform denies this app usage
+    /// access: the foreground cannot be read, so nothing would be metered.
+    usage_access_off: bool,
+    /// Packages with a visible activity besides the foreground one, as Kotlin
+    /// last reported them: each limited group among them is charged too.
+    visible_pkgs: Vec<String>,
+    /// Apps a rule names that Kotlin reports it cannot suspend, for STATUS.
+    unenforceable_apps: Vec<String>,
+    /// The last tick that saw usage access off, while it stays off.
+    usage_access_seen_at: Option<i64>,
+    /// Usage-access off-time already spent today: `(ledger day, secs)`,
+    /// capped at the grace and kept on disk, so switching access on for a
+    /// tick neither restarts the grace nor does a restart.
+    usage_access_spent: (String, i64),
+    /// The last decision was the usage-access stand-in lock (no meter runs).
+    usage_access_locked: bool,
+    /// Clause kinds (store keys) the last tick found present but unreadable.
+    unreadable_kinds: Vec<u16>,
+    /// The [`StatusExtras`] the last delivered STATUS carried.
+    last_status_extras: StatusExtras,
     /// Denied asks the ward has already been told about, so the answer is
     /// announced ONCE however many ticks read the same terminal record.
     /// Seeded from the store on first use: a request denied before this
@@ -604,10 +882,30 @@ impl Warden {
             default_browser: None,
             usage: None,
             extension: None,
+            usage_stand_in: false,
+            extension_stand_in: false,
+            ledger_unreadable_since: None,
+            ledger_bound: false,
+            ledger_owner_lost: false,
+            usage_provisional_day: std::fs::read_to_string(usage_provisional_path(Path::new(
+                base_dir,
+            )))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
             ledger_tz: "UTC".into(),
             ledger_week_start: WeekStart::Mon,
             last_tick_unix: None,
-            ever_configured: false,
+            ever_configured: load_ever_configured(Path::new(base_dir)),
+            ever_configured_saved: true,
+            usage_access_off: false,
+            visible_pkgs: Vec::new(),
+            unenforceable_apps: Vec::new(),
+            usage_access_seen_at: None,
+            usage_access_spent: load_usage_access_spent(Path::new(base_dir)),
+            usage_access_locked: false,
+            unreadable_kinds: Vec::new(),
+            last_status_extras: StatusExtras::default(),
             announced_denials: None,
             screen_lock_store,
             screen_lock,
@@ -617,6 +915,22 @@ impl Warden {
             screen_lock_reset_ready: None,
             screen_lock_reset_supported: None,
         };
+        // An install from before the latch was kept on disk has none: latch it
+        // now if a charter is stored, so a store that will not read on the
+        // first tick does not read as "no charter".
+        if let Some(subject) = w.subject {
+            if let Ok(found) = w.child_clauses.clauses_for(&subject.to_hex()) {
+                let stored: Vec<u16> = found
+                    .clauses
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .chain(found.unreadable.iter().copied())
+                    .collect();
+                if any_enforceable(&stored) {
+                    w.latch_configured();
+                }
+            }
+        }
         w.rebuild_relay();
         Ok(w)
     }
@@ -1011,8 +1325,50 @@ impl Warden {
         self.last_counts_against_budget = true;
         self.usage = None;
         self.extension = None;
+        self.usage_stand_in = false;
+        self.extension_stand_in = false;
+        self.ledger_unreadable_since = None;
+        // The ledgers on disk go with the pairing: the next family starts
+        // from nothing. The owner record goes last, and only once they are
+        // gone, so a ledger that would not delete is still refused later.
+        let mut gone = true;
+        if let Ok(dir) = std::fs::read_dir(&self.base) {
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ledger = ["usage.json", "extension.json"]
+                    .iter()
+                    .any(|f| name == *f || name.starts_with(&format!("{f}.")));
+                if ledger {
+                    if let Err(e) = std::fs::remove_file(entry.path()) {
+                        eprintln!(
+                            "charter: could not clear {name} on release ({:?})",
+                            e.kind()
+                        );
+                        gone = false;
+                    }
+                }
+            }
+        }
+        if gone {
+            let _ = std::fs::remove_file(ledger_owner_path(&self.base));
+        }
+        let _ = std::fs::remove_file(usage_provisional_path(&self.base));
+        self.usage_provisional_day = None;
+        self.ledger_owner_lost = false;
+        self.usage_written = None;
+        self.extension_written = None;
+        self.ledger_bound = false;
         self.last_tick_unix = None;
         self.ever_configured = false;
+        self.ever_configured_saved = true;
+        if let Err(e) = std::fs::remove_file(ever_configured_path(&self.base)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "charter: could not clear the configured latch ({:?})",
+                    e.kind()
+                );
+            }
+        }
         if let Ok(mut v) = self.inbox.lock() {
             v.clear();
         }
@@ -1022,14 +1378,29 @@ impl Warden {
         // outcomes it records are never erased by a release (the ward's own
         // notice history is Kotlin's, also outside the cleared stores).
         self.screen_lock_pending = None;
+        // Installs approved under this guardian go with their authority.
+        self.installs.clear();
     }
 
     /// Every guardian-approved install currently parked, oldest-first — Kotlin
     /// drains this each slow tick, performs each install (verifying signing
     /// continuity against `signerCertSha256` BEFORE committing), and reports
     /// each outcome back via [`Warden::install_result`].
+    /// Each is counted as an attempt here, before Kotlin starts it, so one
+    /// that never returns (a process killed mid-download) still shows.
     pub fn drain_installs(&self, now: u64) -> Vec<crate::install::PendingInstall> {
-        self.installs.list(now)
+        let due: Vec<_> = self
+            .installs
+            .list(now)
+            .into_iter()
+            .filter(|i| i.due(now))
+            .collect();
+        for item in &due {
+            let mut counted = item.clone();
+            counted.attempts = counted.attempts.saturating_add(1);
+            self.installs.update(&counted);
+        }
+        due
     }
 
     /// Record the outcome of an install Kotlin attempted. `ok`/`terminal` clear
@@ -1038,22 +1409,30 @@ impl Warden {
     /// queued for the next tick (a transient failure — the enactors are
     /// idempotent, so a retry of an already-present version is a no-op success).
     pub fn install_result(&self, req_id: &str, status: &str, reason: &str) {
-        if matches!(status, "ok" | "terminal") {
+        let Some(mut item) = self.installs.get(req_id) else {
+            return;
+        };
+        if status == "ok" || (status == "terminal" && item.source != "url") {
             self.installs.remove(req_id);
             return;
         }
         // Transient: it stays queued and retries — but RECORD that it failed,
         // and why. A directive retrying forever in silence is what let a phone
         // sit two days behind while the guardian saw nothing but an Update
-        // button that kept coming back (2026-07-24..26).
-        if let Some(mut item) = self.installs.get(req_id) {
-            item.attempts = item.attempts.saturating_add(1);
-            item.last_error = (!reason.is_empty()).then(|| {
-                // Bounded: this goes out on STATUS.
-                reason.chars().take(120).collect::<String>()
-            });
-            self.installs.update(&item);
+        // button that kept coming back (2026-07-24..26). The attempt itself
+        // was counted when it was drained.
+        item.last_error = (!reason.is_empty()).then(|| {
+            // Bounded: this goes out on STATUS.
+            reason.chars().take(120).collect::<String>()
+        });
+        if status == "terminal" {
+            // A url update the platform refused for good stays, marked, so
+            // the standing clause does not park it afresh and download it
+            // again every round; it is tried again after a long back-off.
+            item.terminal = true;
+            item.retry_at = Some(now_unix_ms() / 1000 + TERMINAL_RETRY_SECS);
         }
+        self.installs.update(&item);
     }
 
     /// Has a guardian said no since we last looked? True at most once per
@@ -1181,22 +1560,30 @@ impl Warden {
     /// is healthy. Deliberately reports the DIRECTIVE, not the app inventory —
     /// per-app detail is not the guardian's business (see the per-device memo).
     pub fn install_health(&self, now: u64) -> String {
+        // An attempt is counted as it starts, so the first one in flight is
+        // not yet news; a failure, or a second attempt, is.
         let worst = self
             .installs
             .list(now)
             .into_iter()
-            .filter(|i| i.attempts > 0)
+            .filter(|i| i.attempts > 1 || i.last_error.is_some() || i.terminal)
             .min_by_key(|i| i.at);
         match worst {
             None => String::new(),
-            Some(i) => serde_json::json!({
-                "packageName": i.package_name,
-                "versionCode": i.version_code,
-                "attempts": i.attempts,
-                "sinceUnix": i.at,
-                "lastError": i.last_error,
-            })
-            .to_string(),
+            Some(i) => {
+                let mut v = serde_json::json!({
+                    "packageName": i.package_name,
+                    "versionCode": i.version_code,
+                    "attempts": i.attempts,
+                    "sinceUnix": i.at,
+                    "lastError": i.last_error,
+                });
+                if i.terminal {
+                    v["terminal"] = serde_json::Value::Bool(true);
+                    v["retryAtUnix"] = serde_json::json!(i.retry_at);
+                }
+                v.to_string()
+            }
         }
     }
 
@@ -1937,10 +2324,10 @@ impl Warden {
         let Some(subject) = self.subject else {
             return String::new();
         };
-        let Ok(clauses) = self.child_clauses.clauses_for_strict(&subject.to_hex()) else {
+        let Ok(found) = self.ward_clauses(&subject.to_hex()) else {
             return String::new();
         };
-        let (schedule, budget) = resolve_effective(&clauses, &self.ledger_tz);
+        let (schedule, budget) = resolve_effective(&found, &self.ledger_tz);
         // A valid `buckets` clause is its own liveness signal here too — the
         // same fourth condition `tick()`/`time_left()` already carry (Task 9
         // review round): this is the D8 "Your charter" mirror BOTH the phone
@@ -2069,9 +2456,10 @@ impl Warden {
             charter_proto::ClauseKind::Lifeline.store_key(),
         );
         // NUMBERS stay fail-closed — a body that doesn't validate must never
-        // render a garbage dial string. BREAK-GLASS does not: a device with no
-        // lifeline clause (or a broken one) still gets the escape hatch, or the
-        // ward has no way out when the device can't reach the relay. So an
+        // render a garbage dial string. BREAK-GLASS and the EMERGENCY-SERVICES
+        // button do not: a device with no lifeline clause (or a broken one)
+        // still gets the escape hatch and the platform's emergency number, or
+        // the ward has no way out when the device can't reach the relay. So an
         // absent/unusable clause yields a view with the safety net and nothing
         // else, rather than no view at all.
         let parsed = match &stored {
@@ -2083,7 +2471,7 @@ impl Warden {
         let Some(parsed) = parsed else {
             return serde_json::json!({
                 "numbers": [],
-                "emergencyServices": false,
+                "emergencyServices": true,
                 "torch": false,
                 "breakGlass": charter_proto::BreakGlassCfg::safety_net(),
             })
@@ -2096,7 +2484,9 @@ impl Warden {
         // mean no way to call a guardian — the one thing that must not break).
         serde_json::json!({
             "numbers": parsed.numbers,
-            "emergencyServices": parsed.emergency_services.unwrap_or(false),
+            // Absent means ON: only an explicit `false` hides the emergency
+            // number, so a family that never opened the lifeline still has one.
+            "emergencyServices": parsed.emergency_services.unwrap_or(true),
             "torch": parsed.torch.unwrap_or(false),
             // Absent means ON (see `BreakGlassCfg::safety_net`), so a guardian
             // who configured numbers but never thought about the escape hatch
@@ -2248,35 +2638,75 @@ impl Warden {
     /// an already-present version, and a device at-or-past the clause does
     /// nothing. Invalid bodies are ignored fail-closed.
     pub fn check_self_update(&mut self, now: u64) {
+        // A clause that will not read says nothing about what is wanted: the
+        // queue and its back-off stand until it reads again.
+        let Ok(wanted) = self.self_update_wanted() else {
+            eprintln!(
+                "charter: the update clause could not be read; leaving the install queue as it is"
+            );
+            return;
+        };
+        // A url install no current clause names is dropped: superseded by a
+        // newer one, withdrawn, or already reached.
+        for item in self.installs.list(now) {
+            if item.source == "url" && wanted.as_ref().map(|w| &w.req_id) != Some(&item.req_id) {
+                self.installs.remove(&item.req_id);
+            }
+        }
+        let Some(mut want) = wanted else {
+            return;
+        };
+        want.at = now;
+        match self.installs.get(&want.req_id) {
+            None => self.installs.put(&want),
+            // The same archive re-issued with another url: use it, and a
+            // refusal that may have been the old url's is tried again now.
+            Some(mut have) if have.url != want.url => {
+                have.url = want.url;
+                have.terminal = false;
+                have.retry_at = None;
+                self.installs.update(&have);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The self-update the stored `update` clause asks for, if it is valid,
+    /// for this app, and newer than what runs. `Err` when the clause cannot be
+    /// read.
+    fn self_update_wanted(&self) -> Result<Option<crate::install::PendingInstall>, ()> {
         let Some(subject) = self.subject else {
-            return;
+            return Ok(None);
         };
-        let stored = self.child_clauses.get_child_clause(
-            &subject.to_hex(),
-            charter_proto::ClauseKind::Update.store_key(),
-        );
-        let Ok(Some(body)) = stored else {
-            return;
+        let Some(body) = self
+            .child_clauses
+            .get_child_clause(
+                &subject.to_hex(),
+                charter_proto::ClauseKind::Update.store_key(),
+            )
+            .map_err(|_| ())?
+        else {
+            return Ok(None);
         };
-        let body = match serde_json::from_str::<charter_proto::UpdateAppBody>(&body) {
-            Ok(b) => b,
-            Err(_) => return,
-        };
+        Ok(self.self_update_from(&body))
+    }
+
+    /// [`Warden::self_update_wanted`] for a stored body.
+    fn self_update_from(&self, body: &str) -> Option<crate::install::PendingInstall> {
+        let body = serde_json::from_str::<charter_proto::UpdateAppBody>(body).ok()?;
         // An unknown body version installs nothing (fail-closed): serde drops
         // fields it does not know, so a future shape could otherwise read as
         // a perfectly valid v1 directive.
         if body.v != charter_proto::CLAUSE_VERSION
             || body.validate().is_err()
             || body.package_name != OWN_PACKAGE
+            || body.version_code <= self.app_version_code
         {
-            return;
-        }
-        if body.version_code <= self.app_version_code {
-            return;
+            return None;
         }
         // The queue is filename-keyed and hex-guarded; the archive digest is
         // the natural key — same artifact, same directive, idempotent.
-        self.installs.put(&crate::install::PendingInstall {
+        Some(crate::install::PendingInstall {
             req_id: body.apk_sha256.to_hex(),
             package_name: body.package_name.clone(),
             version_code: Some(body.version_code),
@@ -2284,10 +2714,12 @@ impl Warden {
             source: "url".into(),
             url: Some(body.url.clone()),
             apk_sha256: Some(body.apk_sha256.to_hex()),
-            at: now,
+            at: 0,
             attempts: 0,
             last_error: None,
-        });
+            terminal: false,
+            retry_at: None,
+        })
     }
 
     /// The ward's effective web-content policy rendered as a `DnsFilterPlan`
@@ -2374,6 +2806,36 @@ impl Warden {
         let eff = charter_content::evaluate_content_json(&clause_json, &lists);
         let plan = charter_webpolicy::render_dns_filter(&eff);
         wrap_plan(&plan)
+    }
+
+    /// Kotlin's report of the other visible packages (a JSON string array).
+    /// Anything that will not parse reads as none.
+    pub fn set_visible_packages(&mut self, json: &str) {
+        self.visible_pkgs = serde_json::from_str(json).unwrap_or_default();
+    }
+
+    /// Kotlin's report of the apps a rule names that it cannot suspend (a
+    /// JSON string array), carried in STATUS. Anything that will not parse
+    /// reads as none; the list is sorted, deduplicated and bounded.
+    pub fn set_unenforceable_apps(&mut self, json: &str) {
+        let mut pkgs: Vec<String> = serde_json::from_str::<Vec<String>>(json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p.len() <= 256)
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        pkgs.truncate(16);
+        self.unenforceable_apps = pkgs;
+    }
+
+    /// Kotlin reports, every tick, whether the platform grants this app usage
+    /// access. Without it the foreground cannot be read: the tick then charges
+    /// all screen-on time to the budget, and after a short grace locks a ward
+    /// with a budget or groups until it is back. STATUS says so.
+    pub fn set_usage_access(&mut self, held: bool) {
+        self.usage_access_off = !held;
     }
 
     /// Kotlin reports the device's default browser package (resolved from the
@@ -2595,7 +3057,17 @@ impl Warden {
     /// `Debug` string `RateLimited("…")`, so every refusal read "Couldn't
     /// reach your guardian" — telling a ward who had asked twelve times to
     /// try again at once.
+    ///
+    /// The whole ask under whatever lock the caller holds (tests); production
+    /// goes through [`submit_request_locked`].
+    #[cfg(test)]
     pub fn submit_request(&self, op: &str, params_json: &str) -> Result<String, SubmitError> {
+        self.prepare_submit(op, params_json)?.send()
+    }
+
+    /// Validate an ask and take what sending it needs, so the send itself
+    /// can run with the warden lock released ([`submit_request_locked`]).
+    fn prepare_submit(&self, op: &str, params_json: &str) -> Result<PreparedSubmit, SubmitError> {
         let broker = self
             .broker
             .as_ref()
@@ -2629,10 +3101,12 @@ impl Warden {
                 .map_err(|e| invalid(format!("bad app.open params: {e}")))?;
             p.validate().map_err(|e| invalid(format!("{e:?}")))?;
         }
-        self.rt
-            .block_on(broker.submit(op, params, None))
-            .map(|id| id.to_hex())
-            .map_err(SubmitError::from_broker)
+        Ok(PreparedSubmit {
+            broker: broker.clone(),
+            rt: self.rt.clone(),
+            op,
+            params,
+        })
     }
 
     /// Newest-first request records (the child/UI surface).
@@ -2995,10 +3469,11 @@ impl Warden {
     /// (`put_clause` keeps the monotonic issuedAt floor).
     fn mirror_ward_clauses(&self) {
         let Some(subject) = self.subject else { return };
-        let Ok(clauses) = self.child_clauses.clauses_for_strict(&subject.to_hex()) else {
+        // The readable ones: an unreadable kind is simply not mirrored.
+        let Ok(found) = self.child_clauses.clauses_for(&subject.to_hex()) else {
             return;
         };
-        for (kind, json) in clauses {
+        for (kind, json) in found.clauses {
             let issued_at = serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
                 .and_then(|v| v.get("issuedAt").and_then(|x| x.as_u64()))
@@ -3062,6 +3537,8 @@ impl Warden {
                     // A screen-lock reset's outcome, or the lock's own state,
                     // is what a guardian standing over "Reset screen lock"
                     // is waiting to see; each changes only on an event.
+                    || (self.last_status.is_some()
+                        && self.last_status_extras != self.status_extras())
                     || self.last_status.as_ref().is_some_and(|last| {
                         last.screen_lock_secure != status.screen_lock_secure
                             || last.screen_lock_reset_ready != status.screen_lock_reset_ready
@@ -3129,11 +3606,9 @@ impl Warden {
     /// The ward's live STATUS payload, when enough state exists to report one.
     fn build_status(&self, now: u64) -> Option<StatusPayload> {
         let subject = self.subject?;
-        let clauses = self
-            .child_clauses
-            .clauses_for_strict(&subject.to_hex())
-            .ok()?;
-        let (schedule, budget) = resolve_effective(&clauses, &self.ledger_tz);
+        let found = self.ward_clauses(&subject.to_hex()).ok()?;
+        let clauses = &found.clauses;
+        let (schedule, budget) = resolve_effective(&found, &self.ledger_tz);
         let source = if schedule.is_some() || budget.is_some() {
             PolicySource::Guardian
         } else {
@@ -3143,7 +3618,7 @@ impl Warden {
         // The same verdict the tick enforces (§Times), so STATUS cannot say
         // "unlocked" for a span the tick locked (or the reverse) at a
         // named-time boundary.
-        let times = times_from(&clauses);
+        let times = times_from(clauses);
         // Before the first tick the ledgers are unloaded; report zeros rather
         // than skip — the heartbeat must beat even on an idle, fresh boot.
         let (used_today, verdict) = match (usage, extension) {
@@ -3433,18 +3908,24 @@ impl Warden {
                     enforce_mode: self.mode.as_str().into(),
                     active_time: None,
                     active_label: None,
+                    held: false,
                 }]
             }
             Some(s) => s,
         };
         let subject_hex = subject.to_hex();
 
-        let clauses = match self.child_clauses.clauses_for_strict(&subject_hex) {
+        // One unreadable kind no longer holds the whole ward: an unreadable
+        // time clause fail-safes (locks) through the resolver, and every other
+        // kind keeps working. Only a store that cannot be walked, or a
+        // stand-down that cannot be read, holds (I22).
+        let found = match self.ward_clauses(&subject_hex) {
             Ok(c) => c,
-            // I22: an unreadable store preserves prior state, skips accrual.
             Err(_) => return self.hold_decision(&subject_hex),
         };
-        let (schedule, budget) = resolve_effective(&clauses, &self.ledger_tz);
+        self.unreadable_kinds = found.unreadable.clone();
+        let clauses = &found.clauses;
+        let (schedule, budget) = resolve_effective(&found, &self.ledger_tz);
         // The stand-down is consulted BEFORE the inert early-return: a paired
         // ward with no time rules yet is still stoppable ("an unbounded
         // charter is capped too"). Going inert first while STATUS reported
@@ -3460,7 +3941,18 @@ impl Warden {
         // is internally consistent even if the clause store were to change
         // mid-tick.
         let buckets = self.buckets_clause();
-        if schedule.is_none() && budget.is_none() && stand_down.is_none() && buckets.is_none() {
+        // Any enforceable clause is a charter, not only a time one: a family
+        // that set only blocked apps, web rules or saved networks still needs
+        // the Device Owner baseline, or the ward resets the phone, boots to
+        // safe mode or adds a user round them.
+        let stored: Vec<u16> = clauses
+            .iter()
+            .map(|(k, _)| *k)
+            .chain(found.unreadable.iter().copied())
+            .collect();
+        let enforceable =
+            any_enforceable(&stored) || schedule.is_some() || budget.is_some() || buckets.is_some();
+        if !enforceable && stand_down.is_none() {
             // Inert: no charter for this ward — configured=false, so Kotlin
             // applies no restrictions (I17). Does NOT latch ever_configured.
             return vec![dto::ChildDecision {
@@ -3473,6 +3965,7 @@ impl Warden {
                 enforce_mode: self.mode.as_str().into(),
                 active_time: None,
                 active_label: None,
+                held: false,
             }];
         }
         // A charter exists for this ward — latch it so a later unreadable tick
@@ -3481,8 +3974,8 @@ impl Warden {
         // buckets-only charter is a genuine, signed charter too (D3-equivalent:
         // "Play is an hour a day" and nothing else) — it latches exactly like
         // schedule/budget.
-        if schedule.is_some() || budget.is_some() || buckets.is_some() {
-            self.ever_configured = true;
+        if enforceable {
+            self.latch_configured();
         }
 
         // Key the usage ledger's day/week keys — screen AND bucket meters
@@ -3508,13 +4001,21 @@ impl Warden {
                 WeekStart::Mon,
             ),
         };
-        self.ensure_ledgers(&tz, week_start, now);
+        // A ledger that would not read is never written over. A fresh one
+        // stands in for it, so the schedule, stand-down and app and web rules
+        // decide as ever; only the budget and group limits, which live in the
+        // ledger, are stood in for by the lock after a grace (below).
+        let ledger_unreadable = self.load_ledgers(&tz, week_start, now);
 
         // Credit the interval on the PRIOR lock state, then decide.
         let elapsed = self.elapsed_since(now);
-        let activity = if self.enforcer.is_locked() {
+        // Without usage access the foreground cannot be read, so every lit
+        // second counts as use: the meter must not stop because it was blinded.
+        let activity = if self.enforcer.is_locked() || self.usage_access_locked {
             Activity::FrozenByCharter
-        } else if active_subject_hex == Some(subject_hex.as_str()) && screen_interactive {
+        } else if screen_interactive
+            && (active_subject_hex == Some(subject_hex.as_str()) || self.usage_access_off)
+        {
             Activity::Active
         } else {
             Activity::Idle
@@ -3553,20 +4054,27 @@ impl Warden {
         // in a time that does not count (§Times): the bucket's CAP still
         // applies there (`bucket_suspensions` is untouched), it just is not
         // spent by that time.
+        //
+        // Every visible app counts, not only the latest resumed one: a video in
+        // picture-in-picture or one half of a split screen is still being
+        // used, and its group is charged once however many of its apps show.
         if activity == Activity::Active && counts {
-            if let Some(fg) = foreground_pkg {
-                if let Some(bk) = buckets.as_ref() {
-                    if let Some(b) = charter_schedule::bucket_for_app(bk, fg) {
-                        let id = b.id.clone();
-                        if let Some(u) = self.usage.as_mut() {
-                            u.credit_app_bucket(now, &id, elapsed);
-                        }
+            if let Some(bk) = buckets.as_ref() {
+                let ids: std::collections::BTreeSet<String> = foreground_pkg
+                    .into_iter()
+                    .chain(self.visible_pkgs.iter().map(String::as_str))
+                    .filter_map(|pkg| charter_schedule::bucket_for_app(bk, pkg))
+                    .map(|b| b.id.clone())
+                    .collect();
+                if let Some(u) = self.usage.as_mut() {
+                    for id in ids {
+                        u.credit_app_bucket(now, &id, elapsed);
                     }
                 }
             }
         }
 
-        let times = times_from(&clauses);
+        let times = times_from(clauses);
         let known = crate::times::known_in(times.as_ref());
         // Is the schedule closed right now, by the TIMES evaluator? An unknown
         // tag is closed (the classic evaluator calls it open), so the routing
@@ -3578,6 +4086,36 @@ impl Warden {
             )
         });
 
+        // The broker-verified cross-device usage view (USAGE_SYNC, B3): the
+        // budget draws down the POOLED spend; absent/stale → local-only.
+        let pooled =
+            charter_spine::usage_pool::load_consolidated_from(&self.child_clauses, &subject_hex);
+
+        // Out-of-window, a granted extension burns wall-clock (the fail-open
+        // fix: "+30m past curfew" must count down and re-lock, not freeze at
+        // 30:00 until midnight). What burns is whatever the device is running
+        // OFF this tick: Free's schedule pool while the schedule is closed
+        // (an unknown tag included), or the named pool carrying it as that
+        // time. Never both, and nothing while a window decides.
+        //
+        // The interval is charged BEFORE this tick's grants land, to the pool
+        // that carried it: a grant is never charged for time before it
+        // arrived. The part of the interval after a grant arrived is charged
+        // below, once it has landed.
+        let pre_burn = if elapsed > 0 {
+            self.burn_interval(
+                &schedule,
+                &budget,
+                &times,
+                pooled.as_ref(),
+                stand_down,
+                now,
+                elapsed,
+            )
+        } else {
+            (false, None, 0)
+        };
+
         // Drain verified time-extensions (broker enactor deposits) into the
         // ONE enforcing ledger — idempotent by reqId (I13). Newly-applied
         // minutes ride the decision as a Granted effect so the child hears
@@ -3587,12 +4125,30 @@ impl Warden {
         // whole-device routing credits the schedule/budget pool the enactor
         // decided on (mirrors charterd's drain, runtime.rs ~1467).
         let mut granted_minutes: u32 = 0;
+        // Where usage stood as this tick's grants land: the floor a budget
+        // grant is measured from (see [`apply_device`]).
+        let used_now = self
+            .usage
+            .as_ref()
+            .map(|u| (u.used_today(now), u.used_week(now)));
+        // The earliest arrival among grants newly landed this tick.
+        let mut landed_at: Option<i64> = None;
         {
             let pending: Vec<_> = self
                 .inbox
                 .lock()
                 .map(|mut v| v.drain(..).collect())
                 .unwrap_or_default();
+            // A stand-in would lose them when it is dropped: they wait in
+            // the inbox for the real ledger.
+            let pending = if self.extension_stand_in {
+                if let Ok(mut v) = self.inbox.lock() {
+                    v.extend(pending);
+                }
+                Vec::new()
+            } else {
+                pending
+            };
             if let Some(e) = self.extension.as_mut() {
                 for p in pending {
                     match (&p.bucket_id, p.dim, &p.time_id) {
@@ -3602,13 +4158,15 @@ impl Warden {
                             }
                         }
                         (None, Some(dim), _) => {
-                            if e.apply(p.at, &p.req_id, p.minutes, dim) {
+                            if apply_device(e, used_now, p.at, &p.req_id, p.minutes, dim) {
                                 granted_minutes += p.minutes as u32;
+                                landed_at = Some(landed_at.map_or(p.at, |t| t.min(p.at)));
                             }
                         }
                         (None, None, Some(time_id)) => {
-                            granted_minutes += land_typed(
+                            let landed = land_typed(
                                 e,
+                                used_now,
                                 p.at,
                                 &p.req_id,
                                 p.minutes,
@@ -3616,6 +4174,10 @@ impl Warden {
                                 &known,
                                 schedule_closed,
                             );
+                            if landed > 0 {
+                                granted_minutes += landed;
+                                landed_at = Some(landed_at.map_or(p.at, |t| t.min(p.at)));
+                            }
                         }
                         // Malformed deposit (none set) — nothing to apply.
                         (None, None, None) => {}
@@ -3629,7 +4191,13 @@ impl Warden {
         // math, the time-left readout and STATUS all need no new cases. The
         // clause is re-read every tick; the ledger's idempotency (by the gift's
         // own id) is what makes that apply exactly once.
-        if let Some(gift) = self.gift_now(now as u64) {
+        // Not into a stand-in: a fresh one each tick would give it again.
+        let gift = if self.extension_stand_in {
+            None
+        } else {
+            self.gift_now(now as u64)
+        };
+        if let Some(gift) = gift {
             let GiftNow {
                 id: gift_id,
                 minutes,
@@ -3659,8 +4227,16 @@ impl Warden {
                 // Typed (§Times): its own pool, and an unknown id enacts
                 // nothing — NOT the groupId fallback above.
                 if let Some(e) = self.extension.as_mut() {
-                    granted_minutes +=
-                        land_typed(e, now, &gift_id, minutes, time, &known, schedule_closed);
+                    granted_minutes += land_typed(
+                        e,
+                        used_now,
+                        now,
+                        &gift_id,
+                        minutes,
+                        time,
+                        &known,
+                        schedule_closed,
+                    );
                 }
             } else {
                 // Route like the shade's ask does: minutes charged to the
@@ -3672,44 +4248,37 @@ impl Warden {
                     charter_schedule::Dimension::Budget
                 };
                 if let Some(e) = self.extension.as_mut() {
-                    if e.apply(now, &gift_id, minutes, dim) {
+                    if apply_device(e, used_now, now, &gift_id, minutes, dim) {
                         granted_minutes += minutes as u32;
                     }
                 }
             }
         }
 
-        // The broker-verified cross-device usage view (USAGE_SYNC, B3): the
-        // budget draws down the POOLED spend; absent/stale → local-only.
-        let pooled =
-            charter_spine::usage_pool::load_consolidated_from(&self.child_clauses, &subject_hex);
-
-        // Out-of-window, a granted extension burns wall-clock (the fail-open
-        // fix: "+30m past curfew" must count down and re-lock, not freeze at
-        // 30:00 until midnight). What burns is whatever the device is running
-        // OFF this tick: Free's schedule pool while the schedule is closed
-        // (an unknown tag included), or the named pool carrying it as that
-        // time. Never both, and nothing while a window decides.
-        if elapsed > 0 {
-            let pre = match (self.usage.as_ref(), self.extension.as_ref()) {
-                (Some(u), Some(e)) => Some(crate::times::assess(&crate::times::TimesInputs {
-                    now,
-                    schedule: schedule.as_ref(),
-                    budget: budget.as_ref(),
-                    times: times.as_ref(),
-                    usage: u,
-                    extension: e,
-                    consolidated: pooled.as_ref(),
+        // The span since the earliest grant arrived, inside this interval, is
+        // charged to whatever runs now that it has landed, less what the pool
+        // that ran before already paid: that pool is spent first, so only the
+        // tail of the interval it did not cover is left to charge.
+        if let Some(at) = landed_at {
+            let since = (now - at.max(now - elapsed as i64)).max(0) as u64;
+            let span = since.min(elapsed.saturating_sub(pre_burn.2));
+            if span > 0 {
+                let post = self.burn_interval(
+                    &schedule,
+                    &budget,
+                    &times,
+                    pooled.as_ref(),
                     stand_down,
-                })),
-                _ => None,
-            };
-            if let (Some(pre), Some(e)) = (pre, self.extension.as_mut()) {
-                if pre.burn_schedule_pool {
-                    e.burn_schedule(now, elapsed);
-                }
-                if let crate::times::Run::NamedPool(id) = &pre.run {
-                    e.burn_time(now, id, elapsed);
+                    now,
+                    0,
+                );
+                if let Some(e) = self.extension.as_mut() {
+                    if post.0 {
+                        e.burn_schedule(now, span);
+                    }
+                    if let Some(id) = &post.1 {
+                        e.burn_time(now, id, span);
+                    }
                 }
             }
         }
@@ -3757,9 +4326,34 @@ impl Warden {
         // the guardian already knows (audit spooled at activation). When it
         // expires the very next tick re-locks: nothing is forgiven, only
         // deferred.
+        // Usage access off for the grace on a ward with a budget or groups:
+        // the meter is blind, so the lock stands in for it until it is back.
+        // Beneath the break-glass override below, which outranks it.
+        let metered = budget.is_some() || buckets.is_some();
+        let spent = self.spend_usage_access_grace(now);
+        let blind = self.usage_access_off && metered && spent >= USAGE_ACCESS_GRACE_SECS;
+        self.usage_access_locked = false;
+        if blind && !decision.locked {
+            decision.locked = true;
+            decision.reason = USAGE_ACCESS_REASON.into();
+            self.usage_access_locked = true;
+        }
+        // Likewise a budget or group limit whose ledger will not read, once
+        // the grace is out.
+        if ledger_unreadable
+            && metered
+            && !decision.locked
+            && self
+                .ledger_unreadable_since
+                .is_some_and(|t| now - t >= LEDGER_GRACE_SECS)
+        {
+            decision.locked = true;
+            decision.reason = LEDGER_UNREADABLE_REASON.into();
+        }
         if self.break_glass_open(now as u64) {
             decision.locked = false;
             decision.reason = "breakglass".into();
+            self.usage_access_locked = false;
         }
 
         // Out-of-hours (spec 2026-08-03): the device is locked, the
@@ -3835,11 +4429,12 @@ impl Warden {
             Some(s) => s,
             None => return dto::TimeLeftView::unknown(),
         };
-        let clauses = match self.child_clauses.clauses_for_strict(&subject.to_hex()) {
+        let found = match self.ward_clauses(&subject.to_hex()) {
             Ok(c) => c,
             Err(_) => return dto::TimeLeftView::unknown(),
         };
-        let (schedule, budget) = resolve_effective(&clauses, &self.ledger_tz);
+        let clauses = &found.clauses;
+        let (schedule, budget) = resolve_effective(&found, &self.ledger_tz);
         // Same order as the tick: a standing stand-down means there IS a view
         // to report, even for a ward with no time rules. A valid `buckets`
         // clause is its own liveness signal too — tick()'s fourth condition,
@@ -3867,7 +4462,7 @@ impl Warden {
         );
         // The same verdict the tick enforces (§Times): the classic
         // `compute_remaining` would run a tagged window as Free.
-        let times = times_from(&clauses);
+        let times = times_from(clauses);
         let verdict = crate::times::assess(&crate::times::TimesInputs {
             now,
             schedule: schedule.as_ref(),
@@ -4025,11 +4620,8 @@ impl Warden {
 
     fn budget_now(&self) -> Option<GrantBudget> {
         let subject = self.subject?;
-        let clauses = self
-            .child_clauses
-            .clauses_for_strict(&subject.to_hex())
-            .ok()?;
-        resolve_effective(&clauses, &self.ledger_tz).1
+        let found = self.ward_clauses(&subject.to_hex()).ok()?;
+        resolve_effective(&found, &self.ledger_tz).1
     }
 
     /// Which packages may keep playing through the lock, and how long is left.
@@ -4147,11 +4739,8 @@ impl Warden {
 
     fn schedule_now(&self) -> Option<GrantSchedule> {
         let subject = self.subject?;
-        let clauses = self
-            .child_clauses
-            .clauses_for_strict(&subject.to_hex())
-            .ok()?;
-        resolve_effective(&clauses, &self.ledger_tz).0
+        let found = self.ward_clauses(&subject.to_hex()).ok()?;
+        resolve_effective(&found, &self.ledger_tz).0
     }
 
     /// The sole ward's schedule, budget and `times` clause, plus the verdict
@@ -4176,11 +4765,18 @@ impl Warden {
         let Some(subject) = self.subject else {
             return Ok(None);
         };
-        let clauses = self
-            .child_clauses
-            .clauses_for_strict(&subject.to_hex())
+        let found = self
+            .ward_clauses(&subject.to_hex())
             .map_err(|e| format!("clauses unreadable: {e:?}"))?;
-        let ctx = TimesCtx::from_clauses(&clauses, &self.ledger_tz);
+        // The per-app and web policies are composed over the time running: one
+        // that cannot be read must not hand them Free's alone.
+        if found
+            .unreadable
+            .contains(&charter_proto::ClauseKind::Times.store_key())
+        {
+            return Err("times clause unreadable".into());
+        }
+        let ctx = TimesCtx::from_clauses(&found, &self.ledger_tz);
         let (tmp_u, tmp_e);
         let (usage, extension) = match (self.usage.as_ref(), self.extension.as_ref()) {
             (Some(u), Some(e)) => (u, e),
@@ -4266,33 +4862,303 @@ impl Warden {
         Ok((composed, named))
     }
 
+    /// Load the ledgers on first use. A snapshot that cannot be READ leaves
+    /// its ledger unloaded, so the tick holds and the next one tries again:
+    /// starting afresh would write an empty ledger over the real one. One that
+    /// reads but will not decode is damaged for good: it is copied aside first
+    /// (and held if even that fails), then a fresh ledger starts.
     fn ensure_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) {
+        if (self.usage.is_none() || self.extension.is_none())
+            && !self.bind_ledgers(tz, week_start, now)
+        {
+            // Whose they are cannot be read: hold them unloaded, as for a
+            // ledger that will not read.
+            self.ledger_tz = tz.to_string();
+            self.ledger_week_start = week_start;
+            return;
+        }
         if self.usage.is_none() {
-            let restored = self
-                .usage_store
-                .load_snapshot()
-                .ok()
-                .flatten()
-                .and_then(|s| UsageLedger::from_snapshot(&s));
-            let mut u = restored.unwrap_or_else(|| UsageLedger::new(tz, week_start, now));
-            u.reconcile(tz, week_start, now);
-            self.usage = Some(u);
+            let loaded = self.usage_store.load_snapshot();
+            if let Some(restored) = restore_ledger(&self.base, "usage.json", loaded, now, |s| {
+                UsageLedger::from_snapshot(s)
+            }) {
+                let mut u = restored.unwrap_or_else(|| UsageLedger::new(tz, week_start, now));
+                u.reconcile(tz, week_start, now);
+                self.usage = Some(u);
+            }
         } else if self.ledger_tz != tz || self.ledger_week_start != week_start {
             if let Some(u) = self.usage.as_mut() {
                 u.reconcile(tz, week_start, now);
             }
         }
+        // Usage of an unknown owner is kept only to the end of its day.
+        if let Some(day) = self.usage_provisional_day.clone() {
+            let zone: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+            if self.usage.is_some() && charter_schedule::day_key(zone, now) != day {
+                eprintln!(
+                    "charter: the day of usage kept without an owner is over; starting afresh"
+                );
+                self.usage = Some(UsageLedger::new(tz, week_start, now));
+                self.usage_written = None;
+                self.usage_provisional_day = None;
+                let _ = std::fs::remove_file(usage_provisional_path(&self.base));
+            }
+        }
         if self.extension.is_none() {
-            let restored = self
-                .extension_store
-                .load_snapshot()
-                .ok()
-                .flatten()
-                .and_then(|s| ExtensionLedger::from_snapshot(&s));
-            self.extension = Some(restored.unwrap_or_else(|| ExtensionLedger::new(tz, now)));
+            let loaded = self.extension_store.load_snapshot();
+            if let Some(restored) = restore_ledger(&self.base, "extension.json", loaded, now, |s| {
+                ExtensionLedger::from_snapshot(s)
+            }) {
+                self.extension = Some(restored.unwrap_or_else(|| ExtensionLedger::new(tz, now)));
+            }
+        }
+        // The extension ledger's day rolls on the same tz as the usage one: a
+        // restored ledger, or a tz the guardian has since changed, is re-keyed
+        // (today's grants kept, a past day's rolled off). A no-op when equal.
+        if let Some(e) = self.extension.as_mut() {
+            e.reconcile(tz, now);
         }
         self.ledger_tz = tz.to_string();
         self.ledger_week_start = week_start;
+    }
+
+    /// Which extension pool carries the device right now, by the ledgers as
+    /// they stand, and charge it up to `elapsed`: `(Free's schedule pool runs,
+    /// the named time's pool that runs, seconds actually charged)`.
+    #[allow(clippy::too_many_arguments)]
+    fn burn_interval(
+        &mut self,
+        schedule: &Option<GrantSchedule>,
+        budget: &Option<GrantBudget>,
+        times: &Option<charter_proto::GrantTimes>,
+        pooled: Option<&charter_schedule::ConsolidatedUsage>,
+        stand_down: Option<charter_schedule::enforcer::StandDown>,
+        now: i64,
+        elapsed: u64,
+    ) -> (bool, Option<String>, u64) {
+        let (Some(u), Some(e)) = (self.usage.as_ref(), self.extension.as_ref()) else {
+            return (false, None, 0);
+        };
+        let v = crate::times::assess(&crate::times::TimesInputs {
+            now,
+            schedule: schedule.as_ref(),
+            budget: budget.as_ref(),
+            times: times.as_ref(),
+            usage: u,
+            extension: e,
+            consolidated: pooled,
+            stand_down,
+        });
+        let named = match v.run {
+            crate::times::Run::NamedPool(id) => Some(id),
+            _ => None,
+        };
+        let mut charged = 0;
+        if elapsed > 0 {
+            if let Some(e) = self.extension.as_mut() {
+                if v.burn_schedule_pool {
+                    let before = e.schedule_extra_secs(now);
+                    e.burn_schedule(now, elapsed);
+                    charged += before - e.schedule_extra_secs(now);
+                }
+                if let Some(id) = &named {
+                    let before = e.time_extra_secs(now, id);
+                    e.burn_time(now, id, elapsed);
+                    charged += before.saturating_sub(e.time_extra_secs(now, id));
+                }
+            }
+        }
+        (v.burn_schedule_pool, named, charged)
+    }
+
+    /// Add the time usage access has been off since the last tick to today's
+    /// total, by the ledger's day, and return the total. The grace is one
+    /// per day however often access comes back, and survives a restart.
+    fn spend_usage_access_grace(&mut self, now: i64) -> i64 {
+        let tz: chrono_tz::Tz = self.ledger_tz.parse().unwrap_or(chrono_tz::UTC);
+        let day = charter_schedule::day_key(tz, now);
+        let before = self.usage_access_spent.clone();
+        let rolled = self.usage_access_spent.0 != day;
+        if rolled {
+            self.usage_access_spent = (day, 0);
+        }
+        if self.usage_access_off {
+            // A new day starts its grace at this tick, not before midnight.
+            if let Some(t) = self.usage_access_seen_at.filter(|_| !rolled) {
+                let dt = (now - t).clamp(0, MAX_TICK_ELAPSED_SECS);
+                let spent = &mut self.usage_access_spent.1;
+                *spent = (*spent + dt).min(USAGE_ACCESS_GRACE_SECS);
+            }
+            self.usage_access_seen_at = Some(now);
+        } else {
+            self.usage_access_seen_at = None;
+        }
+        // Written only when it moves (a day roll, or off-time inside the
+        // grace), so at most a few times a day.
+        if self.usage_access_spent != before && self.usage_access_spent.1 != 0 {
+            save_usage_access_spent(&self.base, &self.usage_access_spent);
+        }
+        self.usage_access_spent.1
+    }
+
+    /// Load the ledgers for a tick; `true` while one is a stand-in. A stand-in
+    /// from the last tick is dropped first, so the real one is read again. If
+    /// reads still fail after [`LEDGER_MOVE_ASIDE_SECS`] the unreadable file
+    /// is moved aside (never written over) and a fresh ledger starts; if even
+    /// the move fails the stand-in, and the lock, stay.
+    fn load_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) -> bool {
+        if self.usage_stand_in {
+            self.usage = None;
+            self.usage_stand_in = false;
+        }
+        if self.extension_stand_in {
+            self.extension = None;
+            self.extension_stand_in = false;
+        }
+        self.ensure_ledgers(tz, week_start, now);
+        if self.usage.is_some() && self.extension.is_some() {
+            self.ledger_unreadable_since = None;
+            return false;
+        }
+        let since = *self.ledger_unreadable_since.get_or_insert(now);
+        if now - since >= LEDGER_MOVE_ASIDE_SECS {
+            // The owner record first: while it will not read, the ledgers are
+            // not even tried, so one that would read must not go with it.
+            let owner_unreadable = std::fs::read_to_string(ledger_owner_path(&self.base))
+                .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+            let owner_clear = !owner_unreadable || {
+                let moved = self.move_aside("ledger-owner", now);
+                if moved {
+                    self.ledger_owner_lost = true;
+                    self.ensure_ledgers(tz, week_start, now);
+                }
+                moved
+            };
+            // Then only a ledger that still will not read.
+            if owner_clear {
+                for (missing, file) in [
+                    (self.usage.is_none(), "usage.json"),
+                    (self.extension.is_none(), "extension.json"),
+                ] {
+                    if missing {
+                        self.move_aside(file, now);
+                    }
+                }
+            }
+            self.ensure_ledgers(tz, week_start, now);
+            if self.usage.is_some() && self.extension.is_some() {
+                self.ledger_unreadable_since = None;
+                return false;
+            }
+        }
+        if self.usage.is_none() {
+            self.usage = Some(UsageLedger::new(tz, week_start, now));
+            self.usage_stand_in = true;
+        }
+        if self.extension.is_none() {
+            self.extension = Some(ExtensionLedger::new(tz, now));
+            self.extension_stand_in = true;
+        }
+        true
+    }
+
+    /// Move an unreadable ledger file aside, never over; `true` once it is.
+    fn move_aside(&self, file: &str, now: i64) -> bool {
+        let from = self.base.join(file);
+        let to = self.base.join(format!("{file}.unreadable-{now}"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {
+                eprintln!("charter: {file} still unreadable; moved aside");
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "charter: {file} still unreadable and could not be moved aside ({:?})",
+                    e.kind()
+                );
+                false
+            }
+        }
+    }
+
+    /// This pairing's [`LedgerOwner`] record.
+    fn ledger_owner(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.guardian
+                .map_or_else(|| "-".to_string(), |g| g.to_hex()),
+            self.subject.map_or_else(|| "-".to_string(), |s| s.to_hex()),
+            self.paired_at
+        )
+    }
+
+    /// Check the stored ledgers belong to this pairing before any is restored.
+    /// No record (an install from before they were bound) adopts them; another
+    /// pairing's are refused, and fresh ones start in their place (written
+    /// over on the next save). `false` when the record cannot be read.
+    fn bind_ledgers(&mut self, tz: &str, week_start: WeekStart, now: i64) -> bool {
+        if self.ledger_bound {
+            return true;
+        }
+        let path = ledger_owner_path(&self.base);
+        let mine = self.ledger_owner();
+        let stored = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!(
+                    "charter: the ledger owner could not be read ({:?}); holding",
+                    e.kind()
+                );
+                return false;
+            }
+        };
+        if stored.is_none() && self.ledger_owner_lost {
+            // Whose they are went with the owner record, and the ledgers do
+            // not say. Extra time could be another pairing's gift, so it
+            // starts afresh; usage only ever takes time away, so it is kept,
+            // but only to the end of today.
+            eprintln!(
+                "charter: the ledger owner was lost; keeping today's usage, not the extra time"
+            );
+            if self.extension.is_none() {
+                self.extension = Some(ExtensionLedger::new(tz, now));
+                self.extension_written = None;
+            }
+            let zone: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+            let day = charter_schedule::day_key(zone, now);
+            if let Err(e) = std::fs::write(usage_provisional_path(&self.base), &day) {
+                eprintln!(
+                    "charter: could not record the kept usage's day ({:?})",
+                    e.kind()
+                );
+            }
+            self.usage_provisional_day = Some(day);
+        }
+        if stored.is_some_and(|s| s.trim() != mine) {
+            eprintln!("charter: the stored ledgers belong to another pairing; starting afresh");
+            if self.usage.is_none() {
+                self.usage = Some(UsageLedger::new(tz, week_start, now));
+            }
+            if self.extension.is_none() {
+                self.extension = Some(ExtensionLedger::new(tz, now));
+            }
+            self.usage_written = None;
+            self.extension_written = None;
+        }
+        let tmp = path.with_extension("tmp");
+        match std::fs::write(&tmp, &mine).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => {
+                self.ledger_bound = true;
+                self.ledger_owner_lost = false;
+            }
+            // Tried again on the next load; meanwhile these are this pairing's.
+            Err(e) => eprintln!(
+                "charter: could not record the ledger owner ({:?})",
+                e.kind()
+            ),
+        }
+        true
     }
 
     fn elapsed_since(&self, now: i64) -> u64 {
@@ -4319,7 +5185,8 @@ impl Warden {
     /// can never gain minutes from a crash. The saving comes entirely from the
     /// writes that were never worth making.
     fn persist_ledgers(&mut self) {
-        if let Some(u) = self.usage.as_ref() {
+        // A stand-in is never written: the file holds the real one.
+        if let Some(u) = self.usage.as_ref().filter(|_| !self.usage_stand_in) {
             let snap = u.snapshot();
             if self.usage_written.as_deref() != Some(snap.as_str()) {
                 if self.usage_store.save_snapshot(&snap).is_ok() {
@@ -4332,7 +5199,7 @@ impl Warden {
                 }
             }
         }
-        if let Some(e) = self.extension.as_ref() {
+        if let Some(e) = self.extension.as_ref().filter(|_| !self.extension_stand_in) {
             let snap = e.snapshot();
             if self.extension_written.as_deref() != Some(snap.as_str()) {
                 if self.extension_store.save_snapshot(&snap).is_ok() {
@@ -4341,6 +5208,51 @@ impl Warden {
                     self.extension_written = None;
                 }
             }
+        }
+    }
+
+    /// What this device adds to STATUS right now (see [`StatusExtras`]).
+    fn status_extras(&self) -> StatusExtras {
+        StatusExtras {
+            usage_access_off: self.usage_access_off,
+            unreadable: self.unreadable_kinds.clone(),
+            ledger_unreadable: self.usage_stand_in || self.extension_stand_in,
+            unenforceable_apps: self.unenforceable_apps.clone(),
+        }
+    }
+
+    /// The ward's clauses as every decision reads them: the readable ones plus
+    /// the kinds that are present but unreadable, for the resolver to
+    /// fail-safe. `Err` when the store cannot be walked at all, or when the
+    /// stand-down cannot be read: whether its lock stands is unknowable, so
+    /// the caller holds.
+    fn ward_clauses(&self, subject_hex: &str) -> charter_sys::SysResult<ChildClauses> {
+        let found = self.child_clauses.clauses_for(subject_hex)?;
+        let sd = charter_proto::ClauseKind::StandDown.store_key();
+        if found.unreadable.contains(&sd) {
+            return Err(charter_sys::SysError::Io("stand-down unreadable".into()));
+        }
+        Ok(found)
+    }
+
+    /// Latch `ever_configured` and persist it, retrying a write that failed.
+    fn latch_configured(&mut self) {
+        if !self.ever_configured {
+            self.ever_configured = true;
+            self.ever_configured_saved = false;
+        }
+        if !self.ever_configured_saved {
+            let path = ever_configured_path(&self.base);
+            let tmp = path.with_extension("tmp");
+            let ok = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(b"1")?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &path)
+            })()
+            .is_ok();
+            self.ever_configured_saved = ok;
         }
     }
 
@@ -4366,6 +5278,7 @@ impl Warden {
             enforce_mode: self.mode.as_str().into(),
             active_time: None,
             active_label: None,
+            held: true,
         }]
     }
 
@@ -4429,6 +5342,7 @@ impl Warden {
             enforce_mode: self.mode.as_str().into(),
             active_time: None,
             active_label: None,
+            held: false,
         }
     }
 }
@@ -4441,23 +5355,20 @@ impl Warden {
 /// (locks) for the schedule, paused at 0/0 for the budget. For a budget-only
 /// ward the old reading meant nothing at all was enforced.
 ///
-/// Unreadable slots never reach here: every caller reads with
-/// `clauses_for_strict` and HOLDS its last decision on `Err` (3cee217), which
-/// is the stricter of the two answers.
+/// An unreadable schedule or budget slot takes the same fail-safe as one that
+/// will not parse: the resolver is handed the unreadable kinds (see
+/// [`Warden::ward_clauses`]), so one bad file locks only when it is a time
+/// clause, and never costs the ward its other kinds.
 ///
 /// A synthesised fail-safe carries no tz of its own when no readable sibling
 /// names one (core's `UNRESOLVED_TZ`); it takes `fallback_tz`, the ledger's
 /// current tz, so an unreadable body never re-keys the usage ledger onto a day
 /// that is not the ward's (M2).
 fn resolve_effective(
-    clauses: &[(u16, String)],
+    found: &ChildClauses,
     fallback_tz: &str,
 ) -> (Option<GrantSchedule>, Option<GrantBudget>) {
-    let policy = charter_spine::child_policy::resolve_effective(
-        &charter_sys::persistence::ChildClauses::from(clauses.to_vec()),
-        None,
-        None,
-    );
+    let policy = charter_spine::child_policy::resolve_effective(found, None, None);
     let (mut schedule, mut budget) = (policy.schedule, policy.budget);
     if let Some(s) = schedule.as_mut().filter(|s| s.tz.is_empty()) {
         s.tz = fallback_tz.to_string();
@@ -4891,6 +5802,43 @@ fn load_pairing(store: &RealPairingStore) -> Result<LoadedPairing, String> {
 /// The process-global warden.
 pub static WARDEN: Mutex<Option<Warden>> = Mutex::new(None);
 
+/// A validated ask, ready to send without the warden lock.
+pub struct PreparedSubmit {
+    broker: std::sync::Arc<AndroidBroker>,
+    rt: std::sync::Arc<tokio::runtime::Runtime>,
+    op: charter_proto::OpType,
+    params: serde_json::Value,
+}
+
+impl PreparedSubmit {
+    /// Publish it: network I/O, up to a relay's connect and reply timeouts.
+    pub fn send(self) -> Result<String, SubmitError> {
+        self.rt
+            .block_on(self.broker.submit(self.op, self.params, None))
+            .map(|id| id.to_hex())
+            .map_err(SubmitError::from_broker)
+    }
+}
+
+/// Send an ask with the warden lock held only to validate it, never across
+/// the publish: a relay that accepts the connection and then says nothing
+/// would otherwise stall every enforcement tick and the emergency unlock
+/// behind it, as [`poll_once_locked`] already avoids for the poll.
+pub fn submit_request_locked(
+    lock: &Mutex<Option<Warden>>,
+    op: &str,
+    params_json: &str,
+) -> Result<String, SubmitError> {
+    let prepared = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(w) => w.prepare_submit(op, params_json)?,
+            None => return Err(SubmitError::new(SubmitError::NOT_PAIRED, "not initialized")),
+        }
+    };
+    prepared.send()
+}
+
 /// One full slow-tick poll against `lock`, holding it only around state
 /// transitions — both network phases (clause poll, STATUS publish) run with
 /// the lock RELEASED, so the 2s enforcement tick is never stalled by a slow
@@ -5029,7 +5977,7 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
                 // Level-triggered: a freshly absorbed (or long-stored) update
                 // clause parks its install directive within this same poll.
                 w.check_self_update(now);
-                due
+                due.map(|status| (status, w.status_extras()))
             }
         }
     };
@@ -5072,14 +6020,15 @@ pub fn poll_once_locked(lock: &Mutex<Option<Warden>>, now: u64) -> dto::PollResu
     }
 
     // Phase 4 (unlocked): publish the STATUS heartbeat.
-    if let Some(status) = status_due {
-        match serde_json::to_string(&status) {
+    if let Some((status, extras)) = status_due {
+        match status_json(&status, &extras) {
             Ok(json) => match relay.emit_status(&json, now) {
                 Ok(accepted) if accepted > 0 => {
                     out.status_emitted = true;
                     // Phase 5 (locked): record it for the throttle.
                     if let Some(w) = guard(lock).as_mut() {
                         w.mark_status_emitted(status);
+                        w.last_status_extras = extras;
                     }
                 }
                 Ok(_) => {
@@ -5839,6 +6788,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base2);
     }
 
+    /// A url update the platform refuses for good is kept, reported and backed
+    /// off, not parked afresh and downloaded again every round; a new url for
+    /// the same archive tries again, a newer archive supersedes it, and a
+    /// release clears the queue.
+    #[test]
+    fn a_terminal_self_update_is_kept_reported_and_backed_off() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let ward = TestGuardian::from_seed(0x46);
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        let issue = |w: &mut Warden, issued_at: u64, url: &str, sha: &str| {
+            let ev = ClauseBuilder {
+                kind: charter_proto::ClauseKind::Update,
+                issued_at,
+                body: json!({}),
+                created_at: issued_at,
+                subject: None,
+            }
+            .subject(ward.pubkey())
+            .body(json!({
+                "v": 1, "packageName": "org.forgesworn.charter", "versionCode": 21,
+                "versionName": "0.21.0", "url": url, "apkSha256": sha,
+                "signerCertSha256": sha_b,
+            }))
+            .build(&guardian);
+            assert!(
+                w.ingest_clause(&serde_json::to_string(&ev).unwrap(), 1_000)
+                    .accepted
+            );
+        };
+        issue(&mut w, 1, "https://example.org/a.apk", &sha_a);
+        w.check_self_update(1_000);
+        assert_eq!(w.drain_installs(1_000).len(), 1);
+        // Counted as it started, before any result.
+        assert_eq!(w.installs.get(&sha_a).unwrap().attempts, 1);
+        w.install_result(&sha_a, "terminal", "the app isn't compatible");
+
+        // The next round neither re-parks nor re-downloads it.
+        w.check_self_update(1_001);
+        assert!(w.drain_installs(1_001).is_empty(), "backed off");
+        let health: serde_json::Value = serde_json::from_str(&w.install_health(1_001)).unwrap();
+        assert_eq!(health["terminal"], json!(true));
+        assert_eq!(health["attempts"], json!(1));
+        assert_eq!(health["lastError"], json!("the app isn't compatible"));
+        // After the back-off it is tried again.
+        let later = now_unix_ms() / 1000 + TERMINAL_RETRY_SECS + 1;
+        assert_eq!(w.drain_installs(later).len(), 1);
+        w.install_result(&sha_a, "terminal", "still not");
+
+        // The same archive at a new url: tried again now, at the new url.
+        issue(&mut w, 2, "https://example.org/a2.apk", &sha_a);
+        w.check_self_update(1_002);
+        let q = w.drain_installs(1_002);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].url.as_deref(), Some("https://example.org/a2.apk"));
+
+        // A newer archive supersedes it.
+        issue(&mut w, 3, "https://example.org/c.apk", &sha_c);
+        w.check_self_update(1_003);
+        assert!(w.installs.get(&sha_a).is_none(), "the old one is dropped");
+        assert!(w.installs.get(&sha_c).is_some());
+
+        // A release takes the queue with it.
+        w.apply_release(1_004);
+        assert!(w.installs.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The D8 mirror: "" before any charter; once a schedule lands, the view
     /// carries the week lines from the SHARED spine composer.
     #[test]
@@ -5902,6 +6924,8 @@ mod tests {
         assert_eq!(none_yet["numbers"], serde_json::json!([]));
         assert_eq!(none_yet["breakGlass"]["enabled"], serde_json::json!(true));
         assert_eq!(none_yet["breakGlass"]["scope"], serde_json::json!("full"));
+        // …and the emergency number: only an explicit `false` hides it.
+        assert_eq!(none_yet["emergencyServices"], serde_json::json!(true));
 
         let ev = ClauseBuilder {
             kind: charter_proto::ClauseKind::Lifeline,
@@ -5921,8 +6945,9 @@ mod tests {
         let view: serde_json::Value = serde_json::from_str(&w.lifeline()).unwrap();
         assert_eq!(view["numbers"][0]["label"], "Mum");
         assert_eq!(view["numbers"][1]["number"], "07700 900456");
-        // v1 clause ⇒ v2 features OFF (fail-closed defaults).
-        assert_eq!(view["emergencyServices"], serde_json::json!(false));
+        // v1 clause ⇒ the emergency number is ON: only an explicit `false`
+        // hides it.
+        assert_eq!(view["emergencyServices"], serde_json::json!(true));
         // Absent in the clause = off, so a pre-torch family sees no button.
         assert_eq!(view["torch"], serde_json::json!(false));
         // …but break-glass absent = ON. A guardian who set numbers and never
@@ -5953,6 +6978,27 @@ mod tests {
         // A clause we refused to trust must not also cost the ward their way
         // out — that would make a malformed lifeline strictly worse than none.
         assert_eq!(broken["breakGlass"]["enabled"], serde_json::json!(true));
+        assert_eq!(broken["emergencyServices"], serde_json::json!(true));
+
+        // An explicit `false` is the one thing that hides the emergency number.
+        let ev3 = ClauseBuilder {
+            kind: charter_proto::ClauseKind::Lifeline,
+            issued_at: 3,
+            body: json!({}),
+            created_at: 3,
+            subject: None,
+        }
+        .subject(ward.pubkey())
+        .body(json!({"v": 1, "issuedAt": 3, "numbers": [
+            {"label": "Mum", "number": "07700 900123"}
+        ], "emergencyServices": false}))
+        .build(&guardian);
+        assert!(
+            w.ingest_clause(&serde_json::to_string(&ev3).unwrap(), 1_000)
+                .accepted
+        );
+        let off: serde_json::Value = serde_json::from_str(&w.lifeline()).unwrap();
+        assert_eq!(off["emergencyServices"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6101,6 +7147,56 @@ mod tests {
         // Nothing is forgiven, only deferred: expiry re-locks.
         let after = w2.tick(None, true, AFTER_WINDOW + 601, None);
         assert!(after[0].locked, "must re-lock the moment the window ends");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A window that cannot be saved still holds: the unlock takes effect in
+    /// memory, survives every tick, and is saved once the disk allows it.
+    #[test]
+    fn break_glass_holds_when_its_window_cannot_be_saved() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let ward = TestGuardian::from_seed(0x45);
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        let sched = ClauseBuilder {
+            kind: charter_proto::ClauseKind::Schedule,
+            issued_at: 1,
+            body: json!({}),
+            created_at: 1,
+            subject: None,
+        }
+        .subject(ward.pubkey())
+        .body(json!({"v":1,"tz":"Europe/London","issuedAt":1,
+                     "weekly":{"mon":[{"start":"16:00","end":"20:00"}]}}))
+        .build(&guardian);
+        assert!(
+            w.ingest_clause(&serde_json::to_string(&sched).unwrap(), 1_000)
+                .accepted
+        );
+        assert!(w.tick(None, true, AFTER_WINDOW, None)[0].locked);
+
+        // The window file cannot be written (or read).
+        let window_file = base.join("breakglass").join("window.json");
+        std::fs::create_dir_all(&window_file).unwrap();
+        let res: serde_json::Value =
+            serde_json::from_str(&w.break_glass(AFTER_WINDOW as u64)).unwrap();
+        assert_eq!(res["allowed"], json!(true));
+        for i in 1..=5 {
+            let d = w.tick(None, true, AFTER_WINDOW + i * 60, None);
+            assert!(!d[0].locked, "tick {i}: the unlock must hold");
+            assert_eq!(d[0].reason, "breakglass");
+        }
+        // The disk heals: the next tick saves it, so a restart keeps it.
+        std::fs::remove_dir(&window_file).unwrap();
+        assert!(!w.tick(None, true, AFTER_WINDOW + 360, None)[0].locked);
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &ward.pubkey().to_hex())
+            .unwrap();
+        assert!(!w2.tick(None, true, AFTER_WINDOW + 420, None)[0].locked);
+        assert!(w2.tick(None, true, AFTER_WINDOW + 601, None)[0].locked);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -7655,6 +8751,42 @@ mod tests {
         }
     }
 
+    /// An ask sent to a relay that never answers holds the warden lock only
+    /// to validate it: ticks and the emergency unlock are not kept waiting.
+    #[test]
+    fn an_ask_does_not_hold_the_warden_lock_across_the_publish() {
+        let base = temp_base(concat!(module_path!(), line!()));
+        let guardian = TestGuardian::new();
+        let mut w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&kind=charter",
+            guardian.pubkey().to_hex()
+        );
+        w.pair(&uri, IN_WINDOW as u64 - 100).unwrap();
+        w.wire_test_relay(HangRelay).unwrap();
+        let lock = std::sync::Arc::new(Mutex::new(Some(w)));
+        let sender = lock.clone();
+        std::thread::spawn(move || {
+            let _ = submit_request_locked(
+                &sender,
+                "time.extend",
+                "{\"minutesRequested\":30,\"reason\":\"\",\"limitHit\":\"budget\"}",
+            );
+        });
+        // Give the send time to reach the publish that never answers.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut free = false;
+        while std::time::Instant::now() < deadline {
+            if lock.try_lock().is_ok() {
+                free = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(free, "the warden lock is free while the ask is in flight");
+    }
+
     /// W9 + W10: a release never waits under the warden lock for a relay that
     /// does not answer: `apply_release` returns promptly, the spool is cleared
     /// at once, and every held audit (one already wrapped, one not yet built)
@@ -9005,6 +10137,8 @@ mod update_health_tests {
             at: 1_000,
             attempts: 0,
             last_error: None,
+            terminal: false,
+            retry_at: None,
         };
         q.put(&item);
 
@@ -9434,6 +10568,25 @@ mod bucket_tests {
             36_000 - 300,
             "the ordinary screen/budget meter must also move"
         );
+    }
+
+    /// A group app still visible beside the foreground one (picture-in-picture,
+    /// split screen) is charged too, once, however many of its apps show.
+    #[test]
+    fn a_visible_group_app_behind_the_foreground_is_charged() {
+        let (mut w, hex) = bucket_warden(
+            "visible",
+            Some(buckets_body(vec![play_bucket(Some(60), Some(300))], false)),
+        );
+        w.set_visible_packages(r#"["com.mojang.play", "com.mojang.play"]"#);
+        w.tick(Some(&hex), true, T0, Some("com.notes"));
+        w.tick(Some(&hex), true, T0 + 300, Some("com.notes"));
+        let play = view(&w, T0 + 300, "play");
+        assert_eq!(play["usedSeconds"], 300, "charged while it shows: {play}");
+        // Once it is gone, nothing more.
+        w.set_visible_packages("[]");
+        w.tick(Some(&hex), true, T0 + 600, Some("com.notes"));
+        assert_eq!(view(&w, T0 + 600, "play")["usedSeconds"], 300);
     }
 
     /// Spending the DAY axis closes the bucket's own apps — and ONLY those
@@ -10352,7 +11505,7 @@ mod parity_port_tests {
     #[test]
     fn resolve_effective_is_the_shared_resolver() {
         let bad_budget = vec![(ClauseKind::Budget.store_key(), "{\"v\":1".to_string())];
-        let (s, b) = resolve_effective(&bad_budget, "Europe/London");
+        let (s, b) = resolve_effective(&ChildClauses::from(bad_budget.clone()), "Europe/London");
         assert!(s.is_none());
         let b = b.expect("fail-safe budget");
         assert_eq!(b.paused, Some(true));
@@ -10367,13 +11520,16 @@ mod parity_port_tests {
             ),
             (ClauseKind::Budget.store_key(), "not json".to_string()),
         ];
-        let (s, b) = resolve_effective(&mixed, "UTC");
+        let (s, b) = resolve_effective(&ChildClauses::from(mixed.clone()), "UTC");
         assert_eq!(s.unwrap().tz, "Asia/Tokyo");
         assert_eq!(b.unwrap().tz, "Asia/Tokyo");
 
         // A non-time clause alone governs nothing.
         let content_only = vec![(ClauseKind::Gift.store_key(), "{}".to_string())];
-        assert_eq!(resolve_effective(&content_only, "UTC"), (None, None));
+        assert_eq!(
+            resolve_effective(&ChildClauses::from(content_only.clone()), "UTC"),
+            (None, None)
+        );
     }
 
     // ---- M7 ---------------------------------------------------------------
@@ -10478,6 +11634,542 @@ mod parity_port_tests {
         std::fs::create_dir_all(&file).unwrap();
     }
 
+    /// An update clause that will not read leaves the install queue alone: a
+    /// refused update keeps its back-off rather than being dropped and parked
+    /// afresh once the clause reads again.
+    #[test]
+    fn an_unreadable_update_clause_keeps_the_queue_and_its_back_off() {
+        let (mut w, subj, base, _) = paired("update-unreadable");
+        let sha_a = "a".repeat(64);
+        put(
+            &w,
+            &subj,
+            ClauseKind::Update,
+            json!({
+                "v": 1, "packageName": "org.forgesworn.charter", "versionCode": 21,
+                "versionName": "0.21.0", "url": "https://example.org/a.apk",
+                "apkSha256": sha_a, "signerCertSha256": "b".repeat(64),
+            }),
+        );
+        w.check_self_update(1_000);
+        assert_eq!(w.drain_installs(1_000).len(), 1);
+        w.install_result(&sha_a, "terminal", "the app isn't compatible");
+        let before = w.installs.get(&sha_a).expect("queued");
+        assert!(before.terminal && before.retry_at.is_some());
+
+        make_unreadable(&base, &subj, ClauseKind::Update);
+        w.check_self_update(1_001);
+        let after = w
+            .installs
+            .get(&sha_a)
+            .expect("kept through the failed read");
+        assert_eq!(after.retry_at, before.retry_at, "back-off kept");
+        assert!(after.terminal);
+        assert_eq!(after.attempts, before.attempts);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One unreadable clause of an unrelated kind no longer holds the ward:
+    /// the budget still meters and locks, across a restart too, and STATUS
+    /// names the kind instead of falling silent.
+    #[test]
+    fn an_unreadable_unrelated_clause_leaves_the_rest_enforced() {
+        let (mut w, subj, base, guardian) = paired("unreadable-unrelated");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 1, "issuedAt": 1}),
+        );
+        put(
+            &w,
+            &subj,
+            ClauseKind::Lifeline,
+            json!({"v": 1, "issuedAt": 1, "numbers": []}),
+        );
+        make_unreadable(&base, &subj, ClauseKind::Lifeline);
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let d = w.tick(Some(&subj), true, NOW + 30, None);
+        assert!(!d[0].locked);
+        assert!(d[0].configured);
+        let d = w.tick(Some(&subj), true, NOW + 70, None);
+        assert!(d[0].locked, "the budget still meters and locks");
+        let status = w
+            .build_status(NOW as u64 + 70)
+            .expect("STATUS still builds");
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &w.status_extras()).unwrap()).unwrap();
+        assert_eq!(v["unreadableClauses"], json!(["lifeline"]));
+        // A restart: still locked, still configured.
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 80, None);
+        assert!(d[0].locked, "a restart does not open it");
+        assert!(d[0].configured);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An unreadable time clause locks (the resolver's fail-safe), even on a
+    /// fresh start where nothing was held.
+    #[test]
+    fn an_unreadable_time_clause_locks_even_after_a_restart() {
+        let (mut w, subj, base, guardian) = paired("unreadable-budget");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        assert!(!w.tick(Some(&subj), true, NOW, None)[0].locked);
+        make_unreadable(&base, &subj, ClauseKind::Budget);
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 10, None);
+        assert!(d[0].locked, "an unreadable budget fail-safes");
+        assert!(d[0].configured);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ledger that cannot be read is held and never written over; one that
+    /// reads but will not decode is kept aside before a fresh one starts.
+    #[test]
+    fn an_unreadable_ledger_is_never_overwritten() {
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 60, None);
+        drop(w);
+        // Not UTF-8: the read fails, so it is not "absent".
+        let usage = base.join("usage.json");
+        let bad: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(&usage, bad).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        for t in [70, 80, 90] {
+            let d = w2.tick(Some(&subj), true, NOW + t, None);
+            assert_eq!(d[0].reason, "none", "inside the grace");
+        }
+        assert!(w2.usage_stand_in, "only a stand-in, never the stored one");
+        assert_eq!(std::fs::read(&usage).unwrap(), bad, "never overwritten");
+        // Damaged for good: kept aside, then a fresh ledger.
+        std::fs::write(&usage, b"{not a ledger").unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 100, None);
+        assert!(w2.usage.is_some());
+        let aside = base.join(format!("usage.json.bad-{}", NOW + 100));
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{not a ledger");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An upgrade from a build without the latch file adopts the stored
+    /// charter at init, so a store that will not be walked on the first tick
+    /// still reads as configured; and that tick says it is only holding.
+    #[test]
+    fn an_upgrade_latches_from_the_stored_charter_and_a_held_tick_says_so() {
+        let (mut w, subj, base, guardian) = paired("latch-upgrade");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["com.x"]}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        std::fs::remove_file(ever_configured_path(&base)).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        assert!(w2.ever_configured, "latched at init");
+        assert!(ever_configured_path(&base).exists(), "and kept");
+        // The ward's clause directory will not be walked: the tick holds.
+        let dir = base.join("children").join(&subj).join("clauses");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 10, None);
+        assert!(d[0].configured);
+        assert!(d[0].held);
+        let v = serde_json::to_value(&d[0]).unwrap();
+        assert_eq!(v["held"], json!(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A grant to a ward already past a lowered allowance buys the minutes it
+    /// says, whether it is an ask, a gift or a Free-typed grant.
+    #[test]
+    fn a_grant_past_a_lowered_allowance_buys_its_minutes() {
+        use charter_spine::multi_child::PendingExtension;
+        for how in ["ask", "gift", "free"] {
+            let (mut w, subj, base, _) = paired(&format!("baseline-{how}"));
+            put(
+                &w,
+                &subj,
+                ClauseKind::Budget,
+                json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+            );
+            // 90 minutes used.
+            let mut t = NOW - 2 * 3600;
+            let _ = w.tick(Some(&subj), true, t, None);
+            for _ in 0..18 {
+                t += 300;
+                let _ = w.tick(Some(&subj), true, t, None);
+            }
+            assert_eq!(w.usage.as_ref().unwrap().used_today(t), 90 * 60);
+            // The guardian lowers it to an hour.
+            assert!(w
+                .child_clauses
+                .put_child_clause(
+                    &subj,
+                    ClauseKind::Budget.store_key(),
+                    2,
+                    &json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 60, "issuedAt": 2})
+                        .to_string(),
+                )
+                .unwrap());
+            let d = w.tick(Some(&subj), true, t + 1, None);
+            assert!(d[0].locked, "{how}: past the new allowance");
+            match how {
+                "gift" => put(
+                    &w,
+                    &subj,
+                    ClauseKind::Gift,
+                    json!({"v": 1, "issuedAt": 1, "id": "g1", "minutes": 15,
+                           "expiresAt": NOW as u64 + 6 * 3600}),
+                ),
+                _ => w.inbox.lock().unwrap().push(PendingExtension {
+                    req_id: format!("req-{how}"),
+                    minutes: 15,
+                    dim: (how == "ask").then_some(charter_schedule::Dimension::Budget),
+                    bucket_id: None,
+                    time_id: (how == "free").then(|| "free".to_string()),
+                    at: t + 2,
+                }),
+            }
+            let d = w.tick(Some(&subj), true, t + 2, None);
+            assert!(!d[0].locked, "{how}: the grant opens it");
+            assert!(
+                (14 * 60..=15 * 60).contains(&d[0].remaining_secs),
+                "{how}: fifteen minutes, got {}",
+                d[0].remaining_secs
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// An extension that lands between ticks is not charged for the part of
+    /// the interval before it arrived.
+    #[test]
+    fn a_grant_is_not_charged_for_time_before_it_arrived() {
+        use charter_spine::multi_child::PendingExtension;
+        let (mut w, subj, base, _) = paired("arrival");
+        // Closed at 18:00 on a Monday.
+        put(
+            &w,
+            &subj,
+            ClauseKind::Schedule,
+            json!({"v": 1, "tz": "Europe/London",
+                   "weekly": {"mon": [{"start": "08:00", "end": "09:00"}]}, "issuedAt": 1}),
+        );
+        assert!(w.tick(Some(&subj), false, NOW, None)[0].locked);
+        w.inbox.lock().unwrap().push(PendingExtension {
+            req_id: "late".into(),
+            minutes: 10,
+            dim: Some(charter_schedule::Dimension::Schedule),
+            bucket_id: None,
+            time_id: None,
+            at: NOW + 290,
+        });
+        let d = w.tick(Some(&subj), false, NOW + 300, None);
+        assert!(!d[0].locked);
+        let left = w.extension.as_ref().unwrap().schedule_extra_secs(NOW + 300);
+        assert_eq!(left, 600 - 10, "charged only since it arrived");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The extension ledger follows a changed tz, live and after a restart: a
+    /// grant given at 23:30 London is still good at 00:30 London once the
+    /// charter has moved to New York, where it is still the same evening.
+    #[test]
+    fn an_extension_follows_a_changed_timezone() {
+        use charter_spine::multi_child::PendingExtension;
+        for restart in [false, true] {
+            let (mut w, subj, base, guardian) = paired(&format!("ext-tz-{restart}"));
+            put(
+                &w,
+                &subj,
+                ClauseKind::Budget,
+                json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 1, "issuedAt": 1}),
+            );
+            // Mon 23:30 BST.
+            let late = NOW + 5 * 3600 + 1800;
+            let _ = w.tick(Some(&subj), true, late, None);
+            let _ = w.tick(Some(&subj), true, late + 120, None);
+            w.inbox.lock().unwrap().push(PendingExtension {
+                req_id: "eve".into(),
+                minutes: 120,
+                dim: Some(charter_schedule::Dimension::Budget),
+                bucket_id: None,
+                time_id: None,
+                at: late + 121,
+            });
+            assert!(!w.tick(Some(&subj), true, late + 121, None)[0].locked);
+            assert!(w
+                .child_clauses
+                .put_child_clause(
+                    &subj,
+                    ClauseKind::Budget.store_key(),
+                    2,
+                    &json!({"v": 1, "tz": "America/New_York", "dailyMinutes": 1, "issuedAt": 2})
+                        .to_string(),
+                )
+                .unwrap());
+            if restart {
+                drop(w);
+                w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+                w.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+            }
+            // Tue 00:30 BST, still Mon 19:30 in New York.
+            let after = late + 3600;
+            let _ = w.tick(Some(&subj), false, late + 130, None);
+            let _ = w.tick(Some(&subj), false, after, None);
+            let e = w.extension.as_ref().unwrap();
+            assert_eq!(
+                e.budget_extra_secs(after),
+                120 * 60,
+                "restart={restart}: the grant lives to New York's midnight"
+            );
+            // And it rolls at New York's midnight (05:00 BST).
+            assert_eq!(e.budget_extra_secs(late + 6 * 3600), 0);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// The ledgers go with the pairing: a release clears them, another
+    /// pairing's are refused on restore, and an install from before they were
+    /// bound adopts its own.
+    #[test]
+    fn ledgers_are_bound_to_the_pairing() {
+        let budget = json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1});
+        let used = |w: &Warden, t: i64| w.usage.as_ref().unwrap().used_today(t);
+
+        // A release clears them; the next family starts from nothing.
+        let (mut w, subj, base, _) = paired("bound-release");
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        assert_eq!(used(&w, NOW + 300), 300);
+        w.apply_release(NOW as u64 + 301);
+        assert!(!base.join("usage.json").exists());
+        assert!(!base.join("ledger-owner").exists());
+        let next = TestGuardian::from_seed(0x77);
+        w.set_pairing(&next.pubkey().to_hex(), &subj).unwrap();
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w, NOW + 310), 0, "nothing carried over");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Another pairing's, left on disk, are refused on restore.
+        let (mut w, subj, base, guardian) = paired("bound-mismatch");
+        put(&w, &subj, ClauseKind::Budget, budget.clone());
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        drop(w);
+        let stranger = TestGuardian::from_seed(0x78).pubkey().to_hex();
+        std::fs::write(base.join("ledger-owner"), format!("{stranger} {subj} 0")).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w2, NOW + 310), 0, "refused");
+        let owner = std::fs::read_to_string(base.join("ledger-owner")).unwrap();
+        assert!(owner.starts_with(&guardian.pubkey().to_hex()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // An upgrade with no owner record adopts its own.
+        let (mut w, subj, base, guardian) = paired("bound-upgrade");
+        put(&w, &subj, ClauseKind::Budget, budget);
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        drop(w);
+        std::fs::remove_file(base.join("ledger-owner")).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 310, None);
+        assert_eq!(used(&w2, NOW + 310), 300, "adopted, not wiped");
+        assert!(base.join("ledger-owner").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An owner record that will not read is moved aside on its own: the
+    /// ledgers that read are kept. Whose they are is then unknown, so the
+    /// extra time starts afresh and the usage is kept only to the day's end.
+    #[test]
+    fn an_unreadable_owner_record_keeps_the_usage_but_not_the_extra_time() {
+        let budget = json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1});
+        let (mut w, subj, base, guardian) = paired("owner-unreadable");
+        put(&w, &subj, ClauseKind::Budget, budget);
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        assert!(w.extension.as_mut().unwrap().apply(
+            NOW + 1,
+            &"ab".repeat(32),
+            30,
+            charter_schedule::Dimension::Budget
+        ));
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        assert!(w.usage.as_ref().unwrap().used_today(NOW + 300) >= 300);
+        assert!(w.extension.as_ref().unwrap().budget_extra_secs(NOW + 300) > 0);
+        drop(w);
+        let bad: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(base.join("ledger-owner"), bad).unwrap();
+
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), false, NOW + 400, None);
+        assert!(w2.usage_stand_in, "held while the owner will not read");
+        let at = NOW + 400 + LEDGER_MOVE_ASIDE_SECS;
+        let _ = w2.tick(Some(&subj), false, at, None);
+        assert!(!w2.usage_stand_in && !w2.extension_stand_in);
+        assert!(
+            w2.usage.as_ref().unwrap().used_today(at) >= 300,
+            "the readable usage is kept"
+        );
+        assert_eq!(
+            w2.extension.as_ref().unwrap().budget_extra_secs(at),
+            0,
+            "the extra time is not"
+        );
+        assert!(base.join("usage.json").exists(), "never moved aside");
+        assert!(!base.join(format!("usage.json.unreadable-{at}")).exists());
+        assert_eq!(
+            std::fs::read(base.join(format!("ledger-owner.unreadable-{at}"))).unwrap(),
+            bad
+        );
+        assert!(base.join("ledger-provisional").exists());
+        drop(w2);
+
+        // A restart the same day keeps it; the next day starts afresh.
+        let mut w3 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w3.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w3.tick(Some(&subj), false, at + 60, None);
+        assert!(w3.usage.as_ref().unwrap().used_today(at + 60) >= 300);
+        assert_eq!(w3.extension.as_ref().unwrap().budget_extra_secs(at + 60), 0);
+        let tomorrow = NOW + 86_400;
+        let _ = w3.tick(Some(&subj), false, tomorrow, None);
+        let u = w3.usage.as_ref().unwrap();
+        assert_eq!(u.used_today(tomorrow), 0);
+        assert_eq!(
+            u.used_week(tomorrow),
+            0,
+            "nothing of an unknown owner's carries on"
+        );
+        assert!(!base.join("ledger-provisional").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ledger that will not read after a restart no longer leaves the phone
+    /// open: the schedule still decides at once, the budget is stood in for by
+    /// its own lock after the grace, the emergency unlock outranks that lock,
+    /// STATUS says so, and after ten minutes the file is moved aside (never
+    /// written over) and a fresh ledger lifts the lock.
+    #[test]
+    fn an_unreadable_ledger_after_a_restart_locks_after_the_grace() {
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-lock");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let _ = w.tick(Some(&subj), true, NOW + 60, None);
+        drop(w);
+        let usage = base.join("usage.json");
+        let bad: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(&usage, bad).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let d = w2.tick(Some(&subj), true, NOW + 100, None);
+        assert!(!d[0].locked, "inside the grace");
+        let status = w2.build_status(NOW as u64 + 100).expect("status");
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &w2.status_extras()).unwrap()).unwrap();
+        assert_eq!(v["ledgerUnreadable"], json!(true));
+        let d = w2.tick(Some(&subj), true, NOW + 100 + LEDGER_GRACE_SECS, None);
+        assert!(d[0].locked, "the lock stands in for the budget");
+        assert_eq!(d[0].reason, LEDGER_UNREADABLE_REASON);
+        assert!(d[0].configured);
+        // The emergency unlock outranks it.
+        let _ = w2.break_glass((NOW + 100 + LEDGER_GRACE_SECS) as u64);
+        let d = w2.tick(Some(&subj), true, NOW + 110 + LEDGER_GRACE_SECS, None);
+        assert!(
+            !d[0].locked,
+            "the emergency unlock outranks the stand-in lock"
+        );
+        assert_eq!(std::fs::read(&usage).unwrap(), bad, "never overwritten");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Ten minutes on: moved aside, fresh ledger, lock lifted.
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-aside");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        let usage = base.join("usage.json");
+        std::fs::write(&usage, bad).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 100, None);
+        let d = w2.tick(Some(&subj), true, NOW + 300, None);
+        assert_eq!(d[0].reason, LEDGER_UNREADABLE_REASON);
+        let at = NOW + 100 + LEDGER_MOVE_ASIDE_SECS;
+        let d = w2.tick(Some(&subj), true, at, None);
+        assert!(!d[0].locked, "a fresh ledger lifts it");
+        assert!(!w2.usage_stand_in);
+        let aside = base.join(format!("usage.json.unreadable-{at}"));
+        assert_eq!(std::fs::read(&aside).unwrap(), bad, "kept, not overwritten");
+        assert!(!w2.status_extras().ledger_unreadable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ward with only a schedule does not lock for an unreadable ledger: the
+    /// schedule decides on its own, inside its window and out.
+    #[test]
+    fn an_unreadable_ledger_leaves_a_schedule_only_ward_to_its_schedule() {
+        let (mut w, subj, base, guardian) = paired("ledger-unreadable-sched");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Schedule,
+            json!({
+                "v": 1,
+                "tz": "Europe/London",
+                "weekly": { "mon": [{ "start": "16:00", "end": "20:00" }] },
+                "issuedAt": 1
+            }),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        drop(w);
+        std::fs::write(base.join("usage.json"), [0xff, 0xfe]).unwrap();
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), true, NOW + 10, None);
+        let d = w2.tick(Some(&subj), true, NOW + 10 + LEDGER_GRACE_SECS, None);
+        assert!(!d[0].locked, "inside the window, as ever");
+        assert!(d[0].configured);
+        // Past the window the schedule locks on its own.
+        let d = w2.tick(Some(&subj), true, NOW + 3 * 3600, None);
+        assert!(d[0].locked);
+        assert_eq!(d[0].reason, "schedule");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A stand-down alone does not latch `ever_configured`, on purpose. So a
     /// store that stopped reading under that lock reported locked but not
     /// configured, and Kotlin cleared the baseline: a store fault opened the
@@ -10526,6 +12218,227 @@ mod parity_port_tests {
         let d = w.tick(Some(&subj), true, NOW, None);
         assert!(!d[0].locked);
         assert!(!d[0].configured, "nothing to enforce: I17");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Any enforceable clause is a charter: a ward with only blocked apps, web
+    /// rules, saved networks or a hotspot rule gets the baseline too. Gift,
+    /// update and lifeline do not count.
+    #[test]
+    fn any_enforceable_clause_configures_the_ward() {
+        let cases = [
+            (
+                ClauseKind::Apps,
+                json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+            ),
+            (ClauseKind::Content, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Connections, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Tethering, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::AppRules, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Times, json!({"v": 1, "issuedAt": 1})),
+        ];
+        for (kind, body) in cases {
+            let (mut w, subj, base, _) = paired(&format!("configured-{kind:?}"));
+            put(&w, &subj, kind, body);
+            let d = w.tick(Some(&subj), true, NOW, None);
+            assert!(d[0].configured, "{kind:?} alone is a charter");
+            assert!(!d[0].locked, "{kind:?} alone locks nothing");
+            assert!(w.ever_configured, "{kind:?} latches");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let not_charters = [
+            (
+                ClauseKind::Lifeline,
+                json!({"v": 1, "issuedAt": 1, "numbers": []}),
+            ),
+            (ClauseKind::Gift, json!({"v": 1, "issuedAt": 1})),
+            (ClauseKind::Update, json!({"v": 1, "issuedAt": 1})),
+        ];
+        for (kind, body) in not_charters {
+            let (mut w, subj, base, _) = paired(&format!("not-configured-{kind:?}"));
+            put(&w, &subj, kind, body);
+            let d = w.tick(Some(&subj), true, NOW, None);
+            assert!(!d[0].configured, "{kind:?} alone is not a charter");
+            assert!(!w.ever_configured);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Usage access switched off: every lit second is charged to the budget
+    /// at once, and after two minutes the lock stands in for the blind meter.
+    /// Break-glass still outranks it, and access coming back lifts it.
+    #[test]
+    fn usage_access_off_charges_the_budget_then_locks_a_metered_ward() {
+        let (mut w, subj, base, _) = paired("usage-access-off");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        assert!(!w.tick(Some(&subj), true, NOW, Some("app.example.game"))[0].locked);
+        w.set_usage_access(false);
+        // No foreground (it cannot be read), screen on: charged regardless.
+        let d = w.tick(None, true, NOW + 60, None);
+        assert!(!d[0].locked, "inside the grace");
+        assert_eq!(w.usage.as_ref().unwrap().used_today(NOW + 60), 60);
+        let d = w.tick(None, true, NOW + 179, None);
+        assert!(
+            !d[0].locked,
+            "the grace runs from the first tick that saw it off"
+        );
+        let d = w.tick(None, true, NOW + 181, None);
+        assert!(d[0].locked, "the lock stands in for the blind meter");
+        assert_eq!(d[0].reason, USAGE_ACCESS_REASON);
+        // The stand-in lock charges nothing.
+        let used = w.usage.as_ref().unwrap().used_today(NOW + 181);
+        let d = w.tick(None, true, NOW + 241, None);
+        assert!(d[0].locked);
+        assert_eq!(w.usage.as_ref().unwrap().used_today(NOW + 241), used);
+        // The emergency unlock outranks it.
+        let bg: serde_json::Value = serde_json::from_str(&w.break_glass(NOW as u64 + 250)).unwrap();
+        assert_eq!(bg["allowed"], json!(true));
+        let d = w.tick(None, true, NOW + 260, None);
+        assert!(!d[0].locked);
+        assert_eq!(d[0].reason, "breakglass");
+        // Access back: no stand-in lock.
+        w.set_usage_access(true);
+        let d = w.tick(Some(&subj), true, NOW + 2_000, Some("app.example.game"));
+        assert!(!d[0].locked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The grace is one per day: switching access on for a tick does not
+    /// restart it, nor does a restart.
+    #[test]
+    fn the_usage_access_grace_is_spent_once_a_day() {
+        let (mut w, subj, base, guardian) = paired("usage-access-cumulative");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 600, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        // Off for 100 s, on for a tick, off again.
+        w.set_usage_access(false);
+        let _ = w.tick(None, true, NOW + 10, None);
+        let _ = w.tick(None, true, NOW + 110, None);
+        w.set_usage_access(true);
+        let _ = w.tick(Some(&subj), true, NOW + 112, None);
+        w.set_usage_access(false);
+        let _ = w.tick(None, true, NOW + 114, None);
+        let d = w.tick(None, true, NOW + 125, None);
+        assert!(!d[0].locked, "111 s spent");
+        let d = w.tick(None, true, NOW + 135, None);
+        assert_eq!(
+            d[0].reason, USAGE_ACCESS_REASON,
+            "the rest of the grace, not a new one"
+        );
+        // A restart keeps what was spent.
+        drop(w);
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        w2.set_usage_access(false);
+        let _ = w2.tick(None, true, NOW + 140, None);
+        let d = w2.tick(None, true, NOW + 142, None);
+        assert_eq!(
+            d[0].reason, USAGE_ACCESS_REASON,
+            "still spent after a restart"
+        );
+        // A new day brings a new grace.
+        let next_day = NOW + 24 * 3600;
+        let _ = w2.tick(None, true, next_day, None);
+        let d = w2.tick(None, true, next_day + 60, None);
+        assert!(!d[0].locked, "a fresh day's grace");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A ward with nothing metered has no meter to stand in for.
+    #[test]
+    fn usage_access_off_does_not_lock_an_unmetered_ward() {
+        let (mut w, subj, base, _) = paired("usage-access-unmetered");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+        );
+        w.set_usage_access(false);
+        for t in [0, 60, 300, 900] {
+            assert!(!w.tick(None, true, NOW + t, None)[0].locked);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// STATUS says so while it lasts, and only then.
+    #[test]
+    fn status_carries_usage_access_off_only_while_it_is() {
+        let (mut w, subj, base, _) = paired("usage-access-status");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Budget,
+            json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+        );
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let status = w.build_status(NOW as u64).expect("status");
+        let on_extras = StatusExtras {
+            usage_access_off: true,
+            ..StatusExtras::default()
+        };
+        let on: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &on_extras).unwrap()).unwrap();
+        assert_eq!(on["usageAccessOff"], json!(true));
+        assert!(on.get("unreadableClauses").is_none());
+        let plain = status_json(&status, &StatusExtras::default()).unwrap();
+        let off: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(off.get("usageAccessOff").is_none());
+        assert_eq!(plain, serde_json::to_string(&status).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A Home app a rule names that the phone cannot suspend is named in
+    /// STATUS while it lasts, and only then.
+    #[test]
+    fn status_names_an_app_it_cannot_suspend() {
+        let (mut w, subj, base, _) = paired("unenforceable-status");
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let status = w.build_status(NOW as u64).expect("status");
+        w.set_unenforceable_apps(r#"["com.example.home", " ", "com.example.home"]"#);
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &w.status_extras()).unwrap()).unwrap();
+        assert_eq!(v["unenforceableApps"], json!(["com.example.home"]));
+        w.set_unenforceable_apps("[]");
+        assert_eq!(w.status_extras(), StatusExtras::default());
+        w.set_unenforceable_apps("not json");
+        assert!(w.status_extras().unenforceable_apps.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The latch survives a restart, so a store fault after a reboot still
+    /// keeps the baseline up; a release clears it.
+    #[test]
+    fn the_configured_latch_is_persisted_and_cleared_by_a_release() {
+        let (mut w, subj, base, guardian) = paired("latch-persisted");
+        put(
+            &w,
+            &subj,
+            ClauseKind::Apps,
+            json!({"v": 1, "issuedAt": 1, "posture": "blocklist", "blocked": ["app.example.game"]}),
+        );
+        assert!(w.tick(Some(&subj), true, NOW, None)[0].configured);
+        drop(w);
+        let w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert!(w2.ever_configured, "a restart keeps the latch");
+        drop(w2);
+        let mut w3 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w3.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        w3.apply_release(NOW as u64);
+        assert!(!w3.ever_configured);
+        drop(w3);
+        let w4 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        assert!(!w4.ever_configured, "a release clears it for good");
         let _ = std::fs::remove_dir_all(&base);
     }
 

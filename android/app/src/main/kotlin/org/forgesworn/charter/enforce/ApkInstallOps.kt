@@ -27,10 +27,13 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * The security boundary is the **signing-continuity gate**: the guardian pinned
  * the exact signing-cert SHA-256 when they approved, and we recompute it from
- * the staged archive and refuse to commit unless it matches (the Android analog
- * of the Linux port's flatpak-remote/ref pin — TOCTOU-closed because the digest
- * is read from the very bytes we then install). A mismatch is TERMINAL: a
- * swapped archive is never installed, and the directive is cleared, not retried.
+ * the archive and refuse to commit unless it matches (the Android analog of the
+ * Linux port's flatpak-remote/ref pin). The archive is first copied into this
+ * app's private storage, and the signer, hash and version are read from that
+ * copy and the install streams from it ([verifiedInstall]): the staging drop is
+ * external storage a USB transfer can reach, so checking it there and then
+ * reading it again would let a file swapped in between be installed. A
+ * mismatch is TERMINAL: a swapped archive is never installed.
  */
 interface ApkInstallOps {
     fun install(item: CharterCore.PendingInstall): CharterCore.InstallOutcome
@@ -77,6 +80,116 @@ internal fun resolveStagingDir(external: File?, internalFiles: File): File {
 
 private const val STAGED_DIR = "staged"
 
+/** The private copy an install is verified and streamed from (see [verifiedInstall]). */
+private const val VERIFY_DIR = "install-verify"
+
+/** Lowercase hex SHA-256 of [file], or null if it will not read. */
+internal fun sha256Of(file: File): String? = runCatching {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    md.digest().joinToString("") { "%02x".format(it) }
+}.getOrNull()
+
+/**
+ * Copy [source] to [dest], hashing the bytes written: their lowercase hex
+ * SHA-256, or null once the copy passes [maxBytes] (the part copied is
+ * deleted). Throws on an IO failure.
+ */
+private fun copyCapped(source: File, dest: File, maxBytes: Long): String? {
+    val md = MessageDigest.getInstance("SHA-256")
+    var total = 0L
+    source.inputStream().use { input ->
+        dest.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) break
+                md.update(buf, 0, n)
+                out.write(buf, 0, n)
+            }
+        }
+    }
+    if (total > maxBytes) {
+        dest.delete()
+        return null
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** What [verifiedInstall] decided, and why in a guardian's words on failure. */
+internal data class InstallVerdict(val outcome: CharterCore.InstallOutcome, val failure: String? = null)
+
+/**
+ * Verify and install [source] from a private copy: copy it to [privateCopy]
+ * (unless it already is that file), hashing as it goes, then check the archive
+ * hash ([pinnedSha256], when pinned), the signer ([pinnedSigner] among
+ * [signers]) and the version ([minVersion] at most [archiveVersion]) all on
+ * that copy, and hand that same copy to [commit]. Nothing reads [source] after
+ * the copy. A file over [maxBytes] (the download cap) is refused for good, and
+ * no more of it is copied. A copy made here is deleted afterwards.
+ */
+internal fun verifiedInstall(
+    source: File,
+    privateCopy: File,
+    pinnedSha256: String?,
+    pinnedSigner: String,
+    minVersion: Long?,
+    signers: (File) -> Set<String>?,
+    archiveVersion: (File) -> Long?,
+    commit: (File) -> CharterCore.InstallOutcome,
+    maxBytes: Long = UrlStager.DEFAULT_MAX_BYTES,
+): InstallVerdict {
+    val copied = source.canonicalPath != privateCopy.canonicalPath
+    val tooLarge = InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "the app is larger than an update may be")
+    try {
+        val sha = if (copied) {
+            val copy = runCatching {
+                privateCopy.parentFile?.mkdirs()
+                copyCapped(source, privateCopy, maxBytes)
+            }
+            if (copy.isFailure) {
+                return InstallVerdict(CharterCore.InstallOutcome.TRANSIENT, "couldn't copy the app to check it")
+            }
+            copy.getOrNull() ?: return tooLarge
+        } else {
+            if (privateCopy.length() > maxBytes) return tooLarge
+            if (pinnedSha256 != null) sha256Of(privateCopy) else null
+        }
+        if (pinnedSha256 != null && sha != pinnedSha256.lowercase()) {
+            return InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "the download didn't match its checksum")
+        }
+        val digests = signers(privateCopy)
+        if (digests.isNullOrEmpty()) {
+            return InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "couldn't read who signed the app")
+        }
+        if (digests.none { it == pinnedSigner.lowercase() }) {
+            return InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "the app isn't signed by the approved key")
+        }
+        if (minVersion != null) {
+            val version = archiveVersion(privateCopy)
+                ?: return InstallVerdict(CharterCore.InstallOutcome.TERMINAL, "couldn't read the app's version")
+            if (version < minVersion) {
+                return InstallVerdict(
+                    CharterCore.InstallOutcome.TERMINAL,
+                    "the download is an older version ($version) than approved ($minVersion)",
+                )
+            }
+        }
+        return InstallVerdict(commit(privateCopy))
+    } finally {
+        if (copied) privateCopy.delete()
+    }
+}
+
 class DpmApkInstallOps(
     private val context: Context,
     /** Resolved PER INSTALL, not once at construction: storage that was
@@ -113,8 +226,13 @@ class DpmApkInstallOps(
             return CharterCore.InstallOutcome.TERMINAL
         }
 
-        val stagingDir = stagingDirFor()
-        val apk = File(stagingDir, "${item.packageName}.apk")
+        // A url download is staged in private storage from the start; a staged
+        // drop is wherever the guardian put it, and is copied before checking.
+        val apk = if (item.source == "url") {
+            File(File(context.filesDir, STAGED_DIR), "${item.packageName}.apk")
+        } else {
+            File(stagingDirFor(), "${item.packageName}.apk")
+        }
         if (item.source == "url") {
             val url = item.url
             val pinnedApkSha = item.apkSha256
@@ -125,7 +243,10 @@ class DpmApkInstallOps(
             // The clause's url first, then every canonical mirror the pin
             // implies — a dead named url must not strand a ward (2026-08-27).
             val sources = listOf(url) + UrlStager.contentAddressedFallbacks(pinnedApkSha)
-            when (stager.stageAny(sources, pinnedApkSha, apk)) {
+            // An archive already staged and still matching its pin (a retry
+            // after an install failure) is used as it is, not fetched again.
+            val staged = apk.isFile && sha256Of(apk) == pinnedApkSha.lowercase()
+            when (if (staged) UrlStager.StageResult.OK else stager.stageAny(sources, pinnedApkSha, apk)) {
                 UrlStager.StageResult.HASH_MISMATCH -> {
                     failure = "the download didn't match its checksum"
                     return CharterCore.InstallOutcome.TERMINAL
@@ -144,25 +265,34 @@ class DpmApkInstallOps(
             return CharterCore.InstallOutcome.TRANSIENT
         }
 
-        // The gate: recompute the archive's signer digest(s) and require the
-        // guardian's pinned digest among them — BEFORE any commit.
-        val archiveDigests = signingCertSha256Set(apk.absolutePath)
-        if (archiveDigests.isNullOrEmpty()) {
-            Log.e(TAG, "cannot read signing cert of ${apk.absolutePath}")
-            return CharterCore.InstallOutcome.TERMINAL
+        // The gate, on a private copy: hash, signer and version, then the
+        // install streams from that same copy.
+        val privateCopy = if (item.source == "url") {
+            apk
+        } else {
+            File(File(context.filesDir, VERIFY_DIR), "${item.packageName}.apk")
         }
-        val pinned = item.signerCertSha256.lowercase()
-        if (archiveDigests.none { it == pinned }) {
-            Log.e(
-                TAG,
-                "signing-continuity mismatch for ${item.packageName}: " +
-                    "archive=${archiveDigests.joinToString()} pinned=$pinned — refusing",
-            )
-            return CharterCore.InstallOutcome.TERMINAL
+        val verdict = verifiedInstall(
+            source = apk,
+            privateCopy = privateCopy,
+            pinnedSha256 = item.apkSha256,
+            pinnedSigner = item.signerCertSha256,
+            minVersion = item.versionCode,
+            signers = { signingCertSha256Set(it.absolutePath) },
+            archiveVersion = { archiveVersionCode(it.absolutePath) },
+            commit = { commit(item.packageName, it) },
+        )
+        if (verdict.failure != null) {
+            failure = verdict.failure
+            Log.e(TAG, "install of ${item.packageName} refused: ${verdict.failure}")
         }
-
-        return commit(item.packageName, apk)
+        // A url download is kept only while it may yet be installed.
+        if (item.source == "url" && verdict.outcome == CharterCore.InstallOutcome.OK) apk.delete()
+        return verdict.outcome
     }
+
+    private fun archiveVersionCode(path: String): Long? =
+        context.packageManager.getPackageArchiveInfo(path, 0)?.longVersionCode
 
     private fun installedVersion(pkg: String): Long? = try {
         val info = context.packageManager.getPackageInfo(pkg, 0)

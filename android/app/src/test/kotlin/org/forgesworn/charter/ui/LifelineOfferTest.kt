@@ -47,4 +47,18 @@ class LifelineOfferTest {
         val o = LifelineOffer.decide(canCall = false, numbers = 0, emergencyOn = true)
         assertEquals("This device can't make calls — find your guardian.", o.note)
     }
+
+    /** A phone that can call always has a number to offer. */
+    @Test fun theEmergencyNumberFallsBackTo112() {
+        assertEquals("999", LifelineOffer.emergencyNumberOf(listOf("", "999", "112")))
+        assertEquals("112", LifelineOffer.emergencyNumberOf(emptyList()))
+        assertEquals("112", LifelineOffer.emergencyNumberOf(listOf(" ")))
+    }
+
+    /** With no clause the emergency number is on, so a phone offers it. */
+    @Test fun aPhoneWithNoLifelineStillOffersTheEmergencyNumber() {
+        val o = LifelineOffer.decide(canCall = true, numbers = 0, emergencyOn = true)
+        assertTrue(o.showEmergency)
+        assertFalse(o.showCallButtons)
+    }
 }

@@ -35,7 +35,9 @@ use warden::{Warden, WARDEN};
 /// 7: the guardian screen-lock reset — `charterTakeScreenLockReset`,
 ///    `charterReportScreenLockReset` and `charterSetScreenLockState`.
 /// 8: the emergency-call report — `charterEmergencyCallUsed`.
-pub const ABI_VERSION: jint = 8;
+/// 9: the usage-access report — `charterSetUsageAccess`.
+/// 10: the visible-packages report — `charterSetVisiblePackages`.
+pub const ABI_VERSION: jint = 11;
 
 // ---- the debugging answer --------------------------------------------------
 //
@@ -263,10 +265,15 @@ pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterS
         Ok(s) => s,
         Err(e) => return out(&env, &err_json(&e)),
     };
-    with_warden(&env, |w| match w.submit_request(&op, &params) {
-        Ok(req_id) => format!("{{\"reqId\":\"{req_id}\"}}"),
-        Err(e) => e.to_json(),
+    // The lock is held to validate the ask, never across the publish.
+    let res = std::panic::catch_unwind(|| {
+        match crate::warden::submit_request_locked(&WARDEN, &op, &params) {
+            Ok(req_id) => format!("{{\"reqId\":\"{req_id}\"}}"),
+            Err(e) => e.to_json(),
+        }
     })
+    .unwrap_or_else(|_| err_json("internal error (panic recovered)"));
+    out(&env, &res)
 }
 
 /// Newest-first request records (`[RequestRecord]` JSON).
@@ -671,6 +678,54 @@ pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterS
     let pkg = opt_jstr(&mut env, pkg).unwrap_or_default();
     with_warden_mut(&env, |w| {
         w.set_default_browser(&pkg);
+        "{\"ok\":true}".to_string()
+    })
+}
+
+/// Report, before each tick, the packages with a visible activity besides the
+/// foreground one (picture-in-picture, split screen), as a JSON array of
+/// strings. Every limited group among them is charged too. Returns
+/// `{"ok":true}`.
+#[no_mangle]
+pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetVisiblePackages(
+    mut env: JNIEnv,
+    _class: JClass,
+    pkgs_json: JString,
+) -> jstring {
+    let json = opt_jstr(&mut env, pkgs_json).unwrap_or_default();
+    with_warden_mut(&env, |w| {
+        w.set_visible_packages(&json);
+        "{\"ok\":true}".to_string()
+    })
+}
+
+/// Report, every app-gate pass, the apps a guardian rule names that this
+/// phone cannot suspend (a JSON string array; ABI 11). STATUS carries them as
+/// `unenforceableApps`. Returns `{"ok":true}`.
+#[no_mangle]
+pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetUnenforceableApps(
+    mut env: JNIEnv,
+    _class: JClass,
+    pkgs_json: JString,
+) -> jstring {
+    let json = opt_jstr(&mut env, pkgs_json).unwrap_or_default();
+    with_warden_mut(&env, |w| {
+        w.set_unenforceable_apps(&json);
+        "{\"ok\":true}".to_string()
+    })
+}
+
+/// Report, every tick, whether the platform grants this app usage access
+/// (`held`). Without it the meter is blind: see `Warden::set_usage_access`.
+/// `{"ok":true}`.
+#[no_mangle]
+pub extern "system" fn Java_org_forgesworn_charter_native_CharterNative_charterSetUsageAccess(
+    env: JNIEnv,
+    _class: JClass,
+    held: jboolean,
+) -> jstring {
+    with_warden_mut(&env, |w| {
+        w.set_usage_access(held != JNI_FALSE);
         "{\"ok\":true}".to_string()
     })
 }

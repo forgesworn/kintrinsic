@@ -138,6 +138,20 @@ object CharterNative {
      */
     external fun charterSetDefaultBrowser(pkg: String): String
 
+    /** Report, every tick, whether the platform grants this app usage access.
+     *  Without it the warden charges all screen-on time to the budget and, on
+     *  a ward with a budget or groups, locks after a short grace (ABI 9). */
+    external fun charterSetUsageAccess(held: Boolean): String
+
+    /** Report, before each tick, the other packages with a visible activity
+     *  (JSON string array): every limited group among them is charged too
+     *  (ABI 10). */
+    external fun charterSetVisiblePackages(pkgsJson: String): String
+
+    /** Report the apps a guardian rule names that this phone cannot suspend
+     *  (JSON string array), for STATUS (ABI 11). */
+    external fun charterSetUnenforceableApps(pkgsJson: String): String
+
     /** The ward's lifeline numbers (`[{"label","number"}]` JSON), or "" when
      *  none. One lock-screen call button per entry (spec D9). */
     external fun charterLifeline(): String
