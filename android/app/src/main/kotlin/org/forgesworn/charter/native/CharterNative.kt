@@ -148,6 +148,10 @@ object CharterNative {
      *  (ABI 10). */
     external fun charterSetVisiblePackages(pkgsJson: String): String
 
+    /** Report the apps a guardian rule names that this phone cannot suspend
+     *  (JSON string array), for STATUS (ABI 11). */
+    external fun charterSetUnenforceableApps(pkgsJson: String): String
+
     /** The ward's lifeline numbers (`[{"label","number"}]` JSON), or "" when
      *  none. One lock-screen call button per entry (spec D9). */
     external fun charterLifeline(): String

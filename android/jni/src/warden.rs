@@ -280,6 +280,10 @@ struct StatusExtras {
     /// `ledgerUnreadable: true` while a usage or extension ledger will not
     /// read and a fresh stand-in is metering in its place.
     ledger_unreadable: bool,
+    /// `unenforceableApps: [pkg, …]`: apps a guardian rule names that this
+    /// phone cannot suspend (a third-party Home with no system launcher to
+    /// fall back to).
+    unenforceable_apps: Vec<String>,
 }
 
 /// Every clause kind, to name a store key in STATUS.
@@ -332,6 +336,12 @@ fn status_json(status: &StatusPayload, extras: &StatusExtras) -> serde_json::Res
         }
         if extras.ledger_unreadable {
             o.insert("ledgerUnreadable".into(), serde_json::Value::Bool(true));
+        }
+        if !extras.unenforceable_apps.is_empty() {
+            o.insert(
+                "unenforceableApps".into(),
+                serde_json::json!(extras.unenforceable_apps),
+            );
         }
     }
     serde_json::to_string(&v)
@@ -705,6 +715,8 @@ pub struct Warden {
     /// Packages with a visible activity besides the foreground one, as Kotlin
     /// last reported them: each limited group among them is charged too.
     visible_pkgs: Vec<String>,
+    /// Apps a rule names that Kotlin reports it cannot suspend, for STATUS.
+    unenforceable_apps: Vec<String>,
     /// The last tick that saw usage access off, while it stays off.
     usage_access_seen_at: Option<i64>,
     /// Usage-access off-time already spent today: `(ledger day, secs)`,
@@ -888,6 +900,7 @@ impl Warden {
             ever_configured_saved: true,
             usage_access_off: false,
             visible_pkgs: Vec::new(),
+            unenforceable_apps: Vec::new(),
             usage_access_seen_at: None,
             usage_access_spent: load_usage_access_spent(Path::new(base_dir)),
             usage_access_locked: false,
@@ -2795,16 +2808,32 @@ impl Warden {
         wrap_plan(&plan)
     }
 
-    /// Kotlin reports, every tick, whether the platform grants this app usage
-    /// access. Without it the foreground cannot be read: the tick then charges
-    /// all screen-on time to the budget, and after a short grace locks a ward
-    /// with a budget or groups until it is back. STATUS says so.
     /// Kotlin's report of the other visible packages (a JSON string array).
     /// Anything that will not parse reads as none.
     pub fn set_visible_packages(&mut self, json: &str) {
         self.visible_pkgs = serde_json::from_str(json).unwrap_or_default();
     }
 
+    /// Kotlin's report of the apps a rule names that it cannot suspend (a
+    /// JSON string array), carried in STATUS. Anything that will not parse
+    /// reads as none; the list is sorted, deduplicated and bounded.
+    pub fn set_unenforceable_apps(&mut self, json: &str) {
+        let mut pkgs: Vec<String> = serde_json::from_str::<Vec<String>>(json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p.len() <= 256)
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        pkgs.truncate(16);
+        self.unenforceable_apps = pkgs;
+    }
+
+    /// Kotlin reports, every tick, whether the platform grants this app usage
+    /// access. Without it the foreground cannot be read: the tick then charges
+    /// all screen-on time to the budget, and after a short grace locks a ward
+    /// with a budget or groups until it is back. STATUS says so.
     pub fn set_usage_access(&mut self, held: bool) {
         self.usage_access_off = !held;
     }
@@ -5188,6 +5217,7 @@ impl Warden {
             usage_access_off: self.usage_access_off,
             unreadable: self.unreadable_kinds.clone(),
             ledger_unreadable: self.usage_stand_in || self.extension_stand_in,
+            unenforceable_apps: self.unenforceable_apps.clone(),
         }
     }
 
@@ -12365,6 +12395,24 @@ mod parity_port_tests {
         let off: serde_json::Value = serde_json::from_str(&plain).unwrap();
         assert!(off.get("usageAccessOff").is_none());
         assert_eq!(plain, serde_json::to_string(&status).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A Home app a rule names that the phone cannot suspend is named in
+    /// STATUS while it lasts, and only then.
+    #[test]
+    fn status_names_an_app_it_cannot_suspend() {
+        let (mut w, subj, base, _) = paired("unenforceable-status");
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        let status = w.build_status(NOW as u64).expect("status");
+        w.set_unenforceable_apps(r#"["com.example.home", " ", "com.example.home"]"#);
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&status, &w.status_extras()).unwrap()).unwrap();
+        assert_eq!(v["unenforceableApps"], json!(["com.example.home"]));
+        w.set_unenforceable_apps("[]");
+        assert_eq!(w.status_extras(), StatusExtras::default());
+        w.set_unenforceable_apps("not json");
+        assert!(w.status_extras().unenforceable_apps.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -47,6 +47,10 @@ interface AppGateOps {
     ): List<String>
     fun isSuspended(pkg: String): Boolean
 
+    /** Apps a guardian rule names that the last [reconcile] could not suspend
+     *  (a third-party Home with no system launcher to stand in), for STATUS. */
+    fun unenforceableApps(): Set<String> = emptySet()
+
     /**
      * Level-triggered "remove from device" (2026-08-27). [desired] is the set
      * that must be HIDDEN right now — gone from the launcher, the drawer and
@@ -594,27 +598,67 @@ internal fun visibleResetWanted(usageAccess: Boolean, screenOn: Boolean, wasOk: 
  */
 fun denyListPackages(context: Context): Set<String> {
     val pm = context.packageManager
-    val deny = mutableSetOf(
-        context.packageName, // never suspend ourselves / the lock UI
-        "com.android.settings",
-        "com.android.systemui",
-        "com.android.phone",
-        "com.android.dialer",
-        "com.android.emergency",
-        "com.android.inputmethod.latin",
-    )
-    // The current default launcher + IME are load-bearing; add them dynamically.
-    resolveDefaultLauncher(pm)?.let { deny.add(it) }
-    return deny
+    // The current default launcher and every system one are load-bearing:
+    // never hidden, whatever the clause says.
+    return baseDenyList(context) + listOfNotNull(resolveDefaultLauncher(pm)) +
+        homeLaunchers(pm).filter { it.system }.map { it.pkg }
 }
 
+/** The fixed part of [denyListPackages]: Kintrinsic, the phone stack, the
+ *  settings app and the keyboard. Home is decided per tick ([homePlan]). */
+internal fun baseDenyList(context: Context): Set<String> = setOf(
+    context.packageName, // never suspend ourselves / the lock UI
+    "com.android.settings",
+    "com.android.systemui",
+    "com.android.phone",
+    "com.android.dialer",
+    "com.android.emergency",
+    "com.android.inputmethod.latin",
+)
+
+/** The package Home resolves to now, or null when none is chosen (the
+ *  platform's chooser answers as `android`). */
 private fun resolveDefaultLauncher(pm: PackageManager): String? {
     val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
         addCategory(android.content.Intent.CATEGORY_HOME)
     }
     return pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        ?.activityInfo?.packageName
+        ?.activityInfo?.packageName?.takeIf { it != "android" }
 }
+
+/** One installed, enabled Home activity. */
+internal data class HomeLauncher(
+    val pkg: String,
+    val activity: String,
+    val system: Boolean,
+    val suspended: Boolean,
+)
+
+/**
+ * Every installed, enabled Home activity, highest priority first. Settings'
+ * boot-time FallbackHome and the platform's chooser are not launchers.
+ */
+private fun homeLaunchers(pm: PackageManager): List<HomeLauncher> {
+    val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_HOME)
+    }
+    return runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+        .sortedByDescending { it.priority }
+        .mapNotNull { ri ->
+            val ai = ri.activityInfo ?: return@mapNotNull null
+            val app = ai.applicationInfo ?: return@mapNotNull null
+            if (ai.packageName in NOT_LAUNCHERS || !app.enabled || !ai.enabled) return@mapNotNull null
+            val flags = app.flags
+            HomeLauncher(
+                pkg = ai.packageName,
+                activity = ai.name,
+                system = flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0,
+                suspended = flags and android.content.pm.ApplicationInfo.FLAG_SUSPENDED != 0,
+            )
+        }
+}
+
+private val NOT_LAUNCHERS = setOf("android", "com.android.settings")
 
 /** Enumerate launchable packages in this user (live, never a stale list, I23). */
 fun launchablePackages(context: Context): List<String> = launchableSuspension(context).keys.toList()
@@ -771,7 +815,8 @@ fun hiddenAppsPairs(context: Context, hidden: Set<String>): List<Pair<String, St
  */
 fun launchableAppsPairs(context: Context): List<Pair<String, String>> {
     val pm = context.packageManager
-    val deny = denyListPackages(context)
+    // A third-party Home is listed, so a guardian can name it ([homePlan]).
+    val deny = baseDenyList(context) + homeLaunchers(pm).filter { it.system }.map { it.pkg }
     val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
         addCategory(android.content.Intent.CATEGORY_LAUNCHER)
     }
@@ -897,6 +942,13 @@ class DpmAppGateOps(
      *  launcher queries, so this memory is the only route home. */
     private val hiddenStore = HiddenAppsStore(context)
 
+    /** The system launcher we pinned as Home, if any. */
+    private val homePins = HomePinStore(context)
+
+    @Volatile private var unenforceable: Set<String> = emptySet()
+
+    override fun unenforceableApps(): Set<String> = unenforceable
+
     override fun reconcile(
         locked: Boolean,
         appPolicy: org.forgesworn.charter.native.CharterCore.AppPolicy?,
@@ -906,37 +958,112 @@ class DpmAppGateOps(
         alwaysAvailable: Set<String>,
         suspendOnly: Boolean,
     ): List<String> {
-        val deny = denyListPackages(context)
-        val suspendedNow = launchableSuspension(context)
-        val launchable = suspendedNow.keys.filter { it !in deny }
-        if (launchable.isEmpty()) return emptyList()
-        // The set to suspend: the UNION of the whole-device lock, the standing
-        // per-app policy (blocklist ⇒ its blocked apps; allowlist ⇒ everything
-        // outside allowed), the schedule-driven per-app rule suspensions, and
-        // the named-times bucket suspensions — so the sources never fight (a
-        // package blocked by ANY stays suspended).
-        val suspendSet: Set<String> = appSuspendSet(
-            launchable,
-            locked,
-            appPolicy,
-            ruleSuspensions,
-            listeningExempt,
-            bucketSuspensions,
-            alwaysAvailable,
+        val pm = context.packageManager
+        val base = baseDenyList(context)
+        val suspendedNow = LinkedHashMap(launchableSuspension(context))
+        // Every Home app is in play, launchable or not: a third-party one a
+        // rule names is suspended like any app (see [homePlan]).
+        val homes = homeLaunchers(pm)
+        for (h in homes) if (!h.system) suspendedNow[h.pkg] = (suspendedNow[h.pkg] ?: false) || h.suspended
+        val considered = suspendedNow.keys.filter { it !in base }
+        val thirdHomes = homes.filter { !it.system }.map { it.pkg }.toSet()
+        val namedSet = appSuspendSet(considered, false, appPolicy, ruleSuspensions, emptySet(), bucketSuspensions)
+        val pinned = homePins.read()
+        val currentHome = resolveDefaultLauncher(pm)
+        var plan = homePlan(
+            currentHome = currentHome,
+            systemLaunchers = homes.filter { it.system }.map { it.pkg }.distinct(),
+            pinned = pinned,
+            named = { it in namedSet },
+            installed = { it in thirdHomes },
+            degraded = suspendOnly,
         )
-        // Only what is not suspended already: see [suspendWrites].
-        val toSuspend = suspendWrites(launchable, suspendSet) { suspendedNow[it] == true }.toTypedArray()
-        // Degraded (F1): never lift a suspension on a tick that could not read
-        // every per-app input — the previous state is the stricter answer.
-        val toUnsuspend =
-            if (suspendOnly) emptyArray() else launchable.filter { it !in suspendSet }.toTypedArray()
-        // setPackagesSuspended returns the packages it FAILED to change — treat
-        // as "does not exist / retry next tick", log every one, never swallow.
         val failed = mutableListOf<String>()
-        if (toSuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toSuspend, true)
-        if (toUnsuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toUnsuspend, false)
+        // A Home that is exempt, or will stand in, must not stay suspended
+        // (the exempt set is left out of the reconcile below).
+        fun unsuspendExempt() {
+            val stuck = homes.filter { it.suspended && it.pkg in plan.exempt && it.pkg !in failed }
+                .map { it.pkg }.distinct()
+            if (stuck.isEmpty()) return
+            failed += runCatching { dpm.setPackagesSuspended(admin, stuck.toTypedArray(), false).toList() }
+                .getOrDefault(stuck)
+        }
+        unsuspendExempt()
+        // The pin goes up BEFORE the third-party Home is suspended, so the
+        // phone is never left without one. If it cannot, that Home is not
+        // suspended and STATUS says so.
+        val want = plan.pin
+        if (want != null && (want != pinned || currentHome != want.system)) {
+            val target = homes.firstOrNull { it.system && it.pkg == want.system }
+            val ok = target != null && want.system !in failed && runCatching {
+                if (pinned != null && pinned.system != want.system) {
+                    dpm.clearPackagePersistentPreferredActivities(admin, pinned.system)
+                }
+                dpm.addPersistentPreferredActivity(
+                    admin,
+                    homeFilter(),
+                    ComponentName(target.pkg, target.activity),
+                )
+            }.isSuccess && homePins.write(want)
+            if (!ok) {
+                if (want.forPkg !in unenforceable) {
+                    Log.w(TAG, "could not pin ${want.system} as Home; leaving ${want.forPkg} unsuspended")
+                }
+                plan = HomePlan(plan.exempt + want.forPkg, null, want.forPkg)
+                unsuspendExempt()
+            } else {
+                Log.i(TAG, "pinned ${want.system} as Home in place of ${want.forPkg}")
+            }
+        }
+        unenforceable = setOfNotNull(plan.unenforceable)
+
+        val deny = base + plan.exempt
+        val launchable = considered.filter { it !in deny }
+        if (launchable.isNotEmpty()) {
+            // The set to suspend: the UNION of the whole-device lock, the standing
+            // per-app policy (blocklist ⇒ its blocked apps; allowlist ⇒ everything
+            // outside allowed), the schedule-driven per-app rule suspensions, and
+            // the named-times bucket suspensions — so the sources never fight (a
+            // package blocked by ANY stays suspended).
+            val suspendSet: Set<String> = appSuspendSet(
+                launchable,
+                locked,
+                appPolicy,
+                ruleSuspensions,
+                listeningExempt,
+                bucketSuspensions,
+                alwaysAvailable,
+            )
+            // Only what is not suspended already: see [suspendWrites].
+            val toSuspend = suspendWrites(launchable, suspendSet) { suspendedNow[it] == true }.toTypedArray()
+            // Degraded (F1): never lift a suspension on a tick that could not read
+            // every per-app input — the previous state is the stricter answer.
+            val toUnsuspend =
+                if (suspendOnly) emptyArray() else launchable.filter { it !in suspendSet }.toTypedArray()
+            // setPackagesSuspended returns the packages it FAILED to change — treat
+            // as "does not exist / retry next tick", log every one, never swallow.
+            if (toSuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toSuspend, true)
+            if (toUnsuspend.isNotEmpty()) failed += dpm.setPackagesSuspended(admin, toUnsuspend, false)
+        }
+        // Our pin comes down only once the third-party Home is unsuspended
+        // (above, or exempt and never suspended), and only our own.
+        if (plan.pin == null && pinned != null && pinned.forPkg !in failed) {
+            val cleared = runCatching {
+                dpm.clearPackagePersistentPreferredActivities(admin, pinned.system)
+            }.isSuccess
+            if (cleared && homePins.write(null)) {
+                Log.i(TAG, "Home pin on ${pinned.system} lifted")
+            } else {
+                Log.w(TAG, "could not lift the Home pin on ${pinned.system}; retrying")
+            }
+        }
         if (failed.isNotEmpty()) Log.w(TAG, "could not update: ${failed.joinToString()}")
         return failed
+    }
+
+    private fun homeFilter() = android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_HOME)
+        addCategory(android.content.Intent.CATEGORY_DEFAULT)
     }
 
     override fun isSuspended(pkg: String): Boolean =

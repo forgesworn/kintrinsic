@@ -15,12 +15,12 @@ import org.junit.Test
  */
 class AbiCheckTest {
 
-    /** ABI 10: the visible-packages report (`charterSetVisiblePackages`), on
-     *  top of 9, the usage-access report. Moves together with `ABI_VERSION`
-     *  in android/jni/src/lib.rs. */
+    /** ABI 11: the unenforceable-apps report (`charterSetUnenforceableApps`),
+     *  on top of 10, the visible-packages report, and 9, the usage-access
+     *  report. Moves together with `ABI_VERSION` in android/jni/src/lib.rs. */
     @Test
-    fun thisBuildExpectsAbiTen() {
-        assertEquals(10, CharterCore.EXPECTED_ABI_VERSION)
+    fun thisBuildExpectsAbiEleven() {
+        assertEquals(11, CharterCore.EXPECTED_ABI_VERSION)
     }
 
     @Test

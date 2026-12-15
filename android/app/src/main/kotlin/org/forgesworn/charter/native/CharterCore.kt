@@ -141,7 +141,7 @@ object CharterCore {
 
     /** The JNI surface this build was written against: `ABI_VERSION` in
      *  `android/jni/src/lib.rs`. Bump the two together. */
-    const val EXPECTED_ABI_VERSION = 10
+    const val EXPECTED_ABI_VERSION = 11
 
     /** The native core was refused (F3): a `.so` from another ABI, or none. */
     class AbiMismatch(message: String) : IllegalStateException(message)
@@ -665,6 +665,12 @@ object CharterCore {
      *  one (see [CharterNative.charterSetVisiblePackages]). */
     fun setVisiblePackages(pkgs: List<String>) {
         jni().charterSetVisiblePackages(org.json.JSONArray(pkgs).toString())
+    }
+
+    /** Report the apps a rule names that cannot be suspended (see
+     *  [CharterNative.charterSetUnenforceableApps]). */
+    fun setUnenforceableApps(pkgs: Collection<String>) {
+        jni().charterSetUnenforceableApps(org.json.JSONArray(pkgs.sorted()).toString())
     }
 
     /** The lock reason while usage access is off on a metered ward: the lock

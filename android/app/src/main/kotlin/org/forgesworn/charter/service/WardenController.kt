@@ -775,6 +775,9 @@ class WardenController(
                 alwaysAvailable = alwaysAvailable,
                 suspendOnly = inputs.degraded,
             )
+            // A rule the phone cannot carry out (a third-party Home with no
+            // system launcher to stand in) is named in STATUS.
+            runCatching { CharterCore.setUnenforceableApps(appGate.unenforceableApps()) }
 
             // "Remove from device" (2026-08-27): the apps clause's `hidden` list,
             // enacted OUTSIDE the union above because it answers a different
