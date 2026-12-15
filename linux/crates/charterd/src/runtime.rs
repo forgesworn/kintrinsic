@@ -990,6 +990,7 @@ async fn thaw_all(sys: &RealSystem, roster: &ManagedRoster, lock: &mut LockState
         }
     }
     lock.kill();
+    lock.frozen.clear();
     let _ = sys.vt().set_vt_switching(true).await;
     let thawed = lock.audio.thawed();
     if !thawed.is_empty() {
@@ -1117,6 +1118,20 @@ struct LockState {
     holding: Arc<std::sync::atomic::AtomicBool>,
     /// When a lock that cannot take the input may next be helped.
     rescue: GrabRescue,
+    /// Wards whose slice this daemon has frozen (as last applied).
+    frozen: std::collections::BTreeSet<u32>,
+}
+
+/// Usage is not charged while the ward is frozen by charterd's own lock.
+fn charge_while_frozen(
+    activity: charter_schedule::Activity,
+    frozen: bool,
+) -> charter_schedule::Activity {
+    if frozen {
+        charter_schedule::Activity::FrozenByCharter
+    } else {
+        activity
+    }
 }
 
 /// The line `charter-lock` writes to stdout once it holds the input.
@@ -1726,17 +1741,25 @@ async fn apply_child_decisions(
         // Re-applying the same state is a kernel no-op, so this never thrashes.
         if is_valid_freeze_target(&slice) {
             match reconcile_freeze(d.locked, sys.freezer().exists(&slice).await) {
-                Some(FreezeAction::Freeze) => {
-                    if let Err(e) = sys.freezer().freeze(&slice).await {
+                Some(FreezeAction::Freeze) => match sys.freezer().freeze(&slice).await {
+                    Ok(_) => {
+                        lock.frozen.insert(d.uid);
+                    }
+                    Err(e) => {
+                        lock.frozen.remove(&d.uid);
                         eprintln!("charterd: freeze {slice} failed: {e}");
                     }
-                }
+                },
                 Some(FreezeAction::Thaw) => {
+                    lock.frozen.remove(&d.uid);
                     if let Err(e) = sys.freezer().thaw(&slice).await {
                         eprintln!("charterd: thaw {slice} failed: {e}");
                     }
                 }
-                None => {} // no live session -> nothing to freeze (not an error)
+                // no live session -> nothing to freeze (not an error)
+                None => {
+                    lock.frozen.remove(&d.uid);
+                }
             }
         }
         for eff in &d.effects {
@@ -3156,6 +3179,10 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             }
             last_activity = activity;
         }
+        // A ward we have frozen behind our own lock is not using the
+        // machine, whatever the screen says: their time is not charged.
+        let activity =
+            charge_while_frozen(activity, active.is_some_and(|u| lock.frozen.contains(&u)));
         let learning_apps = active
             .map(|uid| multi.learning_apps(uid))
             .unwrap_or_default();
@@ -4910,6 +4937,22 @@ mod tests {
         assert_eq!(credit_uid(Some(1002), lockable, 1001), 1002);
         assert_eq!(credit_uid(None, lockable, 1001), 1001);
         assert_eq!(credit_uid(Some(0), lockable, 1001), 1001);
+    }
+
+    #[test]
+    fn a_ward_frozen_behind_the_lock_is_not_charged() {
+        use super::charge_while_frozen;
+        use charter_schedule::Activity;
+        assert_eq!(
+            charge_while_frozen(Activity::Active, true),
+            Activity::FrozenByCharter
+        );
+        assert!(!charge_while_frozen(Activity::Active, true).counts());
+        assert_eq!(
+            charge_while_frozen(Activity::Active, false),
+            Activity::Active
+        );
+        assert_eq!(charge_while_frozen(Activity::Idle, false), Activity::Idle);
     }
 
     #[test]
