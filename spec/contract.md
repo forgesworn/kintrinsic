@@ -1485,7 +1485,8 @@ kind 30063, content = release notes
 ["version_code", <positive int>]    strictly-greater comparison only
 ["x", <sha256 of the artifact>]     lowercase hex
 ["size", <bytes>]
-["cert", <signing-cert sha256>]     APK channels only; required there
+["cert", <signing-cert sha256>]     APK channels only; required there (an APK
+                                    announcement without it is refused)
 ["url", <https url>]                one or more, in preference order
 ```
 

@@ -1,0 +1,80 @@
+{
+  "note": "APK-channel announcements with no cert tag: each must be refused.",
+  "release_pubkey": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+  "cases": [
+    {
+      "channel": "charter-apk",
+      "event": {
+        "id": "ccd5adcfdfc9d3e201c75dfb1f65d9c6de41c2aeec6082d96c4d992b75d7dabc",
+        "pubkey": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+        "created_at": 1700000000,
+        "kind": 30063,
+        "tags": [
+          [
+            "d",
+            "charter-apk"
+          ],
+          [
+            "version",
+            "0.6.9"
+          ],
+          [
+            "version_code",
+            "40"
+          ],
+          [
+            "x",
+            "a1ea84592cccd0e0356c1183c62d81d59c007bb8ce3b26f401c2500a122f768c"
+          ],
+          [
+            "size",
+            "27693181"
+          ],
+          [
+            "url",
+            "https://blossom.primal.net/a1ea84592cccd0e0356c1183c62d81d59c007bb8ce3b26f401c2500a122f768c"
+          ]
+        ],
+        "content": "test release notes",
+        "sig": "24c4850d1da62c0e4e5015f69a53569d3057ecda66fe5b6c615d4b900044b60e86f08171b33af6326494d125f9e4373a1ca4dc3c7519502782d6507dc028819a"
+      }
+    },
+    {
+      "channel": "mycharter-apk",
+      "event": {
+        "id": "15b147dc774a20026c147fa5b20205fba56603b1da5ebe51beef092766690a5e",
+        "pubkey": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+        "created_at": 1700000000,
+        "kind": 30063,
+        "tags": [
+          [
+            "d",
+            "mycharter-apk"
+          ],
+          [
+            "version",
+            "0.6.9"
+          ],
+          [
+            "version_code",
+            "40"
+          ],
+          [
+            "x",
+            "a1ea84592cccd0e0356c1183c62d81d59c007bb8ce3b26f401c2500a122f768c"
+          ],
+          [
+            "size",
+            "27693181"
+          ],
+          [
+            "url",
+            "https://blossom.primal.net/a1ea84592cccd0e0356c1183c62d81d59c007bb8ce3b26f401c2500a122f768c"
+          ]
+        ],
+        "content": "test release notes",
+        "sig": "2fbc1ed2044681689a7cb5d9e0ec856ffb884eb58cafc5369a31aa77710c8c9fd0ebf7488511a12872f93231b7eeedea0dba6f0e25eb55897f796505268e6dc0"
+      }
+    }
+  ]
+}

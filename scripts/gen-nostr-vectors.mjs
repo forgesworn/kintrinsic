@@ -224,6 +224,38 @@ grant("grant_time_extend_allow.json", "time.extend", "allow", {
   });
 }
 
+// --- 3c. APK releases WITHOUT a cert tag: every verifier must refuse ------
+{
+  const RELEASE_SK = secret(0x33); // the same throwaway TEST key as 3b
+  const RELEASE_PK = getPublicKey(RELEASE_SK);
+  const sha = "a1ea84592cccd0e0356c1183c62d81d59c007bb8ce3b26f401c2500a122f768c";
+  const cases = ["charter-apk", "mycharter-apk"].map((channel) => ({
+    channel,
+    event: signWith(
+      RELEASE_SK,
+      {
+        kind: 30063,
+        created_at: TS,
+        tags: [
+          ["d", channel],
+          ["version", "0.6.9"],
+          ["version_code", "40"],
+          ["x", sha],
+          ["size", "27693181"],
+          ["url", `https://blossom.primal.net/${sha}`],
+        ],
+        content: "test release notes",
+      },
+      `software_release_no_cert.${channel}.sig`,
+    ),
+  }));
+  write("software_release_no_cert.json", {
+    note: "APK-channel announcements with no cert tag: each must be refused.",
+    release_pubkey: RELEASE_PK,
+    cases,
+  });
+}
+
 // --- 4. Keys (test-only, for deterministic cross-impl signing) ------------
 write("keys.json", {
   guardian_secret: Buffer.from(GUARDIAN_SK).toString("hex"),
