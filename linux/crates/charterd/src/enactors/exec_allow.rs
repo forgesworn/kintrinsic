@@ -7,9 +7,11 @@
 //! retry the in-memory verified grant.
 //!
 //! An approval is the asking ward's alone: stored under their uid, trusted at
-//! that path, with a launcher only their menu shows. The ward is the one whose
-//! home holds the bound path (the guard proved it beneath the caller's own
-//! home). Every enact, and the daemon's start, re-asserts the store's modes.
+//! that path, with a launcher only their menu shows. The ward is the uid the
+//! request record holds as asking (the guard proved the path beneath that
+//! caller's own home); only a record without one falls back to whose home
+//! holds the bound path. Every enact, and the daemon's start, re-asserts the
+//! store's modes.
 //!
 //! What the reqId binds is the guard's **resolved** path, and the enactor
 //! re-opens it through the same `openat2` door the guard used
@@ -59,7 +61,8 @@ pub fn sanitize_name_from_path(path: &str) -> String {
 pub struct ExecAllowEnactor<S: ApprovedExecStore, T: TrustDb> {
     store: Arc<S>,
     trust: T,
-    /// Whose approval a bound source path is.
+    /// Whose approval a bound source path is, for a record that does not say
+    /// who asked.
     owner_of: OwnerOf,
 }
 
@@ -169,8 +172,13 @@ impl<S: ApprovedExecStore + 'static, T: TrustDb> Enactor for ExecAllowEnactor<S,
             .as_deref()
             .ok_or_else(|| EnactError::Terminal("no source path bound to reqId".into()))?;
         let sha = params.sha256.to_hex();
-        let ward = (self.owner_of)(source_path)
-            .ok_or_else(|| EnactError::Terminal("cannot tell whose approval this is".into()))?;
+        // The ward is the one recorded as asking. A record from before that
+        // was kept (or a root ask) falls back to whose home holds the path.
+        let ward = match ctx.caller_uid {
+            Some(uid) if uid != 0 => Some(uid),
+            _ => (self.owner_of)(source_path),
+        }
+        .ok_or_else(|| EnactError::Terminal("cannot tell whose approval this is".into()))?;
 
         // An upgrade may have left older modes on the store.
         if let Err(e) = self.store.reassert().await {

@@ -994,6 +994,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                         now as i64,
                     )
                 }),
+                caller_uid: rec.caller_uid,
             };
             // M8: a transient enact failure may retry the SAME in-memory verified
             // grant (never re-verify, never re-consume). A terminal failure or an
