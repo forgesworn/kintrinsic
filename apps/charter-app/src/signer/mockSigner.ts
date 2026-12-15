@@ -112,6 +112,11 @@ export class MockSigner implements Signer {
     return { ok: true };
   }
 
+  async signAppRulesWithout(childId: string, _policyId: string, label: string): Promise<{ ok: true }> {
+    await this.authorize("clause", `Remove the rules for ${label} for ${childId}`);
+    return { ok: true };
+  }
+
   async signClauses(_childId: string, policies: Policy[], detail: string): Promise<{ ok: true }[]> {
     await this.authorize("clause", detail);
     return policies.map(() => ({ ok: true as const }));

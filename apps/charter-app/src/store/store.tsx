@@ -61,7 +61,7 @@ import {
 } from "../release/releaseEvent";
 import { SignerCancelled, type ConfirmGate } from "../signer/mockSigner";
 import { NOT_CONNECTED_MESSAGE } from "../signer/disconnectedSigner";
-import type { DecisionContext, GiftOptions, InstallDecision, Signer } from "../signer/Signer";
+import type { DecisionContext, GiftOptions, InstallDecision, SignOutcome, Signer } from "../signer/Signer";
 import { catalogLookup } from "../data/appCatalog";
 import {
   guardianPubkeyHex,
@@ -829,7 +829,9 @@ export interface CharterContextValue {
     next: { blocked: boolean; schedule?: Schedule },
   ) => Promise<ClauseDelivery | void>;
   addAppLimit: (childId: string, app: { appId: string; label: string }) => Policy;
-  removePolicy: (childId: string, policyId: string) => void;
+  /** Removing an app rule signs and sends the remaining set first; resolves
+   *  with what became of it (`cancelled`: nothing changed). */
+  removePolicy: (childId: string, policyId: string) => Promise<ClauseDelivery | void>;
 
   // Approvals (parent decisions — signed when a signer is connected)
   approveRequest: (id: string, minutesGranted?: number) => Promise<void>;
@@ -2587,15 +2589,15 @@ export function CharterProvider({ children }: { children: ReactNode }) {
    * Undeliverable is decided BEFORE signing, so nobody is asked to approve a
    * clause that has nowhere to go.
    */
-  const signClauseIfConnected = useCallback(
-    async (childId: string, policy: Policy): Promise<ClauseDelivery> => {
+  const deliverIfConnected = useCallback(
+    async (childId: string, send: (s: Signer) => Promise<SignOutcome>): Promise<ClauseDelivery> => {
       const blocked = clauseDeliveryPrecheck(
         signer.current!.status().connected,
         resolveChild(childId)?.devices.length ?? 0,
       );
       if (blocked) return blocked;
       try {
-        const signed = await signer.current!.signClause(childId, policy);
+        const signed = await send(signer.current!);
         return signed.wraps && signed.wraps.length > 0 ? { outcome: "sent", wraps: signed.wraps } : { outcome: "sent" };
       } catch (err) {
         if (err instanceof SignerCancelled) return { outcome: "cancelled" };
@@ -2607,6 +2609,10 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
     },
     [resolveChild, queuedDelivery],
+  );
+  const signClauseIfConnected = useCallback(
+    (childId: string, policy: Policy) => deliverIfConnected(childId, (s) => s.signClause(childId, policy)),
+    [deliverIfConnected],
   );
 
   // Send a child's standing rules again, every policy under ONE
@@ -2928,16 +2934,33 @@ export function CharterProvider({ children }: { children: ReactNode }) {
     [addActivity],
   );
 
+  // Removing an app rule tells the device: the remaining set (empty when
+  // this was the last) is signed and sent first, and only then is the row
+  // dropped. Cancelled changes nothing; a failure throws, as a save does.
   const removePolicy = useCallback(
-    (childId: string, policyId: string) => {
+    async (childId: string, policyId: string): Promise<ClauseDelivery | void> => {
       const child = stateRef.current.children.find((c) => c.id === childId);
       const policy = child?.policies.find((p) => p.id === policyId);
-      const label =
-        policy && policy.scope.kind === "app" ? policy.scope.label : "an app";
+      if (!policy) return;
+      if (policy.scope.kind !== "app") {
+        dispatch({ type: "REMOVE_POLICY", childId, policyId });
+        addActivity(childId, "rule-changed", "You removed a rule");
+        return;
+      }
+      const label = policy.scope.label;
+      const delivery = await deliverIfConnected(childId, (s) => s.signAppRulesWithout(childId, policyId, label));
+      if (delivery.outcome === "cancelled") return delivery;
       dispatch({ type: "REMOVE_POLICY", childId, policyId });
-      addActivity(childId, "rule-changed", `You removed controls for ${label}`);
+      addActivity(
+        childId,
+        "rule-changed",
+        `You removed controls for ${label}` + undeliveredNote(delivery),
+        undefined,
+        delivery.outcome === "sent" || delivery.outcome === "queued" ? delivery.wraps : undefined,
+      );
+      return delivery;
     },
-    [addActivity],
+    [addActivity, deliverIfConnected],
   );
 
   // --- Signed parent decisions -----------------------------------------

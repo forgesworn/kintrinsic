@@ -273,6 +273,23 @@ describe("rule editors as pages", () => {
       expect(spies.saveAppRule).not.toHaveBeenCalled();
     });
 
+    it("Remove that is cancelled at the confirm sheet stays on the page", async () => {
+      spies.removePolicy.mockResolvedValue({ outcome: "cancelled" });
+      window.location.hash = "/ward/c1/rule/app/app1";
+      mount(<AppRulePage childId="c1" policyId="app1" />);
+      await click(button("Remove Roblox"));
+      expect(window.location.hash).toBe("#/ward/c1/rule/app/app1");
+    });
+
+    it("Remove that could not be sent stays on the page and says why", async () => {
+      spies.removePolicy.mockRejectedValue(new Error("Couldn't reach any relay."));
+      window.location.hash = "/ward/c1/rule/app/app1";
+      mount(<AppRulePage childId="c1" policyId="app1" />);
+      await click(button("Remove Roblox"));
+      expect(window.location.hash).toBe("#/ward/c1/rule/app/app1");
+      expect(text()).toContain("Couldn’t remove Roblox: Couldn't reach any relay.");
+    });
+
     it("Remove calls removePolicy and leaves", async () => {
       window.location.hash = "/ward/c1/rule/app/app1";
       mount(<AppRulePage childId="c1" policyId="app1" />);

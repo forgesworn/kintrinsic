@@ -4148,6 +4148,27 @@ export function AppRuleEditor({
     }
   }
 
+  // Removing tells the device too (the remaining set is sent): stay here,
+  // with the reason, unless it went or was saved to send later.
+  async function remove() {
+    setSaveError(null);
+    setQueuedNote(null);
+    setSaving(true);
+    try {
+      const delivery = await removePolicy(child.id, policy.id);
+      if (delivery && delivery.outcome === "cancelled") return;
+      if (mounted.current) leave();
+    } catch (e) {
+      setSaveError(
+        e instanceof Error && e.message
+          ? `Couldn’t remove ${label}: ${e.message}`
+          : `Couldn’t remove ${label}. Please try again.`,
+      );
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  }
+
   const willConfirm =
     state.signer.connected && !state.signer.autoSign && dirty;
 
@@ -4238,10 +4259,7 @@ export function AppRuleEditor({
           block
           className="rule-remove"
           disabled={saving}
-          onClick={() => {
-            removePolicy(child.id, policy.id);
-            leave();
-          }}
+          onClick={() => void remove()}
         >
           Remove {label}
         </Button>

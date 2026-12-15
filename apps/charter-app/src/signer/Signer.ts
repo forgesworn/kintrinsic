@@ -213,6 +213,12 @@ export interface Signer {
   signClause(childId: string, policy: Policy): Promise<SignOutcome>;
 
   /**
+   * Remove one app rule: sign and send the child's app rules WITHOUT it (an
+   * empty set when it was the last), since the clause replaces the whole set.
+   */
+  signAppRulesWithout(childId: string, policyId: string, label: string): Promise<SignOutcome>;
+
+  /**
    * Send several of a child's policies under ONE confirmation, each reported
    * on its own (`error` when that one did not go). Throws `SignerCancelled`
    * when the guardian cancels.

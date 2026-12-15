@@ -902,6 +902,31 @@ export class RealSigner implements Signer {
    * commit) copy in the child's policy list — so the device receives the
    * parent's true current per-app intent for every app at once.
    */
+  /**
+   * Removing an app rule: the `apprules` clause replaces the whole set, so the
+   * device only stops enforcing a rule once it is sent the set WITHOUT it —
+   * an empty one when it was the last.
+   */
+  async signAppRulesWithout(childId: string, policyId: string, label: string): Promise<SignOutcome> {
+    const guardian = this.guardian;
+    if (!guardian) throw new Error("signer not connected");
+    const target = this.deps.resolveChild(childId);
+    if (!target) throw new Error(`unknown child: ${childId}`);
+    await this.authorize("clause", `Remove the rules for ${label} for ${target.name ?? childId}`);
+    const held = new SendBatch();
+    const issuedAt = this.nextIssuedAt();
+    const remaining = (this.deps.childPolicies?.(childId) ?? []).filter(
+      (p) => p.scope.kind === "app" && p.id !== policyId,
+    );
+    const clause: ClausePayload = { v: 1, kind: "apprules", issuedAt, body: appRulesToGrant(remaining, issuedAt) };
+    if (target.subject) clause.subject = target.subject;
+    for (const device of target.devices) {
+      const wrap = await giftWrapClause(clause, device.pubkey, guardian, issuedAt);
+      await this.send(target.relays, wrap, CLAUSE_META, held);
+    }
+    return this.settle(held);
+  }
+
   private appRulesClauses(
     childId: string,
     saved: Policy,
