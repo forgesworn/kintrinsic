@@ -3,8 +3,9 @@
 //! when the freeze landed keeps looping its last buffer until the thaw.
 //!
 //! On the unlocked -> locked edge, before the freeze, the ward's sinks are
-//! suspended with `pactl` run as the ward (bounded, killed on timeout: a sound
-//! server the ward controls must never hold up the freeze). Every locked tick
+//! suspended with `pactl` run as the ward (privileges dropped in the child
+//! itself, so it stays in a process group that is killed whole on timeout: a
+//! sound server the ward controls must never hold up the freeze). Every locked tick
 //! after, a playback stream still RUNNING whose owner is the ward's frozen,
 //! root-installed sound server is killed (systemd restarts it after the thaw);
 //! any other owner is only logged. After a thaw the sinks are resumed. The
@@ -18,16 +19,24 @@ use std::time::{Duration, Instant};
 /// The whole suspend step, listing included, must finish inside this.
 pub const SUSPEND_BUDGET: Duration = Duration::from_millis(1500);
 
-const RUNUSER: &str = "/usr/sbin/runuser";
-const ENV: &str = "/usr/bin/env";
 const PACTL: &str = "/usr/bin/pactl";
 
 /// The root-installed sound servers whose frozen instance may be killed.
 const SOUND_SERVERS: &[&str] = &["/usr/bin/pipewire", "/usr/bin/pulseaudio"];
 
+/// One command: absolute program, arguments, the whole environment, and the
+/// `(uid, gid)` to drop to before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub drop_to: Option<(u32, u32)>,
+}
+
 /// Runs one command to completion by `deadline`; `Some(stdout)` on success.
 pub trait Runner {
-    fn run(&self, argv: &[String], deadline: Instant) -> Option<String>;
+    fn run(&self, cmd: &Invocation, deadline: Instant) -> Option<String>;
 }
 
 /// What to do for one ward this tick.
@@ -80,17 +89,28 @@ pub fn pulse_socket(uid: u32) -> String {
     format!("/run/user/{uid}/pulse/native")
 }
 
-/// `pactl <args>` as the ward, with a cleared environment and absolute paths.
-pub fn pactl_argv(user: &str, uid: u32, args: &[&str]) -> Vec<String> {
-    let mut v: Vec<String> = [RUNUSER, "-u", user, "--", ENV, "-i"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    v.push(format!("XDG_RUNTIME_DIR=/run/user/{uid}"));
-    v.push(format!("PULSE_SERVER=unix:{}", pulse_socket(uid)));
-    v.push(PACTL.to_string());
-    v.extend(args.iter().map(|s| s.to_string()));
-    v
+/// `pactl <args>` as the ward (`uid`, primary `gid`), with only the two
+/// variables it needs and an absolute path.
+pub fn pactl_invocation(uid: u32, gid: u32, args: &[&str]) -> Invocation {
+    Invocation {
+        program: PACTL.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        env: vec![
+            ("XDG_RUNTIME_DIR".into(), format!("/run/user/{uid}")),
+            ("PULSE_SERVER".into(), format!("unix:{}", pulse_socket(uid))),
+        ],
+        drop_to: Some((uid, gid)),
+    }
+}
+
+/// A uid's primary gid, from a passwd document.
+pub fn primary_gid(passwd: &str, uid: u32) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.get(2)?.parse::<u32>().ok()? == uid)
+            .then(|| f.get(3)?.parse().ok())
+            .flatten()
+    })
 }
 
 /// Sink indices from `pactl list short sinks` (index, tab, name, ...).
@@ -104,13 +124,13 @@ pub fn parse_sink_indices(out: &str) -> Vec<u32> {
 /// `deadline`. Returns how many were set.
 pub fn set_sinks_suspended(
     runner: &dyn Runner,
-    user: &str,
     uid: u32,
+    gid: u32,
     suspended: bool,
     deadline: Instant,
 ) -> usize {
     let Some(list) = runner.run(
-        &pactl_argv(user, uid, &["list", "short", "sinks"]),
+        &pactl_invocation(uid, gid, &["list", "short", "sinks"]),
         deadline,
     ) else {
         return 0;
@@ -122,41 +142,92 @@ pub fn set_sinks_suspended(
             break;
         }
         let idx = idx.to_string();
-        let argv = pactl_argv(user, uid, &["suspend-sink", &idx, flag]);
-        if runner.run(&argv, deadline).is_some() {
+        let cmd = pactl_invocation(uid, gid, &["suspend-sink", &idx, flag]);
+        if runner.run(&cmd, deadline).is_some() {
             done += 1;
         }
     }
     done
 }
 
-/// Runs a command in its own process group and SIGKILLs the whole group at
-/// the deadline (before reaping it, so the group id is still ours), so a hung
-/// `pactl` under `runuser` is never left behind.
+/// Runs a command in its own process group, dropping to the ward in the child
+/// itself (supplementary groups cleared, gid, uid, then no new privileges),
+/// and SIGKILLs the whole group at the deadline, or once the command has
+/// exited, before it is reaped (so the group id is still ours). Nothing it
+/// started is left behind holding its output.
 pub struct BoundedRunner;
 
 impl Runner for BoundedRunner {
-    fn run(&self, argv: &[String], deadline: Instant) -> Option<String> {
-        run_bounded(argv, deadline)
+    fn run(&self, cmd: &Invocation, deadline: Instant) -> Option<String> {
+        run_bounded(cmd, deadline)
+    }
+}
+
+/// Between fork and exec: only async-signal-safe calls. As root, clear the
+/// supplementary groups and set every gid and uid; otherwise the target must
+/// already be us. Then no new privileges, and check the result.
+fn drop_privileges(uid: u32, gid: u32) -> std::io::Result<()> {
+    let fail = || Err(std::io::Error::last_os_error());
+    // SAFETY: plain syscalls on integers, all async-signal-safe.
+    unsafe {
+        if libc::geteuid() == 0 {
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                return fail();
+            }
+            if libc::setresgid(gid, gid, gid) != 0 {
+                return fail();
+            }
+            if libc::setresuid(uid, uid, uid) != 0 {
+                return fail();
+            }
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return fail();
+        }
+        if libc::getuid() != uid || libc::geteuid() != uid || libc::getegid() != gid {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `pid` (our child) has exited, without reaping it.
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    // SAFETY: a zeroed siginfo out-parameter for our own child.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        rc != 0 || info.si_pid() != 0
     }
 }
 
 /// See [`BoundedRunner`].
-pub fn run_bounded(argv: &[String], deadline: Instant) -> Option<String> {
+pub fn run_bounded(cmd: &Invocation, deadline: Instant) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
-    let (prog, args) = argv.split_first()?;
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut c = Command::new(&cmd.program);
+    c.args(&cmd.args)
         .env_clear()
+        .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let pgid = child.id() as libc::pid_t;
+        .process_group(0);
+    if let Some((uid, gid)) = cmd.drop_to {
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            c.pre_exec(move || drop_privileges(uid, gid));
+        }
+    }
+    let mut child = c.spawn().ok()?;
+    let pid = child.id() as libc::pid_t;
     // Read on a side thread, so a full pipe can never stall the child.
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -165,25 +236,27 @@ pub fn run_bounded(argv: &[String], deadline: Instant) -> Option<String> {
         let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                // Not reaped yet, so the group id cannot have been reused.
-                // SAFETY: signals our own child's process group.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-                let _ = child.wait();
-                break None;
-            }
+    let in_time = loop {
+        if exited_unreaped(pid) {
+            break true;
         }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     };
-    if !status.is_some_and(|s| s.success()) {
+    // Not reaped yet, so the group id cannot have been reused: anything the
+    // command left running (holding the pipe open) goes with it.
+    // SAFETY: signals our own child's process group.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let status = child.wait().ok()?;
+    if !in_time || !status.success() {
         return None;
     }
-    // Never wait past the deadline on a pipe something else still holds.
+    // The group is gone, so the pipe closes; still never wait past the
+    // deadline.
     let wait = deadline
         .saturating_duration_since(Instant::now())
         .max(Duration::from_millis(50));
@@ -331,8 +404,10 @@ mod tests {
     }
 
     impl Runner for FakeRunner {
-        fn run(&self, argv: &[String], _deadline: Instant) -> Option<String> {
-            self.calls.borrow_mut().push(argv.to_vec());
+        fn run(&self, cmd: &Invocation, _deadline: Instant) -> Option<String> {
+            let mut argv = vec![cmd.program.clone()];
+            argv.extend(cmd.args.iter().cloned());
+            self.calls.borrow_mut().push(argv.clone());
             if argv.iter().any(|a| a == "list") {
                 self.sinks.map(str::to_string)
             } else {
@@ -359,25 +434,24 @@ mod tests {
     }
 
     #[test]
-    fn pactl_runs_as_the_ward_with_a_cleared_environment() {
-        let v = pactl_argv("sam", WARD, &["list", "short", "sinks"]);
+    fn pactl_runs_as_the_ward_with_only_its_session_variables() {
+        let c = pactl_invocation(WARD, 1001, &["list", "short", "sinks"]);
+        assert_eq!(c.program, "/usr/bin/pactl");
+        assert_eq!(c.args, ["list", "short", "sinks"]);
         assert_eq!(
-            v,
+            c.env,
             [
-                "/usr/sbin/runuser",
-                "-u",
-                "sam",
-                "--",
-                "/usr/bin/env",
-                "-i",
-                "XDG_RUNTIME_DIR=/run/user/1001",
-                "PULSE_SERVER=unix:/run/user/1001/pulse/native",
-                "/usr/bin/pactl",
-                "list",
-                "short",
-                "sinks",
+                ("XDG_RUNTIME_DIR".to_string(), "/run/user/1001".to_string()),
+                (
+                    "PULSE_SERVER".to_string(),
+                    "unix:/run/user/1001/pulse/native".to_string()
+                ),
             ]
         );
+        assert_eq!(c.drop_to, Some((WARD, 1001)));
+        let passwd = "root:x:0:0::/root:/bin/sh\nkid:x:1001:1050::/srv/k:/bin/sh\n";
+        assert_eq!(primary_gid(passwd, 1001), Some(1050));
+        assert_eq!(primary_gid(passwd, 7), None);
     }
 
     #[test]
@@ -391,7 +465,7 @@ mod tests {
             sinks: Some("47\ta\n52\tb\n"),
         };
         let deadline = Instant::now() + SUSPEND_BUDGET;
-        assert_eq!(set_sinks_suspended(&r, "sam", WARD, true, deadline), 2);
+        assert_eq!(set_sinks_suspended(&r, WARD, 1001, true, deadline), 2);
         let calls = r.calls.borrow();
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[1][calls[1].len() - 3..], ["suspend-sink", "47", "1"]);
@@ -405,7 +479,7 @@ mod tests {
             sinks: None,
         };
         let deadline = Instant::now() + SUSPEND_BUDGET;
-        assert_eq!(set_sinks_suspended(&r, "sam", WARD, false, deadline), 0);
+        assert_eq!(set_sinks_suspended(&r, WARD, 1001, false, deadline), 0);
         assert_eq!(r.calls.borrow().len(), 1);
     }
 
@@ -416,27 +490,82 @@ mod tests {
             sinks: Some("1\ta\n2\tb\n"),
         };
         let deadline = Instant::now() - Duration::from_millis(1);
-        assert_eq!(set_sinks_suspended(&r, "sam", WARD, true, deadline), 0);
+        assert_eq!(set_sinks_suspended(&r, WARD, 1001, true, deadline), 0);
         assert_eq!(r.calls.borrow().len(), 1);
     }
 
+    fn sh(script: &str) -> Invocation {
+        Invocation {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            drop_to: None,
+        }
+    }
+
+    /// Whether `pid` has gone (or is only a zombie awaiting its reaper),
+    /// waiting up to a second.
+    fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => return true,
+                Ok(s) if crate::proc_facts::parse_stat(&s).is_some() && s.contains(") Z ") => {
+                    return true
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        false
+    }
+
     #[test]
-    fn a_hung_command_is_killed_at_the_deadline() {
+    fn a_command_that_never_answers_is_killed_with_what_it_started() {
+        let dir = FakeProc::new("hung");
+        let file = dir.root().join("pid");
         let start = Instant::now();
-        let argv: Vec<String> = ["/bin/sh", "-c", "sleep 5 & sleep 5"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(run_bounded(&argv, start + Duration::from_millis(200)), None);
+        let cmd = sh(&format!(
+            "sleep 30 & echo $! > '{}'; sleep 30",
+            file.display()
+        ));
+        assert_eq!(run_bounded(&cmd, start + Duration::from_millis(300)), None);
         assert!(start.elapsed() < Duration::from_secs(2));
-        let ok: Vec<String> = ["/bin/sh", "-c", "echo 3"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let pid: u32 = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "the background child was left running");
+    }
+
+    #[test]
+    fn a_command_that_leaves_its_pipe_held_does_not_hold_the_step() {
+        let start = Instant::now();
+        // Exits at once, leaving a child holding the output pipe.
+        let out = run_bounded(&sh("sleep 30 & echo $!"), start + Duration::from_secs(5)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid: u32 = out.trim().parse().unwrap();
+        assert!(gone(pid), "the child holding the pipe was left running");
         assert_eq!(
-            run_bounded(&ok, Instant::now() + Duration::from_secs(2)).as_deref(),
+            run_bounded(&sh("echo 3"), Instant::now() + Duration::from_secs(2)).as_deref(),
             Some("3\n")
         );
+    }
+
+    #[test]
+    fn the_command_runs_with_no_new_privileges_as_the_ward() {
+        let me = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut cmd = sh("grep NoNewPrivs /proc/self/status");
+        cmd.drop_to = Some(me);
+        let out = run_bounded(&cmd, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(out.contains("NoNewPrivs:\t1"), "{out}");
+        if me.0 != 0 {
+            // Unprivileged, it cannot become anyone else: it does not run.
+            cmd.drop_to = Some((me.0 + 1, me.1));
+            assert_eq!(
+                run_bounded(&cmd, Instant::now() + Duration::from_secs(2)),
+                None
+            );
+        }
     }
 
     #[test]

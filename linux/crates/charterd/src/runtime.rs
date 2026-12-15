@@ -1005,7 +1005,7 @@ async fn thaw_all(sys: &RealSystem, roster: &ManagedRoster, lock: &mut LockState
 /// does not loop its last buffer. Bounded to
 /// [`crate::audio_hold::SUSPEND_BUDGET`]; no session is a quiet no-op.
 async fn suspend_ward_audio(passwd: &str, uid: u32) {
-    let Some(user) = user_for_uid(passwd, uid) else {
+    let Some(gid) = crate::audio_hold::primary_gid(passwd, uid) else {
         return;
     };
     if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
@@ -1015,8 +1015,8 @@ async fn suspend_ward_audio(passwd: &str, uid: u32) {
     let _ = tokio::task::spawn_blocking(move || {
         crate::audio_hold::set_sinks_suspended(
             &crate::audio_hold::BoundedRunner,
-            &user,
             uid,
+            gid,
             true,
             deadline,
         )
@@ -1026,7 +1026,7 @@ async fn suspend_ward_audio(passwd: &str, uid: u32) {
 
 /// Resume a ward's sinks after a thaw, without holding up the tick.
 fn resume_ward_audio(passwd: &str, uid: u32) {
-    let Some(user) = user_for_uid(passwd, uid) else {
+    let Some(gid) = crate::audio_hold::primary_gid(passwd, uid) else {
         return;
     };
     if !std::path::Path::new(&crate::audio_hold::pulse_socket(uid)).exists() {
@@ -1036,8 +1036,8 @@ fn resume_ward_audio(passwd: &str, uid: u32) {
     drop(tokio::task::spawn_blocking(move || {
         crate::audio_hold::set_sinks_suspended(
             &crate::audio_hold::BoundedRunner,
-            &user,
             uid,
+            gid,
             false,
             deadline,
         )
