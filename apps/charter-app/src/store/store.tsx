@@ -39,6 +39,7 @@ import type {
 import {
   SPLITTABLE_CONTROLS,
   pickOverrides,
+  mergeOverrides,
   type PolicyOverride,
 } from "../domain/effectivePolicy";
 import type { FreeGroupRecord } from "../domain/namedTimes";
@@ -2913,6 +2914,19 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         const patch = Object.fromEntries(
           Object.entries(next).filter(([, v]) => v !== undefined),
         ) as Partial<Policy>;
+        // Per-device overrides likewise: only the controls this save signed
+        // change; the rest keep their latest value, so an override written
+        // since the caller took its copy (an app-open hold) survives.
+        if ("deviceOverrides" in patch) {
+          const latest = stateRef.current.children
+            .find((c) => c.id === childId)
+            ?.policies.find((p) => p.id === scopeId)?.deviceOverrides;
+          patch.deviceOverrides = mergeOverrides(
+            latest,
+            next.deviceOverrides,
+            SPLITTABLE_CONTROLS.filter((c) => next[c] !== undefined),
+          );
+        }
         dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope, patch });
         const onlyApps =
           next.apps && !next.schedule && !next.budget && !next.web && !next.learning;

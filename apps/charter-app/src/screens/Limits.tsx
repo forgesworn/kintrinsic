@@ -30,7 +30,9 @@ import {
 import { AppHoldSheet, useNowUnix } from "../components/AppHoldSheet";
 import {
   isControlSplit,
+  mergeOverrides,
   pickOverrides,
+  SPLITTABLE_CONTROLS,
   setControlShared,
   setControlSplit,
   splitDeviceIds,
@@ -3127,6 +3129,23 @@ export function DeviceLimits({
   const [draftOverrides, setDraftOverrides] = useState<Record<string, PolicyOverride>>(
     () => policy.deviceOverrides ?? {},
   );
+  // The overrides as they were when the page opened: a control whose
+  // per-device copies the guardian has not touched takes the LATEST ones
+  // (an app-open hold approved meanwhile), never this page's old copy.
+  const [openedOverrides] = useState<Record<string, PolicyOverride>>(() => policy.deviceOverrides ?? {});
+  const liveOverrides = useMemo(
+    () =>
+      mergeOverrides(
+        policy.deviceOverrides,
+        draftOverrides,
+        SPLITTABLE_CONTROLS.filter(
+          (c) =>
+            JSON.stringify(pickOverrides(draftOverrides, [c])) !==
+            JSON.stringify(pickOverrides(openedOverrides, [c])),
+        ),
+      ) ?? {},
+    [policy.deviceOverrides, draftOverrides, openedOverrides],
+  );
   const canSplit = pairedDevices.length > 1;
   const splitIds = pairedDevices.map((d) => d.id);
 
@@ -3330,7 +3349,7 @@ export function DeviceLimits({
   const effectiveOverrides = useMemo(() => {
     let changed = false;
     const out: Record<string, PolicyOverride> = {};
-    for (const [deviceId, ov] of Object.entries(draftOverrides)) {
+    for (const [deviceId, ov] of Object.entries(liveOverrides)) {
       if (ov.apps !== undefined) {
         const nextApps = applyAppsFragment(ov.apps, compiled.apps);
         out[deviceId] = { ...ov, apps: nextApps };
@@ -3339,8 +3358,8 @@ export function DeviceLimits({
         out[deviceId] = ov;
       }
     }
-    return changed ? out : draftOverrides;
-  }, [draftOverrides, compiled.apps]);
+    return changed ? out : liveOverrides;
+  }, [liveOverrides, compiled.apps]);
   const overridesDirty =
     JSON.stringify(effectiveOverrides) !== JSON.stringify(policy.deviceOverrides ?? {});
   const overrideDirty = (c: SplittableControl) =>

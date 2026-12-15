@@ -19,7 +19,7 @@ vi.mock("../store/store", async (importOriginal) => {
 
 import App from "../App";
 import RuleEditor, { AppRulePage, ChildRules } from "./RuleEditor";
-import { SECTION_TITLE, type SectionId } from "./Limits";
+import { DeviceLimits, SECTION_TITLE, type SectionId } from "./Limits";
 import { CharterProvider, STORAGE_KEY, type CharterState } from "../store/store";
 import type { Child } from "../domain/types";
 
@@ -153,6 +153,41 @@ describe("rule editors as pages", () => {
       }
       expect(payload.deviceOverrides).toEqual({});
       expect(window.location.hash).toBe("#/ward/c1/settings");
+    });
+
+    // A device's own app rules written while this page was open (an app-open
+    // hold approved meanwhile) are kept: only what the guardian edited here
+    // comes from the page's copy.
+    it("a save keeps per-device overrides written since the page opened", async () => {
+      const two: Child = {
+        ...SAM,
+        devices: [
+          ...SAM.devices,
+          { id: "d2", label: "Sam's phone", platform: "android", pairing: "paired", devicePubkey: "b".repeat(64) },
+        ],
+      };
+      const opened = two.policies[0];
+      const hold = {
+        enabled: true,
+        posture: "blocklist" as const,
+        blocked: [],
+        allowed: [],
+        holds: [{ pkg: "com.example.game", state: "allowed" as const, untilUnix: 4_000_000_000 }],
+      };
+      const later = { ...opened, deviceOverrides: { d2: { apps: hold } } } as typeof opened;
+      seed([two]);
+      const ui = (policy: typeof opened) => (
+        <CharterProvider>
+          <DeviceLimits child={two} policy={policy} only="web" onDone={() => {}} />
+        </CharterProvider>
+      );
+      act(() => root.render(ui(opened)));
+      act(() => root.render(ui(later)));
+      await click(byLabel("Filter websites")!);
+      await click(button("Save"));
+      const payload = spies.savePolicy.mock.calls[0][2];
+      expect(payload.apps).toBeUndefined();
+      expect(payload.deviceOverrides).toEqual({ d2: { apps: hold } });
     });
 
     it("Save for websites calls savePolicy once with the web draft", async () => {

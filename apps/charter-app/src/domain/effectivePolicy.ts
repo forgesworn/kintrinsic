@@ -144,6 +144,30 @@ export function pickOverrides(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/**
+ * Lay a save's overrides for `controls` over the overrides as they are now:
+ * every other control keeps its latest per-device value, so an override
+ * written meanwhile (an app-open hold, say) is not undone by a save that was
+ * composed from an older copy.
+ */
+export function mergeOverrides(
+  latest: Record<string, PolicyOverride> | undefined,
+  saved: Record<string, PolicyOverride> | undefined,
+  controls: readonly SplittableControl[],
+): Record<string, PolicyOverride> | undefined {
+  const out: Record<string, PolicyOverride> = {};
+  for (const deviceId of new Set([...Object.keys(latest ?? {}), ...Object.keys(saved ?? {})])) {
+    const kept: PolicyOverride = { ...latest?.[deviceId] };
+    for (const c of controls) {
+      const v = saved?.[deviceId]?.[c];
+      if (v === undefined) delete kept[c];
+      else Object.assign(kept, { [c]: v });
+    }
+    if (Object.keys(kept).length > 0) out[deviceId] = kept;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** What a device currently uses for a control (its override, else the base). */
 export function deviceControlValue<K extends SplittableControl>(
   policy: Policy,

@@ -122,6 +122,31 @@ describe("overlapping rule saves for one child", () => {
     expect(policy("p1").budget).toEqual(NEW_BUDGET);
   });
 
+  // A save composed from an older copy of the per-device overrides changes
+  // only the controls it signs: an override landed meanwhile stays.
+  it("a save's per-device overrides are laid over the latest, control by control", async () => {
+    const appsOverride = { enabled: true, posture: "blocklist" as const, blocked: ["com.example.game"], allowed: [] };
+    let first!: Promise<unknown>;
+    let second!: Promise<unknown>;
+    act(() => {
+      first = api.savePolicy("c1", "p1", { apps: appsOverride, deviceOverrides: { d1: { apps: appsOverride } } });
+      // Composed before the first landed: its copy has no overrides at all.
+      second = api.savePolicy("c1", "p1", { budget: NEW_BUDGET, deviceOverrides: {} });
+    });
+    await flush();
+    await act(async () => {
+      fake.calls[0].resolve();
+      await first;
+    });
+    await flush();
+    await act(async () => {
+      fake.calls[1].resolve();
+      await second;
+    });
+    expect(policy("p1").budget).toEqual(NEW_BUDGET);
+    expect(policy("p1").deviceOverrides).toEqual({ d1: { apps: appsOverride } });
+  });
+
   it("schedule and budget saves sign the other dimension as the earlier save left it", async () => {
     act(() => {
       void api.setSchedule("c1", "p1", NEW_SCHEDULE);
