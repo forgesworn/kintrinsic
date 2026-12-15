@@ -4,6 +4,7 @@
 // apps/charter-app/src/release/releaseEvent.ts (golden vector:
 // core/crates/charter-testkit/vectors/nostr/software_release.json).
 
+import { createHash } from "node:crypto";
 /** Keep in sync with releaseTrust.ts / release_check.rs. No relay run by the
  * project is a default (Kintrinsic is decentralised by design) — these are
  * public relays, the same ones clients poll by default. */
@@ -582,4 +583,20 @@ export function assertSuppliedVersionCode(supplied, derived) {
       `--version-code ${supplied} does not match the artifact's own version code ${derived}; ` +
         "omit the flag, or pass the right number",
     );
+}
+
+/**
+ * Does `url` serve `sha256` as a direct 200 (no redirect)? Any failure to
+ * reach it, whether an HTTP error or a transport exception, is simply "no":
+ * the caller falls back to another verified mirror rather than aborting.
+ */
+export async function probeDeviceUrl(url, sha256, fetchImpl) {
+  try {
+    const res = await fetchImpl(url, { redirect: "manual" });
+    if (res.status !== 200) return false;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    return createHash("sha256").update(bytes).digest("hex") === sha256;
+  } catch {
+    return false;
+  }
 }

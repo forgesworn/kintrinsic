@@ -146,6 +146,7 @@ import {
   MANIFEST_FILES,
   orderReleaseUrls,
   parseSha256Sums,
+  probeDeviceUrl,
   releaseRelaysWithExtra,
   RELEASE_GITHUB_REPO,
   verifyRotatedApkCert,
@@ -296,10 +297,7 @@ async function fetchDirect(url) {
  * upload success (the blob is there), but it contributes no URL.
  */
 async function verifyDeviceUrl(url, sha256) {
-  const res = await fetch(url, { redirect: "manual" });
-  if (res.status !== 200) return false;
-  const bytes = Buffer.from(await res.arrayBuffer());
-  return createHash("sha256").update(bytes).digest("hex") === sha256;
+  return probeDeviceUrl(url, sha256, fetch);
 }
 
 async function verifyBlossom(server, sha256, ext) {

@@ -21,6 +21,7 @@ import {
   MANIFEST_FILES,
   orderReleaseUrls,
   parseApksignerLineage,
+  probeDeviceUrl,
   parseApksignerVerify,
   parseSha256Sums,
   releaseRelaysWithExtra,
@@ -678,4 +679,19 @@ test("a supplied version code is only an assertion", () => {
   assert.doesNotThrow(() => assertSuppliedVersionCode(undefined, 804));
   assert.doesNotThrow(() => assertSuppliedVersionCode(804, 804));
   assert.throws(() => assertSuppliedVersionCode(805, 804), /does not match.*804/);
+});
+
+test("probeDeviceUrl treats a transport failure as a failed probe, not an abort", async () => {
+  const { createHash } = await import("node:crypto");
+  const body = Buffer.from("artifact");
+  const sha = createHash("sha256").update(body).digest("hex");
+  const ok = async () => ({ status: 200, arrayBuffer: async () => body });
+  assert.equal(await probeDeviceUrl("https://x/a", sha, ok), true);
+  assert.equal(await probeDeviceUrl("https://x/a", "0".repeat(64), ok), false);
+  assert.equal(await probeDeviceUrl("https://x/a", sha, async () => ({ status: 404 })), false);
+  assert.equal(await probeDeviceUrl("https://x/a", sha, async () => ({ status: 302 })), false);
+  const refused = async () => {
+    throw new TypeError("fetch failed");
+  };
+  assert.equal(await probeDeviceUrl("https://x/a", sha, refused), false);
 });
