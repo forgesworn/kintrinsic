@@ -283,6 +283,39 @@ file_is_ours() {
     return 1
 }
 
+# essential_paths <ward user> <ward home> — the programs the desktop session of
+# this ward cannot start or show the lock without: the session starter, the
+# shell, Kintrinsic's own ward-side programs and what the system's session and
+# autostart entries launch. One resolved path per line. Used by `arm` to
+# classify and by `refresh` to re-check after a re-render.
+essential_paths() {
+    local user="$1" home="$2" p f prog shell
+    for p in /etc/X11/Xsession /usr/bin/sh /usr/bin/bash /usr/bin/dbus-daemon /usr/bin/dbus-run-session \
+             /usr/bin/charter-tray /usr/bin/charter /usr/bin/charter-lock /usr/bin/charter-console \
+             /usr/sbin/charterd /usr/lib/charter/charter-lock; do
+        [ -e "$p" ] && realpath -e "$p"
+    done
+    shell="$(getent passwd "$user" | awk -F: '{print $7}')"
+    [ -n "$shell" ] && [ -e "$shell" ] && realpath -e "$shell"
+    for f in /usr/share/xsessions/*.desktop /etc/xdg/autostart/*.desktop; do
+        [ -f "$f" ] || continue
+        prog="$(desktop_exec_prog "$f")" || continue
+        p="$(resolve_prog "$prog" "$home")"
+        [ -n "$p" ] && echo "$p"
+    done
+    return 0
+}
+
+# essentials_refused <uid> <gid> <user> <home> — prints each essential program
+# the rules now in force refuse to this ward; empty when the session can start.
+essentials_refused() {
+    local p
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ "$(probe_exec "$1" "$2" "$p")" = ok ] || printf '%s\n' "$p"
+    done < <(essential_paths "$3" "$4")
+}
+
 # Let a test harness `source` this script for the helpers above.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
@@ -949,20 +982,11 @@ $hits"
     local prog p d exe shell
     for i in "${!W_USER[@]}"; do
         home="${W_HOME[$i]}"
-        # The session starter, the ward's shell, and Kintrinsic's own ward-side programs.
-        for p in /etc/X11/Xsession /usr/bin/sh /usr/bin/bash /usr/bin/dbus-daemon /usr/bin/dbus-run-session \
-                 /usr/bin/charter-tray /usr/bin/charter /usr/bin/charter-lock /usr/bin/charter-console \
-                 /usr/sbin/charterd /usr/lib/charter/charter-lock; do
-            [ -e "$p" ] && add_probe "$i" essential "$(realpath -e "$p")"
-        done
-        shell="$(getent passwd "${W_USER[$i]}" | awk -F: '{print $7}')"
-        [ -n "$shell" ] && [ -e "$shell" ] && add_probe "$i" essential "$(realpath -e "$shell")"
-        for f in /usr/share/xsessions/*.desktop /etc/xdg/autostart/*.desktop; do
-            [ -f "$f" ] || continue
-            prog="$(desktop_exec_prog "$f")" || continue
-            p="$(resolve_prog "$prog" "$home")"
+        # The session starter, the ward's shell, Kintrinsic's own ward-side
+        # programs and what the system's session entries launch.
+        while IFS= read -r p; do
             [ -n "$p" ] && add_probe "$i" essential "$p"
-        done
+        done < <(essential_paths "${W_USER[$i]}" "$home")
         for f in "$home"/.config/autostart/*.desktop "$home"/.local/share/applications/*.desktop \
                  /usr/share/applications/*.desktop /usr/local/share/applications/*.desktop \
                  /var/lib/flatpak/exports/share/applications/*.desktop; do
@@ -1268,6 +1292,17 @@ $hits"
         if ! why="$(verify_ward_enforced "${W_UID[$i]}" "${W_GID[$i]}" "$dir" "${W_USER[$i]}")"; then
             cmd_disarm --quiet
             die "$why after refresh — the app lock was disarmed. Run '$PROG arm' to redo it with the full self-test."
+        fi
+    done
+    # An upgrade must never end with sign-in broken: the rules were just
+    # re-rendered, so make sure every program each ward's session needs is
+    # still allowed (arm's own check of the same list), for ALL wards.
+    local refused
+    for i in "${!W_USER[@]}"; do
+        refused="$(essentials_refused "${W_UID[$i]}" "${W_GID[$i]}" "${W_USER[$i]}" "${W_HOME[$i]}")"
+        if [ -n "$refused" ]; then
+            cmd_disarm --quiet
+            die "the refreshed rules refuse programs the session of '${W_USER[$i]}' needs ($(printf '%s' "$refused" | head -n3 | tr '\n' ' ')) — the app lock was disarmed so nobody is locked out. Run '$PROG arm' to redo it with the full self-test."
         fi
     done
     echo "$PROG: app lock now covers: ${W_USER[*]}"

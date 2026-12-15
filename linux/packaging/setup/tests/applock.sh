@@ -45,6 +45,19 @@ grep -q 'rules_template_stale "\$RULES_DST" "\$RULES_TEMPLATE"' "$HERE/../charte
     && grep -q 're-rendering for every ward' "$HERE/../charter-applock" \
     && ok "refresh re-renders for every ward when the template changed" || bad "refresh does not act on a stale template"
 
+# refresh's re-check of the session's essential programs: refused ones are
+# reported (probe_exec and essential_paths stubbed; no root needed).
+essential_paths() { printf '%s\n' /usr/bin/ok-one /usr/bin/needed-but-refused /usr/bin/ok-two; }
+probe_exec() { [ "$3" = /usr/bin/needed-but-refused ] && echo denied || echo ok; }
+expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "/usr/bin/needed-but-refused" "an essential program the new rules refuse is reported"
+probe_exec() { echo ok; }
+expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "" "nothing is reported when the session can still start"
+grep -q 'essentials_refused "\${W_UID\[\$i\]}"' "$HERE/../charter-applock" \
+    && grep -q 'refuse programs the session' "$HERE/../charter-applock" \
+    && ok "refresh disarms when the session's programs are refused" || bad "refresh does not re-check the session's programs"
+unset -f essential_paths probe_exec
+source "$HERE/../charter-applock"
+
 # Every ward's allow-list precedes that ward's default-deny (first match wins).
 allow_at="$(grep -n 'allow perm=execute uid=1001 : dir=/usr/' <<< "$rules" | cut -d: -f1)"
 deny_at="$(grep -n 'deny_log perm=execute uid=1001 : all' <<< "$rules" | cut -d: -f1)"
