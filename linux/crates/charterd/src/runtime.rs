@@ -1113,11 +1113,118 @@ struct LockState {
     escape_log: crate::escape_sweep::LogOnce,
     /// Each ward's lock state as the audio hold last saw it.
     audio: crate::audio_hold::AudioEdges,
+    /// Set by the running lock once it holds the keyboard and pointer.
+    holding: Arc<std::sync::atomic::AtomicBool>,
+    /// When a lock that cannot take the input may next be helped.
+    rescue: GrabRescue,
+}
+
+/// The line `charter-lock` writes to stdout once it holds the input.
+const LOCK_HOLDING_LINE: &str = "holding-input";
+
+/// How long a freshly spawned lock gets to take the input before the freeze.
+const LOCK_HOLD_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a rescue thaws the slice for the lock to take the input.
+const RESCUE_THAW: Duration = Duration::from_millis(500);
+
+/// Read the lock's reports until it exits; flag when it holds input.
+fn watch_lock_reports(out: std::process::ChildStdout, holding: &std::sync::atomic::AtomicBool) {
+    use std::io::BufRead as _;
+    for line in std::io::BufReader::new(out).lines() {
+        match line {
+            Ok(l) if l.trim() == LOCK_HOLDING_LINE => {
+                holding.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Poll the lock's holding flag for up to `limit`.
+async fn wait_for_hold(lock: &LockState, limit: Duration) {
+    let until = std::time::Instant::now() + limit;
+    while !lock.holding.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Back-off between rescues of a lock that cannot take the input: each thaw
+/// lets the ward's apps run for [`RESCUE_THAW`], so a grab held on purpose
+/// must not buy a steady share of unfrozen time.
+#[derive(Default)]
+struct GrabRescue {
+    next: Option<std::time::Instant>,
+    gap: Duration,
+}
+
+impl GrabRescue {
+    const FIRST: Duration = Duration::from_secs(4);
+    const MAX: Duration = Duration::from_secs(60);
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.next.is_none_or(|t| now >= t)
+    }
+
+    /// Record a rescue at `now`; the next waits twice as long, up to a minute.
+    fn record(&mut self, now: std::time::Instant) {
+        self.gap = if self.gap.is_zero() {
+            Self::FIRST
+        } else {
+            (self.gap * 2).min(Self::MAX)
+        };
+        self.next = Some(now + self.gap);
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What to do about the running lock on a locked tick.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldStep {
+    /// It holds input: VT switching may go off.
+    LockVt,
+    /// It is up but cannot take input: thaw briefly so it can.
+    Rescue,
+    /// Leave VT switching on and wait.
+    Wait,
+}
+
+/// VT switching is disabled only once a lock reports it holds input; a lock
+/// that is up without it is rescued when the back-off allows.
+fn hold_step(alive: bool, holding: bool, rescue_due: bool) -> HoldStep {
+    match (alive, holding, rescue_due) {
+        (true, true, _) => HoldStep::LockVt,
+        (true, false, true) => HoldStep::Rescue,
+        _ => HoldStep::Wait,
+    }
+}
+
+/// Thaw the ward's slice for at most [`RESCUE_THAW`] so whichever of their
+/// apps holds the grab can let go and the lock can take it, then refreeze.
+async fn rescue_grab(sys: &RealSystem, uid: u32, lock: &mut LockState) {
+    lock.rescue.record(std::time::Instant::now());
+    let slice = managed_freeze_target(uid);
+    if !is_valid_freeze_target(&slice) || !sys.freezer().exists(&slice).await {
+        return;
+    }
+    eprintln!("charterd: the lock cannot take the input for uid {uid}; thawing briefly to let it");
+    let _ = sys.freezer().thaw(&slice).await;
+    wait_for_hold(lock, RESCUE_THAW).await;
+    if let Err(e) = sys.freezer().freeze(&slice).await {
+        eprintln!("charterd: refreeze {slice} failed: {e}");
+    }
 }
 
 impl LockState {
     /// Kill + reap the running lock, if any; reports whether one was up.
     fn kill(&mut self) -> bool {
+        self.holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match self.proc.take() {
             Some((_, mut old)) => {
                 let _ = old.kill();
@@ -1423,6 +1530,123 @@ async fn kill_escapees(locked: &[u32], log: &mut crate::escape_sweep::LogOnce) {
     }
 }
 
+/// Spawn the lock for `d` unless the right one is already running. Returns
+/// whether a new lock was spawned.
+async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockState) -> bool {
+    let passwd = ctx.passwd;
+    let lock_bin = ctx.lock_bin;
+    let lock_infos = ctx.infos;
+    let stood_down = is_stand_down(d);
+    let already = match lock.proc.as_mut() {
+        Some((u, c)) if running_lock_is_current(*u, lock.proc_stood_down, d.uid, stood_down) => {
+            c.try_wait().map(|w| w.is_none()).unwrap_or(false)
+        }
+        _ => false,
+    };
+    if !already {
+        lock.kill();
+        let (title, detail) = lock_text(d);
+        // The schedule/usage block: a computed "come back at …" detail
+        // beats the static reason line, and the week's hours render
+        // beneath it (the child's "when can I go on next?").
+        let info = lock_infos.get(&d.uid);
+        // A dormant device overrides the HEADLINE too, not just the
+        // reason: it locks as `Schedule` (the grant routing needs that)
+        // but has no allowed hours to be outside of.
+        let title = info
+            .and_then(|i| i.title.as_deref())
+            .unwrap_or(title)
+            .to_string();
+        let detail = info
+            .and_then(|i| i.detail.as_deref())
+            .unwrap_or(detail)
+            .to_string();
+        let lines = info.map(|i| i.lines.join("\n")).unwrap_or_default();
+        // Resolve the locked child's REAL display + X credentials from
+        // their live session (DM-agnostic). Fall back to CHARTER_DISPLAY /
+        // ~/.Xauthority only if the session env is unreadable.
+        let (display, session_xauth) = match tokio::task::spawn_blocking(active_session_x)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((disp, xa)) => (disp, xa),
+            None => (
+                std::env::var("CHARTER_DISPLAY").unwrap_or_else(|_| ":0".into()),
+                None,
+            ),
+        };
+        let mut cmd = Command::new(lock_bin);
+        cmd.env("DISPLAY", &display)
+            .env("CHARTER_LOCK_UID", d.uid.to_string())
+            .env("CHARTER_LOCK_TITLE", title)
+            .env("CHARTER_LOCK_DETAIL", detail)
+            .env("CHARTER_LOCK_LINES", lines);
+        // Paired only: the panel's "Ask for more time" (the request
+        // publishes via `charter ask-for-more` run AS the child, so
+        // the CLI's dimension routing reads the child's own time-left).
+        // Never on a stand-down: no grant can lift it, so the button
+        // would contradict "talk to them to come back on". The
+        // guardian-code unlock below is a separate path and stays.
+        for (key, value) in lock_ask_env(
+            ctx.paired,
+            stood_down,
+            user_for_uid(passwd, d.uid).as_deref(),
+            ctx.asks.get(&d.uid),
+        ) {
+            cmd.env(key, value);
+        }
+        // Offline guardian unlock (paired only): a FRESH per-lock
+        // CHALLENGE the guardian answers in Kintrinsic. Derive the
+        // EXPECTED 8-digit code from the guardian↔machine conversation
+        // key and hand both to the lock; the lock compares the typed
+        // code (constant-time) and pauses on a match — no network, no
+        // clock, no memorized secret. A fresh challenge per lock means a
+        // shoulder-surfed code never carries to the next lockout. If
+        // entropy is momentarily unavailable we omit it, so the lock
+        // falls back to its device-only escape (never a predictable
+        // challenge).
+        if let Some(conv_key) = ctx.unlock_conv_key {
+            if let Some(challenge) = random_challenge() {
+                let expected = charter_crypto::unlock::unlock_code(conv_key, &challenge);
+                cmd.env("CHARTER_LOCK_CHALLENGE", &challenge)
+                    .env("CHARTER_LOCK_UNLOCK_EXPECT", expected);
+            }
+        }
+        // Prefer the display's own Xorg `-auth` cookie (root-readable,
+        // always valid); fall back to the session env, then ~/.Xauthority.
+        // Resolving the Xorg `-auth` cookie scans /proc — off the
+        // executor too (`display` is cloned into the closure).
+        let display_for_auth = display.clone();
+        let xorg_auth =
+            tokio::task::spawn_blocking(move || xorg_auth_for_display(&display_for_auth))
+                .await
+                .ok()
+                .flatten();
+        let xauth = xorg_auth
+            .or(session_xauth)
+            .or_else(|| home_for_uid(passwd, d.uid).map(|h| format!("{h}/.Xauthority")));
+        if let Some(xa) = xauth {
+            cmd.env("XAUTHORITY", xa);
+        }
+        // The lock reports on stdout once it holds the keyboard and
+        // pointer; until then VT switching stays on.
+        cmd.stdout(std::process::Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(out) = child.stdout.take() {
+                let flag = Arc::clone(&holding);
+                std::thread::spawn(move || watch_lock_reports(out, &flag));
+            }
+            lock.proc = Some((d.uid, child));
+            lock.proc_stood_down = stood_down;
+            lock.holding = holding;
+            return true;
+        }
+    }
+    false
+}
+
 /// Apply each child's freeze/thaw to **their** app.slice, and show/kill the
 /// fullscreen lock for the active (foreground) child when they're locked —
 /// targeting that child's display so the lock draws on their session. `lock`
@@ -1436,9 +1660,9 @@ async fn apply_child_decisions(
     show_lock: bool,
 ) {
     let passwd = ctx.passwd;
-    let lock_bin = ctx.lock_bin;
-    let lock_infos = ctx.infos;
-    let mut active_locked: Option<&ChildDecision> = None;
+    let active_locked: Option<&ChildDecision> = decisions
+        .iter()
+        .rfind(|d| roster.is_lockable(d.uid) && d.active && d.locked);
     // Before any lock is spawned, and every locked tick after: nothing of a
     // locked ward's may run outside their frozen slice (a cron job could
     // otherwise close the lock or hold the input grab).
@@ -1448,19 +1672,32 @@ async fn apply_child_decisions(
         .map(|d| d.uid)
         .collect();
     kill_escapees(&locked_wards, &mut lock.escape_log).await;
+    // Silence each ward's sound before the freeze lands on it, and give it
+    // back after a thaw.
+    for d in decisions.iter().filter(|d| roster.is_lockable(d.uid)) {
+        match lock.audio.observe(d.uid, d.locked) {
+            crate::audio_hold::AudioStep::Suspend => suspend_ward_audio(passwd, d.uid).await,
+            crate::audio_hold::AudioStep::Resume => resume_ward_audio(passwd, d.uid),
+            crate::audio_hold::AudioStep::Nothing => {}
+        }
+    }
+    // Bring the lock up, painted, BEFORE the freeze: an app frozen while it
+    // holds a grab (an open menu, a captured mouse) can never release it, and
+    // the lock could then never take the input. Wait a bounded time for it to
+    // report that it holds input, then freeze anyway.
+    if show_lock {
+        if let Some(d) = active_locked {
+            if ensure_lock(ctx, d, lock).await {
+                wait_for_hold(lock, LOCK_HOLD_WAIT).await;
+            }
+        }
+    }
     for d in decisions {
         // Defense-in-depth: only ever freeze/lock a charter-managed CHILD — never
         // the parent/admin/root/system (the policy list is already roster-filtered;
         // this guards the apply path too). Composes with is_valid_freeze_target.
         if !roster.is_lockable(d.uid) {
             continue;
-        }
-        // Silence the ward's sound before the freeze lands on it, and give it
-        // back after a thaw.
-        match lock.audio.observe(d.uid, d.locked) {
-            crate::audio_hold::AudioStep::Suspend => suspend_ward_audio(passwd, d.uid).await,
-            crate::audio_hold::AudioStep::Resume => resume_ward_audio(passwd, d.uid),
-            crate::audio_hold::AudioStep::Nothing => {}
         }
         let slice = managed_freeze_target(d.uid);
         // Reconcile the freeze slice to the child's CURRENT locked state every
@@ -1512,9 +1749,6 @@ async fn apply_child_decisions(
                 );
             }
         }
-        if d.active && d.locked {
-            active_locked = Some(d);
-        }
     }
 
     stop_looping_audio(&locked_wards, &mut lock.escape_log).await;
@@ -1527,109 +1761,30 @@ async fn apply_child_decisions(
 
     match active_locked {
         Some(d) => {
-            let stood_down = is_stand_down(d);
-            let already = match lock.proc.as_mut() {
-                Some((u, c))
-                    if running_lock_is_current(*u, lock.proc_stood_down, d.uid, stood_down) =>
-                {
-                    c.try_wait().map(|w| w.is_none()).unwrap_or(false)
+            let alive = lock
+                .proc
+                .as_mut()
+                .is_some_and(|(_, c)| matches!(c.try_wait(), Ok(None)));
+            let holding = lock.holding.load(std::sync::atomic::Ordering::SeqCst);
+            match hold_step(alive, holding, lock.rescue.due(std::time::Instant::now())) {
+                HoldStep::LockVt => {
+                    lock.rescue.reset();
+                    let _ = sys.vt().set_vt_switching(false).await;
                 }
-                _ => false,
-            };
-            if !already {
-                lock.kill();
-                let (title, detail) = lock_text(d);
-                // The schedule/usage block: a computed "come back at …" detail
-                // beats the static reason line, and the week's hours render
-                // beneath it (the child's "when can I go on next?").
-                let info = lock_infos.get(&d.uid);
-                // A dormant device overrides the HEADLINE too, not just the
-                // reason: it locks as `Schedule` (the grant routing needs that)
-                // but has no allowed hours to be outside of.
-                let title = info
-                    .and_then(|i| i.title.as_deref())
-                    .unwrap_or(title)
-                    .to_string();
-                let detail = info
-                    .and_then(|i| i.detail.as_deref())
-                    .unwrap_or(detail)
-                    .to_string();
-                let lines = info.map(|i| i.lines.join("\n")).unwrap_or_default();
-                // Resolve the locked child's REAL display + X credentials from
-                // their live session (DM-agnostic). Fall back to CHARTER_DISPLAY /
-                // ~/.Xauthority only if the session env is unreadable.
-                let (display, session_xauth) = match tokio::task::spawn_blocking(active_session_x)
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    Some((disp, xa)) => (disp, xa),
-                    None => (
-                        std::env::var("CHARTER_DISPLAY").unwrap_or_else(|_| ":0".into()),
-                        None,
-                    ),
-                };
-                let mut cmd = Command::new(lock_bin);
-                cmd.env("DISPLAY", &display)
-                    .env("CHARTER_LOCK_UID", d.uid.to_string())
-                    .env("CHARTER_LOCK_TITLE", title)
-                    .env("CHARTER_LOCK_DETAIL", detail)
-                    .env("CHARTER_LOCK_LINES", lines);
-                // Paired only: the panel's "Ask for more time" (the request
-                // publishes via `charter ask-for-more` run AS the child, so
-                // the CLI's dimension routing reads the child's own time-left).
-                // Never on a stand-down: no grant can lift it, so the button
-                // would contradict "talk to them to come back on". The
-                // guardian-code unlock below is a separate path and stays.
-                for (key, value) in lock_ask_env(
-                    ctx.paired,
-                    stood_down,
-                    user_for_uid(passwd, d.uid).as_deref(),
-                    ctx.asks.get(&d.uid),
-                ) {
-                    cmd.env(key, value);
+                HoldStep::Rescue => {
+                    rescue_grab(sys, d.uid, lock).await;
+                    let held = lock.holding.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = sys.vt().set_vt_switching(!held).await;
                 }
-                // Offline guardian unlock (paired only): a FRESH per-lock
-                // CHALLENGE the guardian answers in Kintrinsic. Derive the
-                // EXPECTED 8-digit code from the guardian↔machine conversation
-                // key and hand both to the lock; the lock compares the typed
-                // code (constant-time) and pauses on a match — no network, no
-                // clock, no memorized secret. A fresh challenge per lock means a
-                // shoulder-surfed code never carries to the next lockout. If
-                // entropy is momentarily unavailable we omit it, so the lock
-                // falls back to its device-only escape (never a predictable
-                // challenge).
-                if let Some(conv_key) = ctx.unlock_conv_key {
-                    if let Some(challenge) = random_challenge() {
-                        let expected = charter_crypto::unlock::unlock_code(conv_key, &challenge);
-                        cmd.env("CHARTER_LOCK_CHALLENGE", &challenge)
-                            .env("CHARTER_LOCK_UNLOCK_EXPECT", expected);
-                    }
-                }
-                // Prefer the display's own Xorg `-auth` cookie (root-readable,
-                // always valid); fall back to the session env, then ~/.Xauthority.
-                // Resolving the Xorg `-auth` cookie scans /proc — off the
-                // executor too (`display` is cloned into the closure).
-                let display_for_auth = display.clone();
-                let xorg_auth =
-                    tokio::task::spawn_blocking(move || xorg_auth_for_display(&display_for_auth))
-                        .await
-                        .ok()
-                        .flatten();
-                let xauth = xorg_auth
-                    .or(session_xauth)
-                    .or_else(|| home_for_uid(passwd, d.uid).map(|h| format!("{h}/.Xauthority")));
-                if let Some(xa) = xauth {
-                    cmd.env("XAUTHORITY", xa);
-                }
-                if let Ok(child) = cmd.spawn() {
-                    lock.proc = Some((d.uid, child));
-                    lock.proc_stood_down = stood_down;
+                // No lock holding input: VT switching stays on, so a console
+                // is always a way out of a screen nobody can use.
+                HoldStep::Wait => {
+                    let _ = sys.vt().set_vt_switching(true).await;
                 }
             }
-            let _ = sys.vt().set_vt_switching(false).await;
         }
         None => {
+            lock.rescue.reset();
             if lock.kill() {
                 // A lock was up last tick: its session may have just ended,
                 // stranding the glass on a dead VT (see heal_stranded_vt).
@@ -4673,6 +4828,50 @@ mod tests {
         // The old gates still hold.
         assert!(env(false, false, Some("sam"), Some(&times)).is_empty());
         assert!(env(true, false, None, None).is_empty());
+    }
+
+    #[test]
+    fn vt_switching_goes_off_only_once_the_lock_holds_input() {
+        use super::{hold_step, HoldStep};
+        assert_eq!(hold_step(true, true, false), HoldStep::LockVt);
+        assert_eq!(hold_step(true, false, false), HoldStep::Wait);
+        assert_eq!(hold_step(true, false, true), HoldStep::Rescue);
+        // No lock up: nothing to rescue, and VT switching stays on.
+        assert_eq!(hold_step(false, false, true), HoldStep::Wait);
+        assert_eq!(hold_step(false, true, true), HoldStep::Wait);
+    }
+
+    #[test]
+    fn grab_rescues_back_off_to_a_minute() {
+        use super::{Duration, GrabRescue};
+        let t0 = std::time::Instant::now();
+        let mut r = GrabRescue::default();
+        assert!(r.due(t0));
+        r.record(t0);
+        assert!(!r.due(t0 + Duration::from_secs(3)));
+        assert!(r.due(t0 + Duration::from_secs(4)));
+        let mut gaps = Vec::new();
+        for _ in 0..8 {
+            r.record(t0);
+            gaps.push(r.gap.as_secs());
+        }
+        assert_eq!(gaps, vec![8, 16, 32, 60, 60, 60, 60, 60]);
+        r.reset();
+        assert!(r.due(t0));
+    }
+
+    #[test]
+    fn the_holding_report_sets_the_flag() {
+        use super::{watch_lock_reports, Command};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo starting; echo holding-input"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        watch_lock_reports(child.stdout.take().unwrap(), &flag);
+        let _ = child.wait();
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
