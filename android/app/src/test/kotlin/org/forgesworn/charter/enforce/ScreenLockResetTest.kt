@@ -194,13 +194,18 @@ class ScreenLockResetTest {
     private class FakePlatform(
         var secure: Boolean = true,
         var active: Boolean = true,
+        /** The status read throws, as a transient platform failure would. */
+        var activeThrows: Boolean = false,
         var resetResult: () -> Boolean = { true },
         var setTokenResult: () -> Boolean = { true },
     ) : ScreenLockPlatform {
         val tokensSet = mutableListOf<ByteArray>()
         val resets = mutableListOf<String?>()
         override fun isDeviceSecure() = secure
-        override fun isTokenActive() = active
+        override fun isTokenActive(): Boolean {
+            if (activeThrows) throw IllegalStateException("status unavailable")
+            return active
+        }
         override fun setToken(token: ByteArray): Boolean { tokensSet += token; return setTokenResult() }
         override fun resetWithToken(newPin: String?, token: ByteArray): Boolean { resets += newPin; return resetResult() }
     }
@@ -245,6 +250,32 @@ class ScreenLockResetTest {
 
     private fun step(p: FakePlatform, t: FakeTokens, h: FakeHistory, c: FakeCore, n: FakeNotice, logs: MutableList<String>) =
         ScreenLockResetStep(p, t, h, c, n, zone = { london }, newToken = { ByteArray(32) { 9 } }, log = { logs += it })
+
+    /** A status read that throws is unknown, not inactive: the token is
+     *  never set again over one that may be active, and the last known
+     *  recovery state stands. */
+    @Test
+    fun `an unknown token status never restores or provisions, and keeps the last state`() {
+        val p = FakePlatform(); val c = FakeCore(); val logs = mutableListOf<String>()
+        val t = FakeTokens()
+        val s = step(p, t, FakeHistory(), c, FakeNotice(), logs)
+        s.platformTick(at1942)
+        assertEquals(true to true, c.state)
+        p.activeThrows = true
+        for (i in 1..5) s.platformTick(at1942 + i * 120L)
+        assertTrue("never set over a possibly active token", p.tokensSet.isEmpty())
+        assertEquals("the last known state stands", true to true, c.state)
+        // No token stored and the status unknown: nothing is provisioned either.
+        t.token = null
+        s.platformTick(at1942 + 2_000)
+        assertTrue(p.tokensSet.isEmpty())
+        // The read answers again, inactive: now it is restored.
+        t.token = ByteArray(32) { 7 }
+        p.activeThrows = false
+        p.active = false
+        s.platformTick(at1942 + 3_000)
+        assertEquals(1, p.tokensSet.size)
+    }
 
     @Test
     fun `a reset is recorded, applied, reported and noticed`() {

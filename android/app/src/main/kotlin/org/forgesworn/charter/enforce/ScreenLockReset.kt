@@ -340,6 +340,9 @@ class ScreenLockResetStep(
      * one active.
      */
     private var supported = true
+    /** The token's status at the last read that answered; null before one
+     *  has. A read that throws is unknown, never "inactive". */
+    private var lastActive: Boolean? = null
     /** Outcomes the core could not take yet, by id, re-sent every tick until
      *  it does. Its settle is once per id, so sending one again is harmless. */
     private val unreported = LinkedHashMap<String, Pair<String, Long>>()
@@ -352,7 +355,8 @@ class ScreenLockResetStep(
     fun platformTick(nowUnix: Long) {
         syncToken(nowUnix)
         val secure = runCatching { platform.isDeviceSecure() }.getOrDefault(false)
-        val active = tokenActive()
+        // Unknown keeps the last answer: a read that failed says nothing.
+        val active = tokenActive() ?: lastActive ?: false
         if (active) supported = true
         // Ready only when the token the platform holds active is one this app
         // has: an active token it lacks would answer every reset `not_ready`.
@@ -371,7 +375,10 @@ class ScreenLockResetStep(
         if (text == null) notice.hide() else notice.show(text)
     }
 
-    private fun tokenActive(): Boolean = runCatching { platform.isTokenActive() }.getOrDefault(false)
+    /** Whether the platform holds the token active, or null when the read
+     *  threw: unknown, which never counts as inactive. */
+    private fun tokenActive(): Boolean? =
+        runCatching { platform.isTokenActive() }.getOrNull().also { if (it != null) lastActive = it }
 
     private fun syncToken(nowUnix: Long) {
         // A read that throws is not "no token": provisioning over it could
@@ -381,7 +388,10 @@ class ScreenLockResetStep(
         } catch (_: Throwable) {
             return
         }
-        val active = tokenActive()
+        // Nor is a status read that throws "inactive": setting the token
+        // again over an active one would make it pending until the next
+        // unlock, losing the family's remote recovery. Try again next tick.
+        val active = tokenActive() ?: return
         if (active) restored = false
         when (ScreenLockTokenPolicy.step(stored != null, active, restored, lastRefusedAt, nowUnix)) {
             ScreenLockTokenStep.NONE -> Unit
@@ -471,7 +481,7 @@ class ScreenLockResetStep(
             return
         }
         val token = runCatching { tokens.load() }.getOrNull()
-        if (token == null || !tokenActive()) {
+        if (token == null || (tokenActive() ?: lastActive) != true) {
             finish(d.id, ScreenLockOutcome.NOT_READY, nowUnix, tag)
             return
         }
