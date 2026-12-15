@@ -71,7 +71,7 @@ if (response.error) {
 If you use `createCharterEvaluator` instead of (or alongside) the bunker error, note:
 
 - `init()` resolves once every connected relay has sent end-of-stored-events, or the cold-start timeout (default 5 s) passes. Calling `check()` straight after `init()` is safe.
-- `check()` returns `{ allow: false, reason: 'relay_unavailable' }` when no relay has answered by then (clause not confirmed). Show a retry or offline state rather than treating it as "no clause". `{ allow: true, reason: 'no_clause' }` means a relay answered and holds no clause.
+- `check()` returns `{ allow: false, reason: 'relay_unavailable' }` when no relay has answered by then (clause not confirmed). It returns the same while `init()` is still running. Show a retry or offline state rather than treating it as "no clause". `{ allow: true, reason: 'no_clause' }` means a relay answered and holds no clause.
 - Dropped relay sockets reconnect automatically with capped exponential backoff (1 s to 30 s) and resubscribe, so tightened or revoked clauses arrive mid-session. `relayConnected` from `init()` reflects live sockets at that moment.
 - Midnight-crossing windows (`endMinute <= startMinute`): the evening half applies on the listed day, the morning half on the following day.
 - `shutdown()` closes sockets and cancels pending timers.

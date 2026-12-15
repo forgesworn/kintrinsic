@@ -364,8 +364,13 @@ export function createCharterEvaluator(opts: CreateEvaluatorOptions): CharterEva
   }
 
   function check(subjectPubkeyHex: string, now?: Date): CharterCheckResult {
-    if (!initialized || !session) {
+    if (!session) {
       return { allow: true, reason: 'no_pairing' }
+    }
+    // A paired session whose init() has not finished: its clauses are unknown,
+    // so refuse rather than treat the subject as unpaired.
+    if (!initialized) {
+      return { allow: false, reason: 'relay_unavailable' }
     }
     if (typeof subjectPubkeyHex !== 'string' || !HEX_64.test(subjectPubkeyHex)) {
       return { allow: true, reason: 'no_pairing' }

@@ -550,14 +550,14 @@ describe('createCharterEvaluator init generations', () => {
     // A's late traffic is ignored.
     wsA.fireOpen()
     wsA.deliverEose('whatever')
-    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
 
     let done = false
     void pB.then(() => { done = true })
     wsB.fireOpen()
     await new Promise((r) => setTimeout(r, 20))
     expect(done).toBe(false)
-    expect(ev.check(subject).reason).not.toBe('no_clause')
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
 
     wsB.deliverEose(parseReq(wsB.sent[0]!).subId)
     const r = await pB
@@ -603,7 +603,7 @@ describe('createCharterEvaluator init generations', () => {
     await Promise.resolve()
     expect(await pA).toEqual(SUPERSEDED)
     wsA.deliverEose(subA)
-    expect(ev.check(subject)).toEqual({ allow: true, reason: 'no_pairing' })
+    expect(ev.check(subject)).toEqual({ allow: false, reason: 'relay_unavailable' })
 
     const wsB = FakeWebSocket.byUrl['wss://b']!
     wsB.fireOpen()
