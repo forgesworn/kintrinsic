@@ -431,8 +431,10 @@ fn times_from(clauses: &[(u16, String)]) -> Option<charter_proto::GrantTimes> {
 /// as given, so a `times` clause arriving later the same day honours them, but
 /// nothing is announced and nothing runs until the device defines the id.
 /// `"free"` is Free time's own id and routes like an untyped grant.
+#[allow(clippy::too_many_arguments)]
 fn land_typed(
     e: &mut ExtensionLedger,
+    used: Option<(u64, u64)>,
     now: i64,
     req_id: &str,
     minutes: u16,
@@ -446,7 +448,7 @@ fn land_typed(
         } else {
             charter_schedule::Dimension::Budget
         };
-        return if e.apply(now, req_id, minutes, dim) {
+        return if apply_device(e, used, now, req_id, minutes, dim) {
             minutes as u32
         } else {
             0
@@ -457,6 +459,27 @@ fn land_typed(
     } else {
         0
     }
+}
+
+/// Land a whole-device grant. A budget one newly landed records where usage
+/// stood ([`ExtensionLedger::note_budget_baseline`], the first of the day
+/// only), so a grant to a ward already past a lowered allowance buys the
+/// minutes it says. `used` is `(today, week)` in seconds.
+fn apply_device(
+    e: &mut ExtensionLedger,
+    used: Option<(u64, u64)>,
+    now: i64,
+    req_id: &str,
+    minutes: u16,
+    dim: charter_schedule::Dimension,
+) -> bool {
+    let newly = e.apply(now, req_id, minutes, dim);
+    if newly && dim == charter_schedule::Dimension::Budget {
+        if let Some((today, week)) = used {
+            e.note_budget_baseline(now, today, week);
+        }
+    }
+    newly
 }
 
 /// The whole warden. One per process; behind a global Mutex — the single-writer
@@ -3868,6 +3891,36 @@ impl Warden {
             )
         });
 
+        // The broker-verified cross-device usage view (USAGE_SYNC, B3): the
+        // budget draws down the POOLED spend; absent/stale → local-only.
+        let pooled =
+            charter_spine::usage_pool::load_consolidated_from(&self.child_clauses, &subject_hex);
+
+        // Out-of-window, a granted extension burns wall-clock (the fail-open
+        // fix: "+30m past curfew" must count down and re-lock, not freeze at
+        // 30:00 until midnight). What burns is whatever the device is running
+        // OFF this tick: Free's schedule pool while the schedule is closed
+        // (an unknown tag included), or the named pool carrying it as that
+        // time. Never both, and nothing while a window decides.
+        //
+        // The interval is charged BEFORE this tick's grants land, to the pool
+        // that carried it: a grant is never charged for time before it
+        // arrived. The part of the interval after a grant arrived is charged
+        // below, once it has landed.
+        let pre_burn = if elapsed > 0 {
+            self.burn_interval(
+                &schedule,
+                &budget,
+                &times,
+                pooled.as_ref(),
+                stand_down,
+                now,
+                elapsed,
+            )
+        } else {
+            (false, None, 0)
+        };
+
         // Drain verified time-extensions (broker enactor deposits) into the
         // ONE enforcing ledger — idempotent by reqId (I13). Newly-applied
         // minutes ride the decision as a Granted effect so the child hears
@@ -3877,6 +3930,14 @@ impl Warden {
         // whole-device routing credits the schedule/budget pool the enactor
         // decided on (mirrors charterd's drain, runtime.rs ~1467).
         let mut granted_minutes: u32 = 0;
+        // Where usage stood as this tick's grants land: the floor a budget
+        // grant is measured from (see [`apply_device`]).
+        let used_now = self
+            .usage
+            .as_ref()
+            .map(|u| (u.used_today(now), u.used_week(now)));
+        // The earliest arrival among grants newly landed this tick.
+        let mut landed_at: Option<i64> = None;
         {
             let pending: Vec<_> = self
                 .inbox
@@ -3902,13 +3963,15 @@ impl Warden {
                             }
                         }
                         (None, Some(dim), _) => {
-                            if e.apply(p.at, &p.req_id, p.minutes, dim) {
+                            if apply_device(e, used_now, p.at, &p.req_id, p.minutes, dim) {
                                 granted_minutes += p.minutes as u32;
+                                landed_at = Some(landed_at.map_or(p.at, |t| t.min(p.at)));
                             }
                         }
                         (None, None, Some(time_id)) => {
-                            granted_minutes += land_typed(
+                            let landed = land_typed(
                                 e,
+                                used_now,
                                 p.at,
                                 &p.req_id,
                                 p.minutes,
@@ -3916,6 +3979,10 @@ impl Warden {
                                 &known,
                                 schedule_closed,
                             );
+                            if landed > 0 {
+                                granted_minutes += landed;
+                                landed_at = Some(landed_at.map_or(p.at, |t| t.min(p.at)));
+                            }
                         }
                         // Malformed deposit (none set) — nothing to apply.
                         (None, None, None) => {}
@@ -3965,8 +4032,16 @@ impl Warden {
                 // Typed (§Times): its own pool, and an unknown id enacts
                 // nothing — NOT the groupId fallback above.
                 if let Some(e) = self.extension.as_mut() {
-                    granted_minutes +=
-                        land_typed(e, now, &gift_id, minutes, time, &known, schedule_closed);
+                    granted_minutes += land_typed(
+                        e,
+                        used_now,
+                        now,
+                        &gift_id,
+                        minutes,
+                        time,
+                        &known,
+                        schedule_closed,
+                    );
                 }
             } else {
                 // Route like the shade's ask does: minutes charged to the
@@ -3978,44 +4053,37 @@ impl Warden {
                     charter_schedule::Dimension::Budget
                 };
                 if let Some(e) = self.extension.as_mut() {
-                    if e.apply(now, &gift_id, minutes, dim) {
+                    if apply_device(e, used_now, now, &gift_id, minutes, dim) {
                         granted_minutes += minutes as u32;
                     }
                 }
             }
         }
 
-        // The broker-verified cross-device usage view (USAGE_SYNC, B3): the
-        // budget draws down the POOLED spend; absent/stale → local-only.
-        let pooled =
-            charter_spine::usage_pool::load_consolidated_from(&self.child_clauses, &subject_hex);
-
-        // Out-of-window, a granted extension burns wall-clock (the fail-open
-        // fix: "+30m past curfew" must count down and re-lock, not freeze at
-        // 30:00 until midnight). What burns is whatever the device is running
-        // OFF this tick: Free's schedule pool while the schedule is closed
-        // (an unknown tag included), or the named pool carrying it as that
-        // time. Never both, and nothing while a window decides.
-        if elapsed > 0 {
-            let pre = match (self.usage.as_ref(), self.extension.as_ref()) {
-                (Some(u), Some(e)) => Some(crate::times::assess(&crate::times::TimesInputs {
-                    now,
-                    schedule: schedule.as_ref(),
-                    budget: budget.as_ref(),
-                    times: times.as_ref(),
-                    usage: u,
-                    extension: e,
-                    consolidated: pooled.as_ref(),
+        // The span since the earliest grant arrived, inside this interval, is
+        // charged to whatever runs now that it has landed, less what the pool
+        // that ran before already paid: that pool is spent first, so only the
+        // tail of the interval it did not cover is left to charge.
+        if let Some(at) = landed_at {
+            let since = (now - at.max(now - elapsed as i64)).max(0) as u64;
+            let span = since.min(elapsed.saturating_sub(pre_burn.2));
+            if span > 0 {
+                let post = self.burn_interval(
+                    &schedule,
+                    &budget,
+                    &times,
+                    pooled.as_ref(),
                     stand_down,
-                })),
-                _ => None,
-            };
-            if let (Some(pre), Some(e)) = (pre, self.extension.as_mut()) {
-                if pre.burn_schedule_pool {
-                    e.burn_schedule(now, elapsed);
-                }
-                if let crate::times::Run::NamedPool(id) = &pre.run {
-                    e.burn_time(now, id, elapsed);
+                    now,
+                    0,
+                );
+                if let Some(e) = self.extension.as_mut() {
+                    if post.0 {
+                        e.burn_schedule(now, span);
+                    }
+                    if let Some(id) = &post.1 {
+                        e.burn_time(now, id, span);
+                    }
                 }
             }
         }
@@ -4627,8 +4695,63 @@ impl Warden {
                 self.extension = Some(restored.unwrap_or_else(|| ExtensionLedger::new(tz, now)));
             }
         }
+        // The extension ledger's day rolls on the same tz as the usage one: a
+        // restored ledger, or a tz the guardian has since changed, is re-keyed
+        // (today's grants kept, a past day's rolled off). A no-op when equal.
+        if let Some(e) = self.extension.as_mut() {
+            e.reconcile(tz, now);
+        }
         self.ledger_tz = tz.to_string();
         self.ledger_week_start = week_start;
+    }
+
+    /// Which extension pool carries the device right now, by the ledgers as
+    /// they stand, and charge it up to `elapsed`: `(Free's schedule pool runs,
+    /// the named time's pool that runs, seconds actually charged)`.
+    #[allow(clippy::too_many_arguments)]
+    fn burn_interval(
+        &mut self,
+        schedule: &Option<GrantSchedule>,
+        budget: &Option<GrantBudget>,
+        times: &Option<charter_proto::GrantTimes>,
+        pooled: Option<&charter_schedule::ConsolidatedUsage>,
+        stand_down: Option<charter_schedule::enforcer::StandDown>,
+        now: i64,
+        elapsed: u64,
+    ) -> (bool, Option<String>, u64) {
+        let (Some(u), Some(e)) = (self.usage.as_ref(), self.extension.as_ref()) else {
+            return (false, None, 0);
+        };
+        let v = crate::times::assess(&crate::times::TimesInputs {
+            now,
+            schedule: schedule.as_ref(),
+            budget: budget.as_ref(),
+            times: times.as_ref(),
+            usage: u,
+            extension: e,
+            consolidated: pooled,
+            stand_down,
+        });
+        let named = match v.run {
+            crate::times::Run::NamedPool(id) => Some(id),
+            _ => None,
+        };
+        let mut charged = 0;
+        if elapsed > 0 {
+            if let Some(e) = self.extension.as_mut() {
+                if v.burn_schedule_pool {
+                    let before = e.schedule_extra_secs(now);
+                    e.burn_schedule(now, elapsed);
+                    charged += before - e.schedule_extra_secs(now);
+                }
+                if let Some(id) = &named {
+                    let before = e.time_extra_secs(now, id);
+                    e.burn_time(now, id, elapsed);
+                    charged += before.saturating_sub(e.time_extra_secs(now, id));
+                }
+            }
+        }
+        (v.burn_schedule_pool, named, charged)
     }
 
     /// Add the time usage access has been off since the last tick to today's
@@ -11148,6 +11271,156 @@ mod parity_port_tests {
         let v = serde_json::to_value(&d[0]).unwrap();
         assert_eq!(v["held"], json!(true));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A grant to a ward already past a lowered allowance buys the minutes it
+    /// says, whether it is an ask, a gift or a Free-typed grant.
+    #[test]
+    fn a_grant_past_a_lowered_allowance_buys_its_minutes() {
+        use charter_spine::multi_child::PendingExtension;
+        for how in ["ask", "gift", "free"] {
+            let (mut w, subj, base, _) = paired(&format!("baseline-{how}"));
+            put(
+                &w,
+                &subj,
+                ClauseKind::Budget,
+                json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1}),
+            );
+            // 90 minutes used.
+            let mut t = NOW - 2 * 3600;
+            let _ = w.tick(Some(&subj), true, t, None);
+            for _ in 0..18 {
+                t += 300;
+                let _ = w.tick(Some(&subj), true, t, None);
+            }
+            assert_eq!(w.usage.as_ref().unwrap().used_today(t), 90 * 60);
+            // The guardian lowers it to an hour.
+            assert!(w
+                .child_clauses
+                .put_child_clause(
+                    &subj,
+                    ClauseKind::Budget.store_key(),
+                    2,
+                    &json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 60, "issuedAt": 2})
+                        .to_string(),
+                )
+                .unwrap());
+            let d = w.tick(Some(&subj), true, t + 1, None);
+            assert!(d[0].locked, "{how}: past the new allowance");
+            match how {
+                "gift" => put(
+                    &w,
+                    &subj,
+                    ClauseKind::Gift,
+                    json!({"v": 1, "issuedAt": 1, "id": "g1", "minutes": 15,
+                           "expiresAt": NOW as u64 + 6 * 3600}),
+                ),
+                _ => w.inbox.lock().unwrap().push(PendingExtension {
+                    req_id: format!("req-{how}"),
+                    minutes: 15,
+                    dim: (how == "ask").then_some(charter_schedule::Dimension::Budget),
+                    bucket_id: None,
+                    time_id: (how == "free").then(|| "free".to_string()),
+                    at: t + 2,
+                }),
+            }
+            let d = w.tick(Some(&subj), true, t + 2, None);
+            assert!(!d[0].locked, "{how}: the grant opens it");
+            assert!(
+                (14 * 60..=15 * 60).contains(&d[0].remaining_secs),
+                "{how}: fifteen minutes, got {}",
+                d[0].remaining_secs
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// An extension that lands between ticks is not charged for the part of
+    /// the interval before it arrived.
+    #[test]
+    fn a_grant_is_not_charged_for_time_before_it_arrived() {
+        use charter_spine::multi_child::PendingExtension;
+        let (mut w, subj, base, _) = paired("arrival");
+        // Closed at 18:00 on a Monday.
+        put(
+            &w,
+            &subj,
+            ClauseKind::Schedule,
+            json!({"v": 1, "tz": "Europe/London",
+                   "weekly": {"mon": [{"start": "08:00", "end": "09:00"}]}, "issuedAt": 1}),
+        );
+        assert!(w.tick(Some(&subj), false, NOW, None)[0].locked);
+        w.inbox.lock().unwrap().push(PendingExtension {
+            req_id: "late".into(),
+            minutes: 10,
+            dim: Some(charter_schedule::Dimension::Schedule),
+            bucket_id: None,
+            time_id: None,
+            at: NOW + 290,
+        });
+        let d = w.tick(Some(&subj), false, NOW + 300, None);
+        assert!(!d[0].locked);
+        let left = w.extension.as_ref().unwrap().schedule_extra_secs(NOW + 300);
+        assert_eq!(left, 600 - 10, "charged only since it arrived");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The extension ledger follows a changed tz, live and after a restart: a
+    /// grant given at 23:30 London is still good at 00:30 London once the
+    /// charter has moved to New York, where it is still the same evening.
+    #[test]
+    fn an_extension_follows_a_changed_timezone() {
+        use charter_spine::multi_child::PendingExtension;
+        for restart in [false, true] {
+            let (mut w, subj, base, guardian) = paired(&format!("ext-tz-{restart}"));
+            put(
+                &w,
+                &subj,
+                ClauseKind::Budget,
+                json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 1, "issuedAt": 1}),
+            );
+            // Mon 23:30 BST.
+            let late = NOW + 5 * 3600 + 1800;
+            let _ = w.tick(Some(&subj), true, late, None);
+            let _ = w.tick(Some(&subj), true, late + 120, None);
+            w.inbox.lock().unwrap().push(PendingExtension {
+                req_id: "eve".into(),
+                minutes: 120,
+                dim: Some(charter_schedule::Dimension::Budget),
+                bucket_id: None,
+                time_id: None,
+                at: late + 121,
+            });
+            assert!(!w.tick(Some(&subj), true, late + 121, None)[0].locked);
+            assert!(w
+                .child_clauses
+                .put_child_clause(
+                    &subj,
+                    ClauseKind::Budget.store_key(),
+                    2,
+                    &json!({"v": 1, "tz": "America/New_York", "dailyMinutes": 1, "issuedAt": 2})
+                        .to_string(),
+                )
+                .unwrap());
+            if restart {
+                drop(w);
+                w = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+                w.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+            }
+            // Tue 00:30 BST, still Mon 19:30 in New York.
+            let after = late + 3600;
+            let _ = w.tick(Some(&subj), false, late + 130, None);
+            let _ = w.tick(Some(&subj), false, after, None);
+            let e = w.extension.as_ref().unwrap();
+            assert_eq!(
+                e.budget_extra_secs(after),
+                120 * 60,
+                "restart={restart}: the grant lives to New York's midnight"
+            );
+            // And it rolls at New York's midnight (05:00 BST).
+            assert_eq!(e.budget_extra_secs(late + 6 * 3600), 0);
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// A ledger that will not read after a restart no longer leaves the phone
