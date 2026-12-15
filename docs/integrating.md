@@ -66,6 +66,16 @@ if (response.error) {
 - For unknown reasons (forward-compat): "Your Charter says this isn't allowed right now. Ask your parent."
 - Parse defensively — never assume a fixed grammar; future clauses add new reason codes.
 
+### Using the SDK evaluator directly
+
+If you use `createCharterEvaluator` instead of (or alongside) the bunker error, note:
+
+- `init()` resolves once every connected relay has sent end-of-stored-events, or the cold-start timeout (default 5 s) passes. Calling `check()` straight after `init()` is safe.
+- `check()` returns `{ allow: false, reason: 'relay_unavailable' }` when no relay has answered by then (clause not confirmed). Show a retry or offline state rather than treating it as "no clause". `{ allow: true, reason: 'no_clause' }` means a relay answered and holds no clause.
+- Dropped relay sockets reconnect automatically with capped exponential backoff (1 s to 30 s) and resubscribe, so tightened or revoked clauses arrive mid-session. `relayConnected` from `init()` reflects live sockets at that moment.
+- Midnight-crossing windows (`endMinute <= startMinute`): the evening half applies on the listed day, the morning half on the following day.
+- `shutdown()` closes sockets and cancels pending timers.
+
 ### Step 3 (optional) — Audit subscription
 
 If you want to render "back at 4pm" or "you've used 90 min today" UX, subscribe to the audit channel. v1 emits kind-31000 gift-wrapped events to the guardian and to the dependant's paired-child clientPubkey. Consumer apps are reserved as a third recipient slot in v1.x but not yet emitted — once that lands, your app receives audit events for the dep's actions and can extract `next-allowed`, `schedule-source`, etc.
