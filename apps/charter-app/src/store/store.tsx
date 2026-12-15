@@ -286,7 +286,9 @@ export function importPersistedState(json: string): void {
 /**
  * Write a restored household and read it back, with persistence frozen so the
  * live state cannot write over it. Returns the undo, which puts the previous
- * household back and unfreezes persistence. Throws, having undone everything,
+ * household back and the freeze as it was: one set on purpose while loading,
+ * or by an earlier restore still waiting for its reload, stays set. Throws,
+ * having undone everything,
  * when the backup's household is unusable or did not land.
  */
 function stageRestoredHousehold(json: string): () => void {
@@ -299,15 +301,16 @@ function stageRestoredHousehold(json: string): () => void {
   } catch {
     // Unreadable storage: the write below will fail too and be reported.
   }
+  const wasFrozen = persistenceFrozen;
   const undo = () => {
     try {
       if (previous === null) localStorage.removeItem(STORAGE_KEY);
       else localStorage.setItem(STORAGE_KEY, previous);
     } catch {
       // Nothing more to do: the old household is still in memory, and
-      // persistence (unfrozen below) writes it at the next change.
+      // persistence, unless it was frozen before, writes it at the next change.
     }
-    persistenceFrozen = false;
+    persistenceFrozen = wasFrozen;
   };
   persistenceFrozen = true;
   try {
