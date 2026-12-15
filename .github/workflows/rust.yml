@@ -15,6 +15,13 @@ on:
     paths:
       - 'core/**'
       - 'linux/**'
+      - 'android/jni/**'
+      - 'android/jni-guardian/**'
+      - 'apps/charter-console/**'
+      - 'apps/charter-tray-xapp/**'
+      - 'scripts/lock-parity.mjs'
+      - 'scripts/lock-parity.baseline'
+      - 'scripts/release/lockfile-changes.mjs'
       - 'src/**'
       - 'scripts/gen-schedule-vectors.mjs'
       - 'scripts/gen-nostr-vectors.mjs'
@@ -26,6 +33,13 @@ on:
     paths:
       - 'core/**'
       - 'linux/**'
+      - 'android/jni/**'
+      - 'android/jni-guardian/**'
+      - 'apps/charter-console/**'
+      - 'apps/charter-tray-xapp/**'
+      - 'scripts/lock-parity.mjs'
+      - 'scripts/lock-parity.baseline'
+      - 'scripts/release/lockfile-changes.mjs'
       - 'src/**'
       - 'scripts/gen-schedule-vectors.mjs'
       - 'scripts/gen-nostr-vectors.mjs'
@@ -167,3 +181,40 @@ jobs:
       # seeds, so a regeneration is byte-identical and the whole tree is guarded.
       - name: Fail if the vectors drifted
         run: git diff --exit-code -- core/crates/charter-testkit/vectors/
+
+  # The Android .so files build from their own standalone workspaces, which no
+  # other job compiles: a core change can break them unseen until a release.
+  # Host tests only (no NDK). --locked: the committed lock is what ships.
+  android-jni:
+    name: ${{ matrix.crate }} (host tests)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [android/jni, android/jni-guardian]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # These crates have no toolchain file; use the one core pins.
+      - name: Install the toolchain core pins
+        run: |
+          TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' ../../core/rust-toolchain.toml)
+          rustup toolchain install "$TC" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.crate }}
+      - name: cargo test --locked
+        run: cargo test --locked
+
+  # Shared dependencies must resolve the same in core and in every shipped
+  # lock (scripts/lock-parity.mjs). Known skew is recorded in
+  # scripts/lock-parity.baseline; only NEW skew fails.
+  lock-parity:
+    name: lockfile parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: node scripts/lock-parity.mjs

@@ -177,7 +177,14 @@ The shipped dependency set must not change without a person reading it.
 - The draft release notes list the lockfile changes (added, removed and
   changed packages in every committed `Cargo.lock` and `package-lock.json`)
   since the previous tag of the same kind. Read them before publishing.
-- The release workflow restores no cache in any job.
+- The release workflow restores no cache in any job, and `xtask deb` builds
+  with `--locked`.
+- Dependabot covers every shipped lockfile (`core`, `linux`, `android/jni`,
+  `android/jni-guardian`, the console and tray apps, and the two app npm
+  lockfiles). `rust.yml` runs the jni host tests and `scripts/lock-parity.mjs`,
+  which fails when a version core resolves is missing from another shipped
+  lock. Skew that already exists is listed in `scripts/lock-parity.baseline`;
+  only new skew fails, and a fixed entry must be removed from the list.
 
 ## The apt repository
 

@@ -53,8 +53,13 @@ updates:
   # July then sat untouched while main moved on underneath them.
   - package-ecosystem: cargo
     directories:
+      # Every shipped lockfile. A lock nobody bumps goes stale silently.
       - "/core"
       - "/linux"
+      - "/android/jni"
+      - "/android/jni-guardian"
+      - "/apps/charter-console"
+      - "/apps/charter-tray-xapp"
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
@@ -85,6 +90,21 @@ updates:
         update-types: ["patch", "minor", "major"]
       cargo-minor:
         update-types: ["patch", "minor"]
+
+  # The other shipped npm lockfiles. Never auto-merged (see
+  # dependabot-auto-merge.yml): one PR per dependency, reviewed by hand.
+  - package-ecosystem: npm
+    directories:
+      - "/apps/charter-app"
+      - "/linux/apps/charter-gui/ui"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
 
   - package-ecosystem: github-actions
     directory: "/"
