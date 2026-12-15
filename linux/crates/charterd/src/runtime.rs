@@ -928,6 +928,23 @@ fn apply_live_gifts<S: SystemLayer>(
     applied
 }
 
+/// Stamp a ward's STATUS with today's minute journals, each omitted while
+/// empty rather than sent as an all-zero bitmap: every active minute (the
+/// union-rule input) and the chargeable ones (learning excluded, which the
+/// guardian pools into USAGE_SYNC). Also the count of clauses the pairing
+/// floor refused, absent while none.
+fn stamp_status_journals(
+    status: &mut charter_proto::StatusPayload,
+    multi: &MultiChildEnforcer,
+    uid: u32,
+    now: i64,
+    floor_refusals: u32,
+) {
+    status.active_minutes_today = multi.minutes_today_b64(uid, now);
+    status.chargeable_minutes_today = multi.chargeable_minutes_today_b64(uid, now);
+    status.pairing_floor_refusals = (floor_refusals > 0).then_some(floor_refusals);
+}
+
 /// Retire the gifts applied this tick to a ward whose extension ledger has
 /// just been saved: from now on that ledger holds them, so the pending gift
 /// record need not. A gift whose retirement fails stays live and is applied
@@ -4266,6 +4283,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             }
         };
         if let (true, Some(stx), Some(machine)) = (status_batch_due, &status_tx, status_machine) {
+            // Clauses the pairing floor refused: device-wide, so every ward's
+            // STATUS carries it.
+            let floor_refusals = broker.as_ref().map_or(0, |b| b.pairing_floor_refusals());
             let mut batch: Vec<(u32, String, bool, Option<u64>)> = Vec::new();
             for (uid, pol) in &policies {
                 // Only a guardian-bound child (has a `subject`) gets STATUS —
@@ -4366,9 +4386,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                         })
                         .collect()
                 });
-                // The union-rule input (B3): today's active-minutes journal,
-                // omitted while empty rather than sent as an all-zero bitmap.
-                status.active_minutes_today = multi.minutes_today_b64(*uid, now);
+                stamp_status_journals(&mut status, &multi, *uid, now, floor_refusals);
                 // Capped HERE too, not only on parse. `StatusPayload::from_json`
                 // truncating at MAX_STATUS_APPS protects a RECEIVER; it does
                 // nothing about what this daemon puts on the wire. A ward with
@@ -4860,6 +4878,66 @@ mod tests {
         super::retire_applied_gifts(&sys, Some(vec![(subject.clone(), "a".into())]), NOW as u64);
         let left = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
         assert_eq!(left, ["b"]);
+    }
+
+    /// STATUS carries the ward's chargeable minutes (the guardian pools them
+    /// into USAGE_SYNC) and the pairing floor's refusals, each absent while
+    /// there is nothing to say.
+    #[test]
+    fn status_carries_chargeable_minutes_and_pairing_floor_refusals() {
+        use charter_spine::child_policy::{EffectivePolicy, PolicySource};
+        use charter_spine::multi_child::MultiChildEnforcer;
+        const UID: u32 = 1001;
+        const NOW: i64 = 1_782_691_200 + 17 * 3600;
+        let mut status = crate::status_emit::build_status(
+            charter_primitives::PubKey::from_hex(&"11".repeat(32)).expect("subject"),
+            charter_primitives::PubKey::from_hex(&"22".repeat(32)).expect("machine"),
+            NOW as u64,
+            &charter_schedule::Remaining {
+                schedule_secs: 60,
+                budget_secs: 120,
+                effective_secs: 60,
+                extension_secs: 0,
+                locked: false,
+                reason: None,
+                next_open_secs: None,
+                budget_day_secs: 120,
+                budget_week_secs: -1,
+            },
+            0,
+            None,
+            "2026-06-29".into(),
+            None,
+            PolicySource::Guardian,
+        );
+        let mut multi = MultiChildEnforcer::new();
+        multi.sync(
+            &[(
+                UID,
+                EffectivePolicy {
+                    schedule: None,
+                    budget: None,
+                    learning: None,
+                    source: PolicySource::Guardian,
+                },
+            )],
+            NOW,
+            |_| (None, None),
+        );
+        super::stamp_status_journals(&mut status, &multi, UID, NOW, 0);
+        assert_eq!(status.chargeable_minutes_today, None);
+        assert_eq!(status.pairing_floor_refusals, None);
+
+        multi.tick(Some(UID), NOW, 0);
+        multi.tick(Some(UID), NOW + 60, 60);
+        super::stamp_status_journals(&mut status, &multi, UID, NOW + 60, 3);
+        assert!(status.active_minutes_today.is_some());
+        assert_eq!(
+            status.chargeable_minutes_today,
+            multi.chargeable_minutes_today_b64(UID, NOW + 60)
+        );
+        assert!(status.chargeable_minutes_today.is_some());
+        assert_eq!(status.pairing_floor_refusals, Some(3));
     }
 
     #[test]
