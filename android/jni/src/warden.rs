@@ -379,6 +379,13 @@ fn ledger_owner_path(base: &Path) -> PathBuf {
     base.join("ledger-owner")
 }
 
+/// Set when the ledgers were restored with their owner record lost: the day
+/// (ledger tz) the usage may be kept to. Nothing records whose they are, so
+/// at that day's end the usage starts afresh.
+fn usage_provisional_path(base: &Path) -> PathBuf {
+    base.join("ledger-provisional")
+}
+
 /// Where today's usage-access off-time is kept: `<day> <secs>`.
 fn usage_access_spent_path(base: &Path) -> PathBuf {
     base.join("usage-access-off")
@@ -676,6 +683,12 @@ pub struct Warden {
     /// The stored ledgers have been checked against this pairing (see
     /// [`LedgerOwner`]) since init or the last release.
     ledger_bound: bool,
+    /// The owner record would not read and was moved aside: the next bind
+    /// cannot tell whose the stored ledgers are.
+    ledger_owner_lost: bool,
+    /// The day the usage of an unknown owner is kept to (see
+    /// [`usage_provisional_path`]).
+    usage_provisional_day: Option<String>,
     ledger_tz: String,
     ledger_week_start: WeekStart,
     last_tick_unix: Option<i64>,
@@ -861,6 +874,13 @@ impl Warden {
             extension_stand_in: false,
             ledger_unreadable_since: None,
             ledger_bound: false,
+            ledger_owner_lost: false,
+            usage_provisional_day: std::fs::read_to_string(usage_provisional_path(Path::new(
+                base_dir,
+            )))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
             ledger_tz: "UTC".into(),
             ledger_week_start: WeekStart::Mon,
             last_tick_unix: None,
@@ -1319,6 +1339,9 @@ impl Warden {
         if gone {
             let _ = std::fs::remove_file(ledger_owner_path(&self.base));
         }
+        let _ = std::fs::remove_file(usage_provisional_path(&self.base));
+        self.usage_provisional_day = None;
+        self.ledger_owner_lost = false;
         self.usage_written = None;
         self.extension_written = None;
         self.ledger_bound = false;
@@ -4821,6 +4844,19 @@ impl Warden {
                 u.reconcile(tz, week_start, now);
             }
         }
+        // Usage of an unknown owner is kept only to the end of its day.
+        if let Some(day) = self.usage_provisional_day.clone() {
+            let zone: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+            if self.usage.is_some() && charter_schedule::day_key(zone, now) != day {
+                eprintln!(
+                    "charter: the day of usage kept without an owner is over; starting afresh"
+                );
+                self.usage = Some(UsageLedger::new(tz, week_start, now));
+                self.usage_written = None;
+                self.usage_provisional_day = None;
+                let _ = std::fs::remove_file(usage_provisional_path(&self.base));
+            }
+        }
         if self.extension.is_none() {
             let loaded = self.extension_store.load_snapshot();
             if let Some(restored) = restore_ledger(&self.base, "extension.json", loaded, now, |s| {
@@ -4939,24 +4975,27 @@ impl Warden {
         }
         let since = *self.ledger_unreadable_since.get_or_insert(now);
         if now - since >= LEDGER_MOVE_ASIDE_SECS {
+            // The owner record first: while it will not read, the ledgers are
+            // not even tried, so one that would read must not go with it.
             let owner_unreadable = std::fs::read_to_string(ledger_owner_path(&self.base))
                 .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
-            for (missing, file) in [
-                (self.usage.is_none(), "usage.json"),
-                (self.extension.is_none(), "extension.json"),
-                (owner_unreadable, "ledger-owner"),
-            ] {
-                if !missing {
-                    continue;
+            let owner_clear = !owner_unreadable || {
+                let moved = self.move_aside("ledger-owner", now);
+                if moved {
+                    self.ledger_owner_lost = true;
+                    self.ensure_ledgers(tz, week_start, now);
                 }
-                let from = self.base.join(file);
-                let to = self.base.join(format!("{file}.unreadable-{now}"));
-                match std::fs::rename(&from, &to) {
-                    Ok(()) => eprintln!("charter: {file} still unreadable; moved aside"),
-                    Err(e) => eprintln!(
-                        "charter: {file} still unreadable and could not be moved aside ({:?})",
-                        e.kind()
-                    ),
+                moved
+            };
+            // Then only a ledger that still will not read.
+            if owner_clear {
+                for (missing, file) in [
+                    (self.usage.is_none(), "usage.json"),
+                    (self.extension.is_none(), "extension.json"),
+                ] {
+                    if missing {
+                        self.move_aside(file, now);
+                    }
                 }
             }
             self.ensure_ledgers(tz, week_start, now);
@@ -4974,6 +5013,25 @@ impl Warden {
             self.extension_stand_in = true;
         }
         true
+    }
+
+    /// Move an unreadable ledger file aside, never over; `true` once it is.
+    fn move_aside(&self, file: &str, now: i64) -> bool {
+        let from = self.base.join(file);
+        let to = self.base.join(format!("{file}.unreadable-{now}"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {
+                eprintln!("charter: {file} still unreadable; moved aside");
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "charter: {file} still unreadable and could not be moved aside ({:?})",
+                    e.kind()
+                );
+                false
+            }
+        }
     }
 
     /// This pairing's [`LedgerOwner`] record.
@@ -5008,6 +5066,28 @@ impl Warden {
                 return false;
             }
         };
+        if stored.is_none() && self.ledger_owner_lost {
+            // Whose they are went with the owner record, and the ledgers do
+            // not say. Extra time could be another pairing's gift, so it
+            // starts afresh; usage only ever takes time away, so it is kept,
+            // but only to the end of today.
+            eprintln!(
+                "charter: the ledger owner was lost; keeping today's usage, not the extra time"
+            );
+            if self.extension.is_none() {
+                self.extension = Some(ExtensionLedger::new(tz, now));
+                self.extension_written = None;
+            }
+            let zone: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+            let day = charter_schedule::day_key(zone, now);
+            if let Err(e) = std::fs::write(usage_provisional_path(&self.base), &day) {
+                eprintln!(
+                    "charter: could not record the kept usage's day ({:?})",
+                    e.kind()
+                );
+            }
+            self.usage_provisional_day = Some(day);
+        }
         if stored.is_some_and(|s| s.trim() != mine) {
             eprintln!("charter: the stored ledgers belong to another pairing; starting afresh");
             if self.usage.is_none() {
@@ -5021,7 +5101,10 @@ impl Warden {
         }
         let tmp = path.with_extension("tmp");
         match std::fs::write(&tmp, &mine).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => self.ledger_bound = true,
+            Ok(()) => {
+                self.ledger_bound = true;
+                self.ledger_owner_lost = false;
+            }
             // Tried again on the next load; meanwhile these are this pairing's.
             Err(e) => eprintln!(
                 "charter: could not record the ledger owner ({:?})",
@@ -11834,6 +11917,72 @@ mod parity_port_tests {
         let _ = w2.tick(Some(&subj), true, NOW + 310, None);
         assert_eq!(used(&w2, NOW + 310), 300, "adopted, not wiped");
         assert!(base.join("ledger-owner").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An owner record that will not read is moved aside on its own: the
+    /// ledgers that read are kept. Whose they are is then unknown, so the
+    /// extra time starts afresh and the usage is kept only to the day's end.
+    #[test]
+    fn an_unreadable_owner_record_keeps_the_usage_but_not_the_extra_time() {
+        let budget = json!({"v": 1, "tz": "Europe/London", "dailyMinutes": 120, "issuedAt": 1});
+        let (mut w, subj, base, guardian) = paired("owner-unreadable");
+        put(&w, &subj, ClauseKind::Budget, budget);
+        let _ = w.tick(Some(&subj), true, NOW, None);
+        assert!(w.extension.as_mut().unwrap().apply(
+            NOW + 1,
+            &"ab".repeat(32),
+            30,
+            charter_schedule::Dimension::Budget
+        ));
+        let _ = w.tick(Some(&subj), true, NOW + 300, None);
+        assert!(w.usage.as_ref().unwrap().used_today(NOW + 300) >= 300);
+        assert!(w.extension.as_ref().unwrap().budget_extra_secs(NOW + 300) > 0);
+        drop(w);
+        let bad: &[u8] = &[0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(base.join("ledger-owner"), bad).unwrap();
+
+        let mut w2 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w2.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w2.tick(Some(&subj), false, NOW + 400, None);
+        assert!(w2.usage_stand_in, "held while the owner will not read");
+        let at = NOW + 400 + LEDGER_MOVE_ASIDE_SECS;
+        let _ = w2.tick(Some(&subj), false, at, None);
+        assert!(!w2.usage_stand_in && !w2.extension_stand_in);
+        assert!(
+            w2.usage.as_ref().unwrap().used_today(at) >= 300,
+            "the readable usage is kept"
+        );
+        assert_eq!(
+            w2.extension.as_ref().unwrap().budget_extra_secs(at),
+            0,
+            "the extra time is not"
+        );
+        assert!(base.join("usage.json").exists(), "never moved aside");
+        assert!(!base.join(format!("usage.json.unreadable-{at}")).exists());
+        assert_eq!(
+            std::fs::read(base.join(format!("ledger-owner.unreadable-{at}"))).unwrap(),
+            bad
+        );
+        assert!(base.join("ledger-provisional").exists());
+        drop(w2);
+
+        // A restart the same day keeps it; the next day starts afresh.
+        let mut w3 = Warden::init(base.to_str().unwrap(), "enforce", 20).unwrap();
+        w3.set_pairing(&guardian.pubkey().to_hex(), &subj).unwrap();
+        let _ = w3.tick(Some(&subj), false, at + 60, None);
+        assert!(w3.usage.as_ref().unwrap().used_today(at + 60) >= 300);
+        assert_eq!(w3.extension.as_ref().unwrap().budget_extra_secs(at + 60), 0);
+        let tomorrow = NOW + 86_400;
+        let _ = w3.tick(Some(&subj), false, tomorrow, None);
+        let u = w3.usage.as_ref().unwrap();
+        assert_eq!(u.used_today(tomorrow), 0);
+        assert_eq!(
+            u.used_week(tomorrow),
+            0,
+            "nothing of an unknown owner's carries on"
+        );
+        assert!(!base.join("ledger-provisional").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
