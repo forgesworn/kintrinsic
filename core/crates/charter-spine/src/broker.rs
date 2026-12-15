@@ -29,7 +29,7 @@ use crate::enactor::{EnactContext, EnactorRegistry};
 use crate::error::BrokerError;
 use crate::lifecycle::{transition, Effect, Event, RequestRecord, RequestState};
 use crate::ports::EventSink;
-use crate::transport_facade::{LocalInbound, TransportFacade};
+use crate::transport_facade::{LocalInbound, PolledInbox, TransportFacade};
 
 /// The most refused-clause ids [`Broker::pairing_floor_refusals`] counts.
 const MAX_PAIRING_FLOOR_REFUSALS: usize = 256;
@@ -511,6 +511,10 @@ pub struct PollCounts {
     /// managed" means on its platform — on Linux, a `systemctl try-restart`
     /// that brings charterd back through its unpaired arm.
     pub released: bool,
+    /// No relay was read across this round's whole window (a relay capped
+    /// its pages, a ceiling, an error or a missing `EOSE` ended every read
+    /// early): the next `since` stays put, and the relays resume.
+    pub window_incomplete: bool,
     /// At least one poll this round could not reach ANY relay in the set
     /// (`charter_sys::relay::RelayIoError::Unreachable`, surfaced through
     /// [`crate::transport_facade::PollHealth`]). Distinct from every count
@@ -1503,7 +1507,20 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // Each handler call below holds the handler turn (see `handlers`) for
         // that call only; the `poll_*` relay queries and audit publishes run
         // outside it, so a local-link ingest is never stuck behind relay IO.
-        for (event, _seal_author) in self.transport.poll_releases(cursor, now).await {
+        // One read of the inbox where the facade offers it; otherwise the
+        // per-kind polls, whose window is taken as read.
+        let inbox = match self.transport.poll_inbox(cursor, now).await {
+            Some(inbox) => inbox,
+            None => PolledInbox {
+                releases: self.transport.poll_releases(cursor, now).await,
+                clauses: self.transport.poll_clauses(cursor, now).await,
+                usage_syncs: self.transport.poll_usage_syncs(cursor, now).await,
+                grants: self.transport.poll_grants(cursor, now).await,
+                complete: true,
+            },
+        };
+        counts.window_incomplete = !inbox.complete;
+        for (event, _seal_author) in inbox.releases {
             let (applied, audits) = {
                 let _turn = self.handlers.lock().await;
                 self.on_release(&event, now)
@@ -1516,7 +1533,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         }
         // Oldest first: a relay serves newest first, and each slot keeps
         // only the latest, so this files every clause in the order issued.
-        let mut clauses = self.transport.poll_clauses(cursor, now).await;
+        let mut clauses = inbox.clauses;
         clauses.sort_by_key(|c| {
             ClausePayload::from_json(&c.clause.content)
                 .map(|p| p.issued_at)
@@ -1537,7 +1554,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 return stopped;
             }
         }
-        for (event, _seal_author) in self.transport.poll_usage_syncs(cursor, now).await {
+        for (event, _seal_author) in inbox.usage_syncs {
             {
                 let _turn = self.handlers.lock().await;
                 self.usage_sync_result(&event);
@@ -1550,7 +1567,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             return stopped;
         }
         crate::curator_sync::refresh_curator_lists(&self.sys, &self.transport).await;
-        for grant in self.transport.poll_grants(cursor, now).await {
+        for grant in inbox.grants {
             let (_, audits) = {
                 let _turn = self.handlers.lock().await;
                 self.grant_disposition(grant).await
@@ -1565,10 +1582,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let health = self.transport.poll_health();
         counts.relays_unreachable = health.relays_unreachable;
         counts.publish_failed = health.publish_failed;
-        // A round that reached a relay moves the next `since` up to a jitter
-        // window behind now (see `last_ok_poll`); one that reached none
-        // leaves it, so a long outage ends with the full clause lookback.
-        if !counts.relays_unreachable {
+        // A round that read its whole window on at least one relay moves the
+        // next `since` up to a jitter window behind now (see `last_ok_poll`);
+        // one that reached no relay, or read none to the end, leaves it, so
+        // what was missed is asked for again.
+        if !counts.relays_unreachable && inbox.complete {
             self.state.lock().expect("state lock").last_ok_poll = Some(now);
         }
         counts

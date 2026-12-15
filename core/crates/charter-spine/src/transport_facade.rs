@@ -101,6 +101,40 @@ pub struct PollHealth {
     pub publish_failed: u32,
 }
 
+/// One poll's inbox, sorted by kind: what [`TransportFacade::poll_inbox`]
+/// returns. Every event is **unverified**.
+#[derive(Default, Clone)]
+pub struct PolledInbox {
+    pub releases: Vec<(NostrEvent, PubKey)>,
+    pub clauses: Vec<ReceivedClause>,
+    pub usage_syncs: Vec<(NostrEvent, PubKey)>,
+    pub grants: Vec<ReceivedGrant>,
+    /// The whole window was read (see `charter_transport::InboxRead`).
+    /// While false the broker does not move its `since` on.
+    pub complete: bool,
+}
+
+impl PolledInbox {
+    /// Sort opened inbox events into a [`PolledInbox`]; kinds the broker
+    /// does not poll for are dropped.
+    pub fn sort(events: Vec<(NostrEvent, PubKey)>, complete: bool) -> PolledInbox {
+        let mut out = PolledInbox {
+            complete,
+            ..PolledInbox::default()
+        };
+        for (ev, author) in events {
+            match classify_inbound(ev, author) {
+                LocalInbound::Release(ev, a) => out.releases.push((ev, a)),
+                LocalInbound::Clause(c) => out.clauses.push(c),
+                LocalInbound::Grant(g) => out.grants.push(g),
+                LocalInbound::UsageSync(ev) => out.usage_syncs.push((ev, author)),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Delivery seam: publish requests/audit, poll for grants/clauses. Returns
 /// **unverified** events — the broker authenticates them.
 #[async_trait]
@@ -136,6 +170,16 @@ pub trait TransportFacade: Send + Sync {
     /// [`MockTransport`], an older platform facade) refuses every local wrap,
     /// and its relay path is unaffected.
     fn unwrap_local(&self, _wrap: &NostrEvent, _now: u64) -> Option<LocalInbound> {
+        None
+    }
+
+    /// The whole inbox from ONE relay read (`CharterTransport::poll_inbox`),
+    /// with whether that read covered the window. Default `None`: the broker
+    /// falls back to the per-kind polls above and takes the window as read,
+    /// as it always did. A facade over a `CharterTransport` should implement
+    /// it: the per-kind polls fetch and open every wrap once per kind, and
+    /// cannot resume a window a relay left unfinished.
+    async fn poll_inbox(&self, _since: u64, _now: u64) -> Option<PolledInbox> {
         None
     }
 }
@@ -239,6 +283,16 @@ impl<R: RelayTransport, E: Entropy> TransportFacade for CharterTransportAdapter<
         self.inner
             .unwrap_inbound(wrap, now)
             .map(|(ev, author)| classify_inbound(ev, author))
+    }
+
+    async fn poll_inbox(&self, since: u64, now: u64) -> Option<PolledInbox> {
+        Some(match self.inner.poll_inbox(since, now).await {
+            Ok(read) => PolledInbox::sort(read.events, read.complete),
+            Err(RelayIoError::Unreachable(_)) => {
+                self.relays_unreachable.store(true, Ordering::Relaxed);
+                PolledInbox::default()
+            }
+        })
     }
 }
 

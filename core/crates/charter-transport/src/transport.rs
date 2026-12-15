@@ -125,10 +125,22 @@ pub struct ReceivedPairOffer {
 }
 
 /// Default [`CharterTransport`] inbound cap: eight relays' worth of the
-/// per-relay fetch ceiling (`charter-sys` `MAX_EVENTS_PER_QUERY`, 1024, times
-/// its `MAX_PAGES_PER_QUERY`, 4), so a poll never discards a fetched event
-/// without looking at it.
-pub const DEFAULT_MAX_INBOUND: usize = 8 * 4 * 1024;
+/// per-relay fetch ceiling (`charter-sys` `MAX_EVENTS_PER_QUERY`, 4096, which
+/// covers every page of one relay's read), so a poll never discards a
+/// fetched event without looking at it.
+pub const DEFAULT_MAX_INBOUND: usize = 8 * 4096;
+
+/// One read of this machine's whole inbox ([`CharterTransport::poll_inbox`]):
+/// every wrap that opened, whatever its inner kind, as `(event,
+/// seal_author)`, unverified. No `Debug`: a SCREEN_LOCK_RESET carries a PIN.
+#[derive(Default, Clone)]
+pub struct InboxRead {
+    pub events: Vec<(NostrEvent, PubKey)>,
+    /// At least one relay was read across the whole window: see
+    /// `charter_sys::relay::WindowRead`. While false, the caller must not
+    /// move its `since` past this window.
+    pub complete: bool,
+}
 
 /// The device transport. Holds the machine secret (for ECDH + sealing) and the
 /// pinned guardian pubkey + relays.
@@ -528,6 +540,33 @@ impl<R: RelayTransport, E: Entropy> CharterTransport<R, E> {
             }
         }
         Ok(out)
+    }
+
+    /// Every wrap addressed to this machine in `since..=now + jitter`, read
+    /// ONCE and opened once, whatever its inner kind: the per-kind polls each
+    /// fetched and opened the whole window again. The relays resume any
+    /// window they could not finish on the next call (see
+    /// `RelayTransport::query_window`), so this is the read to poll with.
+    pub async fn poll_inbox(&self, since: u64, now: u64) -> Result<InboxRead, RelayIoError> {
+        let filter = Filter {
+            kinds: vec![kinds::GIFT_WRAP],
+            p_tags: vec![self.machine_pk],
+            since: Some(since),
+            // Nothing past the jitter bound would open (see `open_wrap`).
+            until: Some(now.saturating_add(nip59::MAX_JITTER_SECS)),
+            ..Default::default()
+        };
+        let read = self.relay.query_window(&self.relays, filter).await?;
+        let events = read
+            .events
+            .into_iter()
+            .take(self.max_inbound)
+            .filter_map(|wrap| self.open_wrap(&wrap, now))
+            .collect();
+        Ok(InboxRead {
+            events,
+            complete: read.complete,
+        })
     }
 
     /// The one unwrap every inbound guardian wrap goes through, whichever way

@@ -16,6 +16,6 @@ pub use curator::{list_id, parse_curator_list};
 pub use pairing::{pin_from_connect, validate_and_normalize, Pairing, PairingError};
 pub use screen_lock_seal::{open_screen_lock_pin, seal_screen_lock_pin, ScreenLockSealError};
 pub use transport::{
-    CharterTransport, DeviceCommands, Entropy, FetchedCuratorList, ReceivedClause, ReceivedGrant,
-    ScriptedEntropy, TransportError,
+    CharterTransport, DeviceCommands, Entropy, FetchedCuratorList, InboxRead, ReceivedClause,
+    ReceivedGrant, ScriptedEntropy, TransportError,
 };

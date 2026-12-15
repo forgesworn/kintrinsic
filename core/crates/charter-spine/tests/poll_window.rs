@@ -148,3 +148,82 @@ async fn a_poll_purges_expired_consumed_ids() {
         .check_and_consume(&live, NOW + 60)
         .unwrap());
 }
+
+/// A relay that reads the window but says whether it got to the end.
+#[derive(Clone)]
+struct ShortRelay {
+    inner: charter_sys::relay::MockRelayTransport,
+    complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reads: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait::async_trait]
+impl charter_sys::relay::RelayTransport for ShortRelay {
+    async fn publish(
+        &self,
+        relays: &[charter_sys::relay::RelayUrl],
+        ev: charter_primitives::NostrEvent,
+    ) -> Vec<(
+        charter_sys::relay::RelayUrl,
+        charter_sys::relay::PublishOutcome,
+    )> {
+        self.inner.publish(relays, ev).await
+    }
+    async fn query(
+        &self,
+        relays: &[charter_sys::relay::RelayUrl],
+        filter: charter_sys::relay::Filter,
+    ) -> Result<Vec<charter_primitives::NostrEvent>, charter_sys::relay::RelayIoError> {
+        self.reads.lock().unwrap().push("query");
+        self.inner.query(relays, filter).await
+    }
+    async fn query_window(
+        &self,
+        relays: &[charter_sys::relay::RelayUrl],
+        filter: charter_sys::relay::Filter,
+    ) -> Result<charter_sys::relay::WindowRead, charter_sys::relay::RelayIoError> {
+        self.reads.lock().unwrap().push("window");
+        Ok(charter_sys::relay::WindowRead {
+            events: self.inner.query(relays, filter).await?,
+            complete: self.complete.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+}
+
+/// `since` stands for a window read in full: while no relay gets to the end
+/// of it, the next poll asks for the same window again.
+#[tokio::test]
+async fn a_window_no_relay_read_in_full_is_asked_for_again() {
+    let guardian = TestGuardian::new();
+    let relay = ShortRelay {
+        inner: Default::default(),
+        complete: Default::default(),
+        reads: Default::default(),
+    };
+    let t = charter_transport::CharterTransport::new(
+        relay.clone(),
+        ScriptedEntropy::new(7),
+        [0x07; 32],
+        guardian.pubkey(),
+        vec!["wss://r".into()],
+    );
+    let b = Broker::new(
+        MockSystem::new(NOW),
+        charter_spine::CharterTransportAdapter::new(t),
+        ScriptedEntropy::new(1),
+        EnactorRegistry::new(),
+        Box::new(NullEventSink),
+        ALICE,
+    );
+    let counts = b.poll_once().await;
+    assert!(counts.window_incomplete);
+    // The inbox is read once a poll, not once per kind.
+    assert_eq!(*relay.reads.lock().unwrap(), ["window"]);
+    assert_eq!(b.cursor(), NOW - CLAUSE_WRAP_MAX_AGE_SECS);
+
+    relay
+        .complete
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!b.poll_once().await.window_incomplete);
+    assert_eq!(b.cursor(), NOW - MAX_JITTER_SECS);
+}

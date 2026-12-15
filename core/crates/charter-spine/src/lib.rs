@@ -39,5 +39,5 @@ pub use lifecycle::{transition, Effect, Event, RequestRecord, RequestState};
 pub use ports::{EventSink, TimeLeftProvider, TimeLeftSnapshot, TimeLeftState};
 pub use transport_facade::{
     classify_inbound, CharterTransportAdapter, LocalInbound, MockTransport, PollHealth,
-    TransportFacade,
+    PolledInbox, TransportFacade,
 };

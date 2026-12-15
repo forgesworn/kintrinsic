@@ -1768,17 +1768,46 @@ the bound depends on the inner kind: a wrap holding a CLAUSE (31113) opens up
 to `2592000` s (30 days) old, because a clause carries its own signature and
 `issuedAt` floor; every other kind (GRANT, RELEASE, USAGE_SYNC, screen-lock
 reset, pair offer) keeps the 2-day bound and its own freshness rules. The
-device's relay query asks `since = now - 30 days` on its first poll after
-start and on its first poll after more than an hour without a successful one
-(a round in which at least one relay answered); otherwise `since = now - 2
-days`. A device therefore collects a clause sent while it was off or offline
-for up to 30 days. Older than that, it does not, and the guardian must resend.
-The query also carries `until = now + 2 days`, which the device enforces on
-what a relay returns: a wrap from further ahead would not open, and asking
-for one would let future-dated junk fill a relay's newest-first result for
-good. When a relay's result stops at the device's per-query ceiling, the
-device asks again `until` the oldest `created_at` it was given, a few pages
-deep, so a flood of newer junk cannot hide an older guardian wrap.
+device reads its whole inbox (every gift wrap `#p`-tagged to it) in one query
+per poll, asking `since = now - 30 days` on its first poll after start and
+on its first poll after more than an hour without a successful one;
+otherwise `since = now - 2 days`. A successful poll is one in which at least
+one relay was **read across the whole window** (below). A device therefore
+collects a clause sent while it was off or offline for up to 30 days. Older
+than that, it does not, and the guardian must resend. The query also carries
+`until = now + 2 days`, which the device enforces on what a relay returns: a
+wrap from further ahead would not open, and asking for one would let
+future-dated junk fill a relay's newest-first result for good.
+
+**Paging.** Every page asks `limit: 500`, but relays commonly cap a page
+lower and then send `EOSE`, so the size of a page proves nothing. After any
+page that brought a new event id, the device asks again with `until` = the
+oldest `created_at` seen (inclusive; ids are deduplicated), until a page
+brings no new id. A page whose events all share one second and bring nothing
+new is followed by one step below that second, once, before stopping. A page
+whose events fall outside the filter the device sent (a relay that ignores
+`until`, say) does not finish the read. A relay read that ends this way, at
+a page with nothing new, has been **read across the whole window**.
+
+A device bounds each relay read: at most 8 pages, 4096 events and 8 MiB of
+event content, shared by every page of that read. A read that stops at one
+of these, at an error, a timeout or a page without `EOSE`, leaves the
+relay's window unfinished. The device keeps, per relay and in memory, the
+part still unread (from the `until` it reached down to that poll's `since`)
+and resumes it on later polls, alongside a read of the newest events (2
+pages while a gap is outstanding, the rest for the gap). When a gap is
+finished while the newest read still falls short, a new one opens below
+where the newest read stopped. A newest read that reaches `since` drops the
+relay's gap: the whole window has been read.
+
+**Several relays.** The window counts as read when **any one** relay was
+read across it: the guardian publishes to every relay, so one good relay is
+enough to move `since` on. A dead, flooded or lying relay only keeps its own
+gap, which costs at most its page budget per poll and never holds `since`
+back while another relay reads in full. If no relay reads the whole window,
+`since` stays where it was, and the next poll asks again (after an hour,
+for the full 30 days) while the gaps continue: every event is still read,
+over several polls.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its
