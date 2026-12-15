@@ -417,6 +417,9 @@ impl TransportFacade for RealTransportFacade {
                 .swap(0, std::sync::atomic::Ordering::Relaxed),
         }
     }
+    fn owed_floor(&self) -> Option<u64> {
+        self.inner.owed_floor()
+    }
 }
 
 /// Load the pinned pairing (guardian pubkey + relays) from the persisted store.
@@ -2809,7 +2812,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
                 }
             }
             if let Some(b) = broker.as_ref() {
-                last_poll.keep(b.last_ok_poll());
+                last_poll.keep(b.poll_stamp());
             }
         }
         // A guardian RELEASE authenticated on either route — the relay poll

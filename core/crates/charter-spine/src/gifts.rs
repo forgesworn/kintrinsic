@@ -19,9 +19,11 @@
 //! than that, so the record stays small and a retired id outlives every
 //! copy of its gift that could still be accepted. A record that cannot be
 //! read is started again, refusing every gift issued before that moment:
-//! the ids it held are gone.
+//! the ids it held are gone. The new record is saved at once, with the
+//! damaged one copied aside, so that moment stays put.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use charter_proto::{ClauseKind, GiftBody, PENDING_GIFTS_STORE_KEY};
 use charter_sys::error::SysResult;
@@ -62,29 +64,74 @@ impl PendingGifts {
     }
 }
 
+/// Per ward, when a damaged record was first started again this run, while
+/// the new one could not be saved: every later load refuses from that
+/// moment, not from its own.
+static UNSAVED_RECOVERY: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
 /// The record, or, when it is there but cannot be read, a fresh one that
-/// refuses every gift issued before `now`. An unreadable store is an error.
+/// refuses every gift issued before `now` (see [`recover`]). An unreadable
+/// store is an error.
 fn load(store: &impl ChildClauseStore, subject_hex: &str, now: u64) -> SysResult<PendingGifts> {
     let floor = store.highest_issued_at(subject_hex, PENDING_GIFTS_STORE_KEY)?;
-    let damaged = || PendingGifts {
-        recovered_at: Some(now),
-        ..PendingGifts::default()
-    };
     let mut rec = match store.get_child_clause(subject_hex, PENDING_GIFTS_STORE_KEY) {
-        Ok(Some(json)) => serde_json::from_str::<PendingGifts>(&json).unwrap_or_else(|_| damaged()),
+        Ok(Some(json)) => match serde_json::from_str::<PendingGifts>(&json) {
+            Ok(rec) => rec,
+            Err(_) => return Ok(recover(store, subject_hex, floor, now)),
+        },
         Ok(None) => PendingGifts::default(),
         // The floor read, the record did not: the record itself is torn.
-        Err(_) if floor.is_some() => damaged(),
+        Err(_) if floor.is_some() => return Ok(recover(store, subject_hex, floor, now)),
         Err(e) => return Err(e),
     };
-    // A torn or unparseable record starts again above its floor.
     rec.seq = rec.seq.max(floor.unwrap_or(0));
     Ok(rec)
 }
 
-fn save(store: &impl ChildClauseStore, subject_hex: &str, mut rec: PendingGifts) -> SysResult<()> {
+/// Start a damaged record again above its floor, refusing every gift issued
+/// before now, and save it at once, the damaged one copied aside: built
+/// afresh on every load, its cut-off would move on and refuse every later
+/// gift. If it cannot be saved, the first cut-off holds for this run.
+fn recover(
+    store: &impl ChildClauseStore,
+    subject_hex: &str,
+    floor: Option<u64>,
+    now: u64,
+) -> PendingGifts {
+    let mut unsaved = UNSAVED_RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !unsaved.contains_key(subject_hex);
+    let at = *unsaved.entry(subject_hex.to_string()).or_insert(now);
+    let mut rec = PendingGifts {
+        seq: floor.unwrap_or(0),
+        recovered_at: Some(at),
+        ..PendingGifts::default()
+    };
+    if let Err(e) = store.set_aside(subject_hex, PENDING_GIFTS_STORE_KEY) {
+        if first {
+            eprintln!("charter: could not keep a copy of a damaged gift record ({e:?})");
+        }
+    }
+    match save(store, subject_hex, &mut rec) {
+        Ok(()) => {
+            unsaved.remove(subject_hex);
+            eprintln!(
+                "charter: a ward's gift record was damaged and is started again; gifts issued \
+                 before {at} are refused"
+            );
+        }
+        // Once per run, not on every load.
+        Err(e) if first => eprintln!(
+            "charter: a ward's gift record was damaged and could not be started again ({e:?}); \
+             gifts issued before {at} are refused"
+        ),
+        Err(_) => {}
+    }
+    rec
+}
+
+fn save(store: &impl ChildClauseStore, subject_hex: &str, rec: &mut PendingGifts) -> SysResult<()> {
     rec.seq += 1;
-    let json = serde_json::to_string(&rec).expect("pending gifts serialise");
+    let json = serde_json::to_string(&*rec).expect("pending gifts serialise");
     store.put_child_clause(subject_hex, PENDING_GIFTS_STORE_KEY, rec.seq, &json)?;
     Ok(())
 }
@@ -147,7 +194,7 @@ pub fn record_pending_gift(
     rec.gifts.retain(|_, g| g.expires_at > now);
     rec.retired.retain(|_, exp| *exp > now);
     rec.gifts.insert(gift.id.clone(), gift);
-    save(store, subject_hex, rec).map(|()| true)
+    save(store, subject_hex, &mut rec).map(|()| true)
 }
 
 /// Every gift for this ward that should be applied now, oldest first: the
@@ -202,7 +249,7 @@ pub fn retire_gift(
     rec.gifts.retain(|_, g| g.expires_at > now);
     rec.retired.retain(|_, exp| *exp > now);
     rec.retired.insert(id.to_string(), expires_at);
-    save(store, subject_hex, rec)
+    save(store, subject_hex, &mut rec)
 }
 
 /// Before a release clears the clause store: retire every gift each ward
@@ -231,7 +278,7 @@ pub fn seal_for_release(
             rec.retired.entry(id).or_insert(exp);
         }
     }
-    save(store, subject_hex, rec)
+    save(store, subject_hex, &mut rec)
 }
 
 /// The release's clear of the per-ward clause store: every ward's gifts
@@ -303,6 +350,48 @@ mod tests {
         // Nor filed again by a redelivery.
         record_pending_gift(&store, S, &gift("a", NOW - 20, 10), NOW).unwrap();
         assert!(live_gifts(&store, S, NOW).is_empty());
+    }
+
+    /// A damaged record is started again once, saved, with the damage kept
+    /// aside: a gift issued after that, and accepted later, still lands.
+    #[test]
+    fn a_damaged_record_is_started_again_once() {
+        const W: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let disk = MockDisk::new();
+        let store = MockChildClauseStore::new(disk.clone());
+        store
+            .put_child_clause(W, PENDING_GIFTS_STORE_KEY, 1_000, "{\"seq\":")
+            .unwrap();
+        assert!(live_gifts(&store, W, NOW).is_empty());
+        assert_eq!(
+            disk.set_aside_record(W, PENDING_GIFTS_STORE_KEY).as_deref(),
+            Some("{\"seq\":")
+        );
+        let later = gift("later", NOW + 30, 10);
+        assert!(gift_admissible(&store, W, &later, NOW + 60).unwrap());
+        assert!(record_pending_gift(&store, W, &later, NOW + 60).unwrap());
+        assert!(!gift_admissible(&store, W, &gift("before", NOW - 1, 10), NOW + 60).unwrap());
+    }
+
+    /// When the started-again record cannot be saved, its first cut-off
+    /// holds for the rest of the run.
+    #[test]
+    fn an_unsaved_recovery_keeps_its_first_cut_off() {
+        const W: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let disk = MockDisk::new();
+        let store = MockChildClauseStore::new(disk.clone());
+        store
+            .put_child_clause(W, PENDING_GIFTS_STORE_KEY, 1_000, "{\"seq\":")
+            .unwrap();
+        disk.break_clause_writes();
+        assert!(live_gifts(&store, W, NOW).is_empty());
+        let later = gift("later", NOW + 30, 10);
+        assert!(gift_admissible(&store, W, &later, NOW + 60).unwrap());
+        assert!(!gift_admissible(&store, W, &gift("before", NOW - 1, 10), NOW + 60).unwrap());
+        // Saved at last: from then on the record holds it.
+        disk.repair_clause_writes();
+        assert!(gift_admissible(&store, W, &later, NOW + 90).unwrap());
+        assert!(gift_admissible(&store, W, &later, NOW + 120).unwrap());
     }
 
     #[test]

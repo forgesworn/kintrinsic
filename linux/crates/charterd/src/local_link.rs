@@ -406,16 +406,18 @@ fn set(slot: &Mutex<Option<Instant>>, v: Option<Instant>) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
-/// How often the last good poll is written down at most. A stale stamp only
-/// makes the first poll after a restart look further back, so it is never
-/// written per round.
+/// How often the last good poll is written down at most while it moves
+/// on. A stale stamp only makes the first poll after a restart look further
+/// back, so it is never written per round; an earlier one is written at once.
 pub const LAST_POLL_KEEP_EVERY_SECS: u64 = 5 * 60;
 
-/// The broker's last good poll ([`Broker::last_ok_poll`]), kept in the
-/// state dir so a restart does not ask every relay for 30 days again.
+/// The broker's poll stamp ([`Broker::poll_stamp`]), kept in the state dir
+/// so a restart does not ask every relay for 30 days again.
 pub struct LastPollFile {
     path: std::path::PathBuf,
-    written: Option<u64>,
+    /// What the file holds, as far as this run knows: `None` until it is
+    /// read or written, `Some(None)` when there is no stamp in it.
+    written: Option<Option<u64>>,
 }
 
 impl LastPollFile {
@@ -428,38 +430,58 @@ impl LastPollFile {
 
     /// The kept stamp; `None` when absent or unreadable (the long lookback).
     pub fn load(&mut self) -> Option<u64> {
-        let at = std::fs::read_to_string(&self.path)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        self.written = Some(at);
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.written = Some(None);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let at = text.trim().parse::<u64>().ok()?;
+        self.written = Some(Some(at));
         Some(at)
     }
 
-    /// Write `at` down if it has moved on by [`LAST_POLL_KEEP_EVERY_SECS`]
-    /// since the last write. A failed write is retried on the next call.
+    /// Write `at` down when it is earlier than the stamp kept (a relay owes
+    /// something older, or the clock was put back), or has moved on by
+    /// [`LAST_POLL_KEEP_EVERY_SECS`]. `None` (no stamp that says anything)
+    /// removes the file. A failed write is retried on the next call.
     pub fn keep(&mut self, at: Option<u64>) {
-        let Some(at) = at else { return };
-        if self
-            .written
-            .is_some_and(|w| at < w.saturating_add(LAST_POLL_KEEP_EVERY_SECS))
-        {
+        let Some(at) = at else {
+            if self.written != Some(None) {
+                self.forget();
+            }
             return;
+        };
+        if let Some(Some(w)) = self.written {
+            if at >= w && at < w.saturating_add(LAST_POLL_KEEP_EVERY_SECS) {
+                return;
+            }
         }
         let Some(path) = self.path.to_str() else {
             return;
         };
         match crate::atomic_file::atomic_write(path, format!("{at}\n").as_bytes(), 0o600) {
-            Ok(()) => self.written = Some(at),
-            Err(e) => eprintln!("charterd: could not keep the last good poll ({e})"),
+            Ok(()) => self.written = Some(Some(at)),
+            Err(e) => {
+                self.written = None;
+                eprintln!("charterd: could not keep the last good poll ({e})");
+            }
         }
     }
 
-    /// On a release: the next pairing starts with the long lookback.
+    /// On a release, or when no stamp says anything: the next start takes
+    /// the long lookback.
     pub fn forget(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.written = None;
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => self.written = Some(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.written = Some(None),
+            Err(e) => {
+                self.written = None;
+                eprintln!("charterd: could not remove the last good poll ({e})");
+            }
+        }
     }
 }
 
@@ -1006,6 +1028,68 @@ mod tests {
         std::fs::write(dir.join("last-good-poll"), "junk").unwrap();
         assert_eq!(LastPollFile::new(&dir).load(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn poll_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "charterd-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Something a relay still owes from before the last good poll is
+    /// written at once, not on the five-minute timer.
+    #[test]
+    fn an_earlier_stamp_is_kept_at_once() {
+        let dir = poll_dir("last-poll-owed");
+        let mut kept = LastPollFile::new(&dir);
+        kept.keep(Some(1_000_000));
+        kept.keep(Some(1_000_000 - 3 * 86_400));
+        assert_eq!(LastPollFile::new(&dir).load(), Some(1_000_000 - 3 * 86_400));
+        // No stamp that says anything: none is kept.
+        kept.keep(None);
+        assert_eq!(LastPollFile::new(&dir).load(), None);
+        assert!(!dir.join("last-good-poll").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stamp saved while the clock ran fast, the clock put right, polls
+    /// going on, then a restart after the old stamp: it looks back 30 days,
+    /// whether the polls since read their window in full or not.
+    #[test]
+    fn a_stamp_saved_ahead_does_not_outlive_the_clock_fix() {
+        use charter_transport::nip59::{poll_since, CLAUSE_WRAP_MAX_AGE_SECS};
+        let t = 1_700_000_000u64;
+        let ahead = t + 5 * 86_400;
+        let restart = ahead + 10;
+        for good_polls in [false, true] {
+            let dir = poll_dir(if good_polls {
+                "ahead-good"
+            } else {
+                "ahead-bad"
+            });
+            let mut kept = LastPollFile::new(&dir);
+            kept.keep(Some(ahead));
+            // The clock is put right: the broker's stamp is ahead of it and
+            // says nothing until a poll reads its window in full.
+            kept.keep(None);
+            if good_polls {
+                for i in 0..3 {
+                    kept.keep(Some(t + i * 60));
+                }
+            }
+            let stamp = LastPollFile::new(&dir).load();
+            assert_eq!(stamp, good_polls.then_some(t));
+            assert_eq!(
+                poll_since(restart, stamp),
+                restart - CLAUSE_WRAP_MAX_AGE_SECS
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

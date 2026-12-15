@@ -185,6 +185,12 @@ pub trait TransportFacade: Send + Sync {
     async fn poll_inbox(&self, _since: u64, _now: u64) -> Option<PolledInbox> {
         None
     }
+
+    /// The oldest second a relay still owes from an earlier
+    /// [`Self::poll_inbox`] (`RelayTransport::owed_floor`). Default `None`.
+    fn owed_floor(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`TransportFacade`] over a real [`CharterTransport`]: every relay error
@@ -303,6 +309,10 @@ impl<R: RelayTransport, E: Entropy> TransportFacade for CharterTransportAdapter<
             }
         })
     }
+
+    fn owed_floor(&self) -> Option<u64> {
+        self.inner.owed_floor()
+    }
 }
 
 /// An in-memory mock transport: scriptable grant/clause delivery + recorders.
@@ -322,6 +332,7 @@ struct Inner {
     published: Vec<String>,
     audits: Vec<Vec<Vec<String>>>,
     health: PollHealth,
+    owed_floor: Option<u64>,
 }
 
 impl MockTransport {
@@ -402,6 +413,11 @@ impl MockTransport {
     pub fn set_publish_failed(&self, n: u32) {
         self.inner.lock().expect("lock").health.publish_failed = n;
     }
+
+    /// Test hook: what [`TransportFacade::owed_floor`] reports.
+    pub fn set_owed_floor(&self, floor: Option<u64>) {
+        self.inner.lock().expect("lock").owed_floor = floor;
+    }
 }
 
 #[async_trait]
@@ -452,6 +468,10 @@ impl TransportFacade for MockTransport {
 
     fn poll_health(&self) -> PollHealth {
         std::mem::take(&mut self.inner.lock().expect("lock").health)
+    }
+
+    fn owed_floor(&self) -> Option<u64> {
+        self.inner.lock().expect("lock").owed_floor
     }
 }
 

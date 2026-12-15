@@ -545,6 +545,12 @@ impl<R: RelayTransport, E: Entropy> CharterTransport<R, E> {
         Ok(out)
     }
 
+    /// The oldest second a relay still owes from an earlier
+    /// [`Self::poll_inbox`] (see `RelayTransport::owed_floor`).
+    pub fn owed_floor(&self) -> Option<u64> {
+        self.relay.owed_floor()
+    }
+
     /// Every wrap addressed to this machine in `since..=now + jitter`, read
     /// ONCE and opened once, whatever its inner kind: the per-kind polls each
     /// fetched and opened the whole window again. The relays resume any

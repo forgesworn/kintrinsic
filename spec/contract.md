@@ -555,6 +555,9 @@ still waiting at the release is never applied. A retired `id` is refused
 unless it is the gift the slot already holds. If the device's record of gift
 ids is damaged (present but unreadable), it is started again and every gift
 whose `issuedAt` is before that moment is refused: the ids it held are lost.
+The new record is saved at once, so that moment does not move on, and the
+damaged one is copied aside (`103.json.damaged`) and logged; if the save
+fails, the first such moment holds until the process ends.
 
 Because the clause slot holds only the latest gift, a device files each
 accepted gift under its `id` (a device-local record, store key `103`; a
@@ -1832,13 +1835,18 @@ events fall outside the filter the device sent (a relay that ignores
 **Flooded seconds.** `until` cannot split a second, so when one second holds
 more events than a relay serves in a page, the rest of that second cannot be
 paged to: junk stamped with the same second as a guardian's wrap could hide
-it. A page of one second alone holding 100 or more events (no relay's page
-cap is lower, and a guardian's wraps to one device never share a second that
-densely) marks that second **flooded** on that relay. The read still steps
-below it, so older events are read, but the second stays owed by that relay,
-which is then not read across the whole window. Later polls ask for it again
-with `since = until =` that second; once a page of it holds fewer than 100
-events it has been read. Each poll reports how many seconds were found
+it. A page of one second alone that brings nothing new marks that second
+**flooded** on that relay when the relay may have cut it short: it holds 100
+or more events (a guardian's wraps to one device never share a second that
+densely); or it holds as many as the largest page this relay was shown, in
+this read, to cut short (a page below it brought events it had room for),
+which covers a relay capping its pages below 100; or the step below it still
+brings events, which it had room for. A short last page with nothing below
+it never counts: a lone wrap in its own second is not a flood. The read
+still steps below a flooded second, so older events are read, but the second
+stays owed by that relay, which is then not read across the whole window.
+Later polls ask for it again with `since = until =` that second; once a page
+of it falls short of both bounds it has been read. Each poll reports how many seconds were found
 flooded (`PollCounts.flooded_seconds`).
 
 A relay read that ends at a page with nothing new, with no flooded second
@@ -1870,9 +1878,14 @@ back while another relay reads in full. If no relay reads the whole window,
 `since` stays where it was, and the next poll asks again (after an hour,
 for the full 30 days) while the gaps continue: every event is still read,
 over several polls, except one a flooded second hides, which stays owed and
-reported. The time of the last poll a relay read in full is kept across a
-restart (the gaps are not), so a restart within the hour looks back two days,
-not the full 30 days; a release forgets it.
+reported. The gaps are not kept across a restart; a poll stamp is: the
+time of the last poll a relay read in full, or the oldest second any relay
+still owes when that is older. A restart within the hour of that stamp looks
+back two days, not the full 30 days, and one with anything owed from before
+the last good poll takes the full 30. The stamp is written when it moves on
+(at most every five minutes) and at once whenever it moves back: something
+older is owed, or the clock was put back. A stamp ahead of the clock (made
+while it ran fast) says nothing and is not kept. A release forgets it.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its

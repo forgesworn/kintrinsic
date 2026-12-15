@@ -128,6 +128,15 @@ pub trait RelayTransport: Send + Sync {
             flooded: Vec::new(),
         })
     }
+    /// The oldest second a relay still owes from earlier
+    /// [`Self::query_window`] reads, or `None` when none is owed. What is
+    /// owed lives in memory only, so a warden keeps its poll stamp no later
+    /// than this: a restart then looks back far enough to ask for it again.
+    ///
+    /// Default: `None` (a store with no paging owes nothing).
+    fn owed_floor(&self) -> Option<u64> {
+        None
+    }
     /// Optional: persist nothing — relays are stateless to us.
     fn noop(&self) -> SysResult<()> {
         Ok(())
@@ -408,6 +417,9 @@ mod real {
         events: usize,
         bytes: usize,
         pages: usize,
+        /// The largest page this relay is shown, in this read, to have cut
+        /// short: a page below it brought events the page had room for.
+        cut: usize,
     }
 
     impl Spent {
@@ -563,10 +575,11 @@ mod real {
 
     /// A page holding only one second, with at least this many events in
     /// it, is taken as a second the relay could not serve in full. A
-    /// relay's own page cap is never below this, and a guardian's wraps to
-    /// one machine never come close to sharing one second this densely, so
-    /// such a page is a flood (or a relay stopping at its cap) and the
-    /// events it left out cannot be paged to: `until` cannot split a second.
+    /// guardian's wraps to one machine never come close to sharing one
+    /// second this densely, so such a page is a flood (or a relay stopping
+    /// at its cap) and the events it left out cannot be paged to: `until`
+    /// cannot split a second. A relay capping its pages lower is caught by
+    /// the size of the pages it cuts short (see [`read_down`]).
     const FLOODED_SECOND_EVENTS: usize = 100;
 
     /// Gaps one relay keeps per window shape. Past this the two nearest are
@@ -591,9 +604,14 @@ mod real {
     /// whose events all fall outside our filter means the relay ignored a
     /// bound: that read is not done.
     ///
-    /// A one-second page (or a page asked for one second only) holding
-    /// [`FLOODED_SECOND_EVENTS`] or more events puts that second in
-    /// `floods`: the read still steps below it, but the second stays owed.
+    /// A one-second page (or a page asked for one second only) bringing
+    /// nothing new puts that second in `floods` when the relay may have cut
+    /// it short: it holds [`FLOODED_SECOND_EVENTS`] or more events, or as
+    /// many as the largest page this relay was shown to cut short in this
+    /// read ([`Spent::cut`]), or the page below it still brings events (it
+    /// had room for them). The read still steps below it, but the second
+    /// stays owed. A short last page, with nothing below it, never counts:
+    /// a lone event in its own second is not a flood.
     ///
     /// Only the call's first page may fail the read (`Err`); a later failure,
     /// a missing `EOSE` or a ceiling leaves it unfinished at `end`.
@@ -619,6 +637,10 @@ mod real {
     {
         let mut until = top;
         let mut stepped = false;
+        // The page just read, by its size, when this page goes on below it:
+        // and, after a step, the one-second page stepped below.
+        let mut above: Option<usize> = None;
+        let mut stepped_from: Option<u64> = None;
         *end = ReadEnd::At(until.unwrap_or(u64::MAX));
         for _ in 0..pages {
             if spent.exhausted() {
@@ -665,7 +687,19 @@ mod real {
             }
             if let Some(o) = oldest {
                 *end = ReadEnd::At(o);
+                // Below a page that had room for these: it was cut short.
+                if new > 0 || stepped_from.is_some() {
+                    if let Some(size) = above {
+                        spent.cut = spent.cut.max(size);
+                    }
+                }
+                if let Some(s) = stepped_from {
+                    if !floods.contains(&s) {
+                        floods.push(s);
+                    }
+                }
             }
+            stepped_from = None;
             let page = match result {
                 Ok(page) => page,
                 Err(e) if first => return Err(e),
@@ -686,13 +720,18 @@ mod real {
                 }
                 match oldest {
                     Some(o) if one_second => {
-                        if matched >= FLOODED_SECOND_EVENTS && !floods.contains(&o) {
+                        let full = matched >= FLOODED_SECOND_EVENTS
+                            || (spent.cut > 0 && matched >= spent.cut);
+                        if full && !floods.contains(&o) {
                             floods.push(o);
                         }
                         if !stepped && floor.is_none_or(|f| o > f) {
                             stepped = true;
                             until = Some(o - 1);
-                            *end = ReadEnd::At(o - 1);
+                            // Owed until the page below says whether it
+                            // was cut short.
+                            above = Some(matched);
+                            stepped_from = (!full).then_some(o);
                             continue;
                         }
                         *end = ReadEnd::Done;
@@ -706,6 +745,7 @@ mod real {
             }
             stepped = false;
             until = oldest;
+            above = Some(matched);
         }
         Ok(())
     }
@@ -1045,7 +1085,8 @@ mod real {
         timeout: Duration,
         auth_signer: Option<std::sync::Arc<dyn crate::signer::MachineSigner>>,
         /// Each relay's outstanding [`Gap`]s per window shape, in memory: a
-        /// restart begins again from the caller's `since`.
+        /// restart begins again from the caller's `since`, which the caller
+        /// keeps no later than [`RelayTransport::owed_floor`].
         gaps: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Owed>>>,
     }
     impl Default for RealRelayTransport {
@@ -1410,6 +1451,15 @@ mod real {
         ) -> Result<WindowRead, RelayIoError> {
             let results = join_all(relays.iter().map(|r| self.window_one(r, &filter))).await;
             fold_window(relays, results)
+        }
+
+        fn owed_floor(&self) -> Option<u64> {
+            self.gaps
+                .lock()
+                .expect("gaps lock")
+                .values()
+                .flat_map(|owed| owed.gaps.iter().map(|g| g.floor))
+                .min()
         }
     }
 
@@ -2292,6 +2342,65 @@ mod real {
             assert!(relay.reqs.iter().any(|f| f["until"] == 4_999));
         }
 
+        /// A relay capping its pages at 50, below the 100 of a flood: 600
+        /// junk wraps share the second of the guardian's, with `newer` wraps
+        /// above it and, with `below`, an older one under it.
+        fn flooded_below_the_cap(newer: u32, below: bool) -> (FakeRelay, NostrEvent) {
+            let (mut store, hidden, older) = flooded_store(true);
+            if !below {
+                store.retain(|e| e.id != older.id);
+            }
+            store.extend(events(50_000, newer, 9_000));
+            (FakeRelay::new(store, 50, true), hidden)
+        }
+
+        /// Shown cut short by the page below it, or by a page above it as
+        /// large: either way the second stays owed.
+        #[tokio::test]
+        async fn a_relay_capping_pages_below_a_flood_still_owes_the_second() {
+            for (newer, below) in [(0, true), (70, false), (70, true)] {
+                let (mut relay, hidden) = flooded_below_the_cap(newer, below);
+                let mut gaps = Owed::default();
+                let (got, complete) = poll(&mut relay, &mut gaps).await;
+                assert!(!got.contains(&hidden));
+                assert!(!complete, "{newer}/{below}: the second is not read in full");
+                assert!(gaps.gaps.contains(&Gap {
+                    floor: 5_000,
+                    until: 5_000
+                }));
+                assert_eq!(
+                    got.iter().any(|e| e.created_at == 4_000),
+                    below,
+                    "older events are still read"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_honest_short_last_page_is_not_a_flood() {
+            // A lone wrap; three in one second; a few spread out.
+            for store in [
+                vec![wrap_at(1, 5_000, SUB_ID).0],
+                (0..3).map(|i| wrap_at(i, 5_000, SUB_ID).0).collect(),
+                events(1, 7, 6_000),
+            ] {
+                let mut relay = FakeRelay::new(store.clone(), 500, true);
+                let mut gaps = Owed::default();
+                let (got, complete) = poll(&mut relay, &mut gaps).await;
+                assert_eq!(got.len(), store.len());
+                assert!(complete);
+                assert_eq!(gaps.gaps, Vec::new());
+            }
+            // A relay capping at 50 whose last page, of one second, is short.
+            let mut store = events(1, 120, 9_000);
+            store.extend((0..3).map(|i| wrap_at(500 + i, 5_000, SUB_ID).0));
+            let mut relay = FakeRelay::new(store.clone(), 50, true);
+            let mut gaps = Owed::default();
+            let (got, complete) = poll(&mut relay, &mut gaps).await;
+            assert_eq!(got.len(), store.len());
+            assert!(complete);
+        }
+
         #[test]
         fn gaps_stay_bounded_by_merging_and_age_out_after_thirty_days() {
             let now = 100 * 86_400;
@@ -2345,6 +2454,7 @@ mod real {
                 .is_err());
             let owed = t.gaps.lock().unwrap().get(&gap_key(&url, &first)).cloned();
             let owed = owed.expect("the unreachable relay keeps a gap");
+            assert_eq!(t.owed_floor(), Some(now - 3_600), "and says how far back");
             assert_eq!(
                 owed.gaps,
                 vec![Gap {
