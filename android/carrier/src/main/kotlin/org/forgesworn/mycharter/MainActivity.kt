@@ -263,6 +263,13 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 discard = { uri -> android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri) },
+                size = { uri ->
+                    app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+                        ?.use { c ->
+                            val i = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                            if (i >= 0 && c.moveToFirst() && !c.isNull(i)) c.getLong(i) else null
+                        }
+                },
             ).also { backupSaverInstance = it }
 
         const val EXTRA_ROUTE = "route"

@@ -246,6 +246,26 @@ describe("child administration", () => {
       expect(t).not.toContain("Homework Helper");
     });
 
+    it("names the child in the remove-anyway confirmation when the child goes too, and who keeps them otherwise", async () => {
+      const pending = { action: "remove-child" as const, error: "No signer.", at: 1 };
+      render(<DevicePage childId="c1" deviceId="d2" />, makeStore([sam([phone({ releasePending: pending })])]));
+      const press = async (label: string) => {
+        const b = [...container.querySelectorAll("button")].filter((el) => el.textContent?.trim() === label);
+        await act(async () => b[0].click());
+      };
+      await press("Remove anyway");
+      expect(container.textContent).toContain("This also removes Sam, as no other device of theirs is left.");
+      act(() => root.unmount());
+      root = createRoot(container);
+      render(
+        <DevicePage childId="c1" deviceId="d2" />,
+        makeStore([sam([laptop(), phone({ releasePending: pending })])]),
+      );
+      await press("Remove anyway");
+      expect(container.textContent).not.toContain("This also removes Sam");
+      expect(container.textContent).toContain("Sam stays, because Sam's laptop is still connected and was never released.");
+    });
+
     it("has no such note for a device that holds the rules", () => {
       const c = { ...sam([laptop()]), policies: [{ id: "p1", scope: { kind: "device" as const }, budget: { tz: "UTC", dailyMinutes: 60 } }] };
       const s = makeStore([c], { deviceStatus: { [KEY]: { ts: Math.floor(Date.now() / 1000), source: "guardian" } } });

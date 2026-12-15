@@ -5,6 +5,7 @@ import { useLocalRoute } from "../carrier/useLocalRoute";
 import { appLockNote, deviceHealthNotes } from "../domain/deviceHealth";
 import { rulesMissingOnDevice } from "../domain/rulesMissing";
 import { trustedAppName } from "../domain/askedApp";
+import { removeAnywayPlan } from "../domain/removeAnyway";
 import { cleanWardText } from "../domain/wardText";
 import { deviceProblemLine } from "./deviceProblem";
 import type { Child, Device } from "../domain/types";
@@ -537,6 +538,7 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
     useCharter();
   // "Remove anyway" waits for its own confirmation.
   const [confirmingAnyway, setConfirmingAnyway] = useState(false);
+  const anyway = removeAnywayPlan(child, device.id);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [releasing, setReleasing] = useState(false);
   const [resending, setResending] = useState(false);
@@ -855,6 +857,8 @@ function DeviceDetail({ child, device, onDone }: { child: Child; device: Device;
                 {device.releasePending.action === "unpair" ? "Disconnect" : "Remove"} {device.label} without
                 releasing it? {device.label} will stay locked to the last rules you sent, and can no
                 longer be changed from this app.
+                {anyway.childGoes && ` This also removes ${child.name}, as no other device of theirs is left.`}
+                {anyway.staysNote && ` ${anyway.staysNote}`}
               </Banner>
               <div className="row-between" style={{ marginTop: 10, gap: 8 }}>
                 <Button variant="secondary" block onClick={() => setConfirmingAnyway(false)}>

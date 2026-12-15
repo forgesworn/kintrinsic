@@ -1,7 +1,7 @@
 // The lock screen's emergency call button. The ward's device shows it unless a
 // lifeline says `emergencyServices: false`, so a family that never chose has
 // it on.
-import type { Lifeline } from "./types";
+import type { Child, Device, Lifeline } from "./types";
 
 /**
  * Whether the emergency call button is on for this stored lifeline. Only an
@@ -11,4 +11,28 @@ import type { Lifeline } from "./types";
  */
 export function emergencyCallOn(l: Lifeline | undefined): boolean {
   return !(l?.emergencyServices === false && l.emergencyServicesChosen === true);
+}
+
+/**
+ * The paired phones that may not show the emergency call button although it
+ * is on here: none has yet been sent a lifeline that says so, and a phone on
+ * an older Kintrinsic reads a lifeline without the flag (or none at all) as
+ * off. No device confirms which lifeline it holds, so a sent one is the
+ * best this app knows; STATUS cannot tell an updated phone apart yet.
+ */
+export function emergencyButtonUnsure(child: Child, lifeline: Lifeline | undefined): Device[] {
+  if (!emergencyCallOn(lifeline)) return [];
+  return child.devices.filter(
+    (d) =>
+      d.platform === "android" &&
+      d.pairing === "paired" &&
+      !!d.devicePubkey &&
+      /^[0-9a-f]{64}$/.test(d.devicePubkey) &&
+      !d.lifelineStated,
+  );
+}
+
+/** A lifeline clause is only sent with at least one number. */
+export function lifelineSendable(lifeline: Lifeline | undefined): boolean {
+  return (lifeline?.numbers ?? []).some((n) => n.label.trim() && n.number.trim());
 }

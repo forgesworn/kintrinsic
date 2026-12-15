@@ -9,6 +9,8 @@ class BackupSaverTest {
     private val written = mutableMapOf<String, ByteArray>()
     private val discarded = mutableListOf<String>()
     private var clock = 1_000L
+    /** Sizes the provider reports; a document not listed has an unknown size. */
+    private val sizes = mutableMapOf<String, Long>()
 
     private fun saver(failWrite: Boolean = false) = BackupSaver<String>(
         launch = { launched += it },
@@ -17,8 +19,11 @@ class BackupSaverTest {
             written[doc] = bytes.copyOf()
         },
         discard = { discarded += it },
+        size = { sizes[it] },
         now = { clock },
     )
+
+    private val lost = """{"phase":"failed","error":"Nothing was saved: the backup was no longer held when the file was picked. Save it again."}"""
 
     @Test fun aPickerThatNeverAnswersFailsInsteadOfStayingBusy() {
         val s = saver()
@@ -33,10 +38,43 @@ class BackupSaverTest {
         val s = saver()
         s.begin("A", "a.txt")
         clock += BackupSaver.PICK_TIMEOUT_MS
+        sizes["doc1"] = 0L
         s.onPicked("doc1")
         assertEquals(emptyMap<String, ByteArray>(), written)
         assertEquals(listOf("doc1"), discarded)
-        assertEquals("""{"phase":"failed","error":"The file picker didn't answer."}""", s.stateJson())
+        assertEquals(lost, s.stateJson())
+    }
+
+    @Test fun aLateAnswerNeverDeletesAFileThatMayBeAnEarlierBackup() {
+        val s = saver()
+        s.begin("A", "a.txt")
+        clock += BackupSaver.PICK_TIMEOUT_MS
+        sizes["old-backup"] = 412L
+        s.onPicked("old-backup")
+        s.onPicked("unknown-size")
+        assertEquals(emptyList<String>(), discarded)
+        assertEquals(lost, s.stateJson())
+    }
+
+    @Test fun aLateAnswerDoesNotLeaveAnEarlierSaveLookingLikeThisOne() {
+        val s = saver()
+        s.begin("A", "a.txt")
+        s.onPicked("doc1")
+        assertEquals("""{"phase":"saved","error":null}""", s.stateJson())
+        s.onPicked("doc2")
+        assertEquals(lost, s.stateJson())
+        assertEquals(emptyList<String>(), discarded)
+    }
+
+    @Test fun aFailedWriteLeavesAFileWithAnythingInIt() {
+        val s = saver(failWrite = true)
+        s.begin("BACKUP", "x.txt")
+        s.onPicked("doc1")
+        assertEquals(emptyList<String>(), discarded)
+        sizes["doc2"] = 0L
+        s.begin("BACKUP", "x.txt")
+        s.onPicked("doc2")
+        assertEquals(listOf("doc2"), discarded)
     }
 
     @Test fun savedOnlyOnceTheBytesAreWritten() {
@@ -73,10 +111,11 @@ class BackupSaverTest {
         assertEquals("started", s.begin("B", "b.txt"))
     }
 
-    @Test fun anAnswerNobodyAskedForIsIgnored() {
+    @Test fun anAnswerNobodyAskedForSavesNothingAndSaysSo() {
         val s = saver()
+        sizes["doc1"] = 0L
         s.onPicked("doc1")
-        assertEquals("""{"phase":"idle","error":null}""", s.stateJson())
+        assertEquals(lost, s.stateJson())
         assertEquals(emptyMap<String, ByteArray>(), written)
         assertEquals(listOf("doc1"), discarded)
     }

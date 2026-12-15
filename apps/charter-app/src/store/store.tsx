@@ -46,6 +46,8 @@ import type { FreeGroupRecord } from "../domain/namedTimes";
 import { timeLabelFor } from "../domain/times";
 import { resolveChildTz } from "../domain/childTz";
 import { composeDeviceHold } from "../domain/appHolds";
+import { removeAnywayPlan } from "../domain/removeAnyway";
+import { lifelineSendable } from "../domain/emergencyCall";
 import { raceRefresh, REFRESH_OFFLINE_NOTICE } from "../domain/refreshDeadline";
 import { appOpenRequestToCard, timeExtendRequestToCard } from "../domain/requestCards";
 import { askedApp, askedAppText, wardLabelNote } from "../domain/askedApp";
@@ -363,6 +365,7 @@ type Action =
   | { type: "REMOVE_DEVICE"; childId: string; deviceId: string }
   | { type: "SET_DEVICE_LAST_SEEN"; machine: string; lastSeenAt: number }
   | { type: "SET_DEVICE_RELEASE_PENDING"; childId: string; deviceId: string; pending: Device["releasePending"] }
+  | { type: "MARK_LIFELINE_STATED"; childId: string; devicePubkeys: string[] }
   | { type: "SET_DEVICE_DEBUGGING"; childId: string; deviceId: string; debugging: DeviceDebugging }
   | { type: "SET_DEVICE_SCREEN_LOCK_RESET"; childId: string; deviceId: string; reset: DeviceScreenLockReset }
   | { type: "SET_POLICY"; childId: string; policy: Policy }
@@ -485,6 +488,11 @@ export function reducer(state: CharterState, action: Action): CharterState {
                   action.pairing === "paired" && devicePubkey === d.devicePubkey
                     ? d.screenLockReset
                     : undefined,
+                // A lifeline sent to the old key says nothing of the new one.
+                lifelineStated:
+                  action.pairing === "paired" && devicePubkey === d.devicePubkey
+                    ? d.lifelineStated
+                    : undefined,
               };
             })
             : c,
@@ -536,6 +544,20 @@ export function reducer(state: CharterState, action: Action): CharterState {
     }
     // Keyed by machine pubkey (the STATUS feed's identity), not deviceId — a
     // heartbeat arrives attributed only to the emitting device's key.
+    case "MARK_LIFELINE_STATED":
+      return {
+        ...state,
+        children: state.children.map((c) =>
+          c.id === action.childId
+            ? {
+                ...c,
+                devices: c.devices.map((d) =>
+                  d.devicePubkey && action.devicePubkeys.includes(d.devicePubkey) ? { ...d, lifelineStated: true } : d,
+                ),
+              }
+            : c,
+        ),
+      };
     case "SET_DEVICE_RELEASE_PENDING":
       return {
         ...state,
@@ -1640,6 +1662,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
       const device = targets[0];
       const pending = device.releasePending!;
+      const plan = removeAnywayPlan(child, deviceId);
       if (pending.action === "unpair") {
         dispatchNow({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
         dispatchNow({ type: "SET_DEVICE_PAIRING", childId, deviceId, pairing: "unpaired", devicePubkey: null });
@@ -1648,13 +1671,10 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
       dispatchNow({ type: "REMOVE_DEVICE", childId, deviceId });
       addActivity(childId, "rule-changed", `You removed ${device.label} without releasing it. ${note}`);
-      // The child's own removal was waiting only on devices like this one.
-      if (pending.action === "remove-child") {
-        const left = stateRef.current.children.find((c) => c.id === childId);
-        if (left && !left.devices.some((d) => d.releasePending?.action === "remove-child")) {
-          dispatchNow({ type: "REMOVE_CHILD", childId });
-        }
-      }
+      // The child goes only when no other device with a key is left: one
+      // paired since, or with a different release waiting, keeps them.
+      if (plan.childGoes) dispatchNow({ type: "REMOVE_CHILD", childId });
+      else if (plan.staysNote) addActivity(childId, "rule-changed", plan.staysNote);
     },
     [addActivity, dispatchNow],
   );
@@ -2820,6 +2840,9 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         }
         const failed = results.filter((r): r is { error: unknown } => "error" in r);
         if (failed.length === 0) {
+          if (policies.some((p) => lifelineSendable(p.lifeline))) {
+            dispatchNow({ type: "MARK_LIFELINE_STATED", childId, devicePubkeys: [machine] });
+          }
           const message = `Their rules went to ${to}`;
           addActivity(childId, "rule-changed", message);
           return { outcome: "sent", message };
@@ -2835,7 +2858,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         addActivity(childId, "rule-changed", message);
         return { outcome: queued ? "queued" : "not-sent", message };
       }),
-    [resolveChild, addActivity, queuedDelivery, inChildQueue],
+    [resolveChild, addActivity, queuedDelivery, inChildQueue, dispatchNow],
   );
 
   // Close the pairing loop: a just-paired device has never been a target of
@@ -2980,6 +3003,12 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           );
         }
         dispatchNow({ type: "PATCH_POLICY", childId, policyId: scopeId, scope, patch });
+        // Every device it went to now holds a lifeline that states the
+        // emergency call button. A partly sent save marks none.
+        if (delivery.outcome === "sent" && lifelineSendable(next.lifeline)) {
+          const keys = (resolveChild(childId)?.devices ?? []).map((d) => d.pubkey);
+          dispatchNow({ type: "MARK_LIFELINE_STATED", childId, devicePubkeys: keys });
+        }
         const onlyApps =
           next.apps && !next.schedule && !next.budget && !next.web && !next.learning;
         const onlyWeb =
@@ -3016,7 +3045,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         );
         return delivery;
       }),
-    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow],
+    [signClauseIfConnected, addActivity, inChildQueue, dispatchNow, resolveChild],
   );
 
   // Block / un-block an app or game (revoke its launch on the device). A
