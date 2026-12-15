@@ -734,8 +734,34 @@ mod real {
         fn path(&self) -> PathBuf {
             self.base.join("consumed.json")
         }
+        /// The consumed ids. A file that will not parse is set aside as
+        /// `consumed.json.corrupt-<secs>` and the store starts empty: left in
+        /// place it refused every later approval, for good. Starting empty
+        /// costs little, since a grant must also match a Pending record and
+        /// its nonce, and a consumed one's record has already moved on. An
+        /// unreadable file (EIO, permissions) is still an error.
         fn load(&self) -> SysResult<BTreeMap<String, u64>> {
-            Ok(read_json(&self.path())?.unwrap_or_default())
+            let path = self.path();
+            let Some(text) = read_opt(&path)? else {
+                return Ok(BTreeMap::new());
+            };
+            match serde_json::from_str(&text) {
+                Ok(map) => Ok(map),
+                Err(e) => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let aside = self.base.join(format!("consumed.json.corrupt-{secs}"));
+                    fs::rename(&path, &aside).map_err(|e| io_err("set aside consumed ids", e))?;
+                    eprintln!(
+                        "charter: consumed-id store would not parse ({e}); set aside as {} and \
+                         started empty",
+                        aside.display()
+                    );
+                    Ok(BTreeMap::new())
+                }
+            }
         }
     }
     impl ConsumedIdStore for RealConsumedIdStore {
@@ -1378,6 +1404,26 @@ mod real {
         }
         fn rid(b: u8) -> ReqId {
             ReqId::from_bytes([b; 32])
+        }
+
+        #[test]
+        fn a_corrupt_consumed_file_is_set_aside_and_approvals_resume() {
+            let base = tmp("consumed-corrupt");
+            fs::create_dir_all(&base).unwrap();
+            fs::write(base.join("consumed.json"), b"{\"ab\": 12").unwrap();
+            let s = RealConsumedIdStore::with_base(&base);
+            assert!(s.check_and_consume(&rid(1), 9999).unwrap());
+            assert!(!s.check_and_consume(&rid(1), 9999).unwrap());
+            let aside = fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("consumed.json.corrupt-")
+                })
+                .count();
+            assert_eq!(aside, 1, "the damaged file is kept for inspection");
         }
 
         #[test]

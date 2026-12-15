@@ -16,7 +16,7 @@ use charter_proto::{
 };
 use charter_sys::error::SysResult;
 use charter_sys::persistence::{
-    ChildClauseStore, ClauseStore, PairingStore, PendingStore, ReplayFloor,
+    ChildClauseStore, ClauseStore, ConsumedIdStore, PairingStore, PendingStore, ReplayFloor,
 };
 use charter_sys::{Clock, SystemLayer};
 use charter_transport::{Entropy, ReceivedClause, ReceivedGrant};
@@ -1430,6 +1430,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             self.expire_stale_pending();
         }
         let now = self.now();
+        // Consumed ids are kept only until their grant's `exp`; without this
+        // the file grew for ever and was rewritten in full on every grant.
+        if let Err(e) = self.sys.consumed_ids().purge_expired(now) {
+            eprintln!("charter: could not purge expired consumed ids ({e})");
+        }
         let cursor = {
             let st = self.state.lock().expect("state lock");
             charter_transport::nip59::poll_since(now, st.last_ok_poll)

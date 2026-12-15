@@ -98,3 +98,36 @@ async fn a_clause_from_an_earlier_pairing_is_refused() {
     b.transport().deliver_clause(recent, guardian.pubkey());
     assert_eq!(b.poll_once().await.clauses_accepted, 1);
 }
+
+#[tokio::test]
+async fn a_poll_purges_expired_consumed_ids() {
+    use charter_primitives::ReqId;
+    use charter_sys::persistence::ConsumedIdStore;
+    let guardian = TestGuardian::new();
+    let b = broker(&guardian);
+    let old = ReqId::from_bytes([1; 32]);
+    let live = ReqId::from_bytes([2; 32]);
+    assert!(b
+        .sys()
+        .consumed_ids()
+        .check_and_consume(&old, NOW - 1)
+        .unwrap());
+    assert!(b
+        .sys()
+        .consumed_ids()
+        .check_and_consume(&live, NOW + 60)
+        .unwrap());
+    b.poll_once().await;
+    assert!(
+        b.sys()
+            .consumed_ids()
+            .check_and_consume(&old, NOW + 1)
+            .unwrap(),
+        "expired, so forgotten"
+    );
+    assert!(!b
+        .sys()
+        .consumed_ids()
+        .check_and_consume(&live, NOW + 60)
+        .unwrap());
+}
