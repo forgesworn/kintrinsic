@@ -172,6 +172,20 @@ describe("RequestCard", () => {
     expect(button("30 min")).toBeDefined();
   });
 
+  it("an app ask whose hold landed but answer did not offers only to send the answer again", async () => {
+    const until = Math.floor(Date.now() / 1000) + 1800;
+    const owed: ChildRequest = { ...APP_ASK, appOpenGranted: { untilUnix: until, window: "30m" } };
+    for (const compact of [true, false]) {
+      ctx.approveAppOpen.mockClear();
+      mount(<RequestCard request={owed} child={CHILD} compact={compact} />);
+      expect(container.textContent).toContain("They can open it now");
+      expect(container.textContent).not.toContain("Not now");
+      expect(container.textContent).not.toContain("Open for…");
+      await click(button("Send answer again"));
+      expect(ctx.approveAppOpen).toHaveBeenCalledWith("r2", until, "30m");
+    }
+  });
+
   it("only one decision is in flight across cards: the second ask's answers wait for the first", async () => {
     const other: ChildRequest = {
       ...APP_ASK,

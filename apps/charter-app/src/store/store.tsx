@@ -15,6 +15,7 @@ import type {
   Budget,
   Child,
   ChildRequest,
+  AppOpenGranted,
   Device,
   DeviceDebugging,
   DeviceScreenLockReset,
@@ -369,6 +370,7 @@ type Action =
   | { type: "ADD_REQUEST"; request: ChildRequest }
   | { type: "SET_REQUEST_STATUS"; id: string; status: ChildRequest["status"] }
   | { type: "SET_REQUEST_CHOSEN_MINUTES"; id: string; minutes: number }
+  | { type: "SET_REQUEST_APP_OPEN_GRANTED"; id: string; granted: AppOpenGranted }
   | { type: "ADD_ACTIVITY"; event: ActivityEvent }
   | { type: "RECORD_LOCAL_WRAP"; record: LocalWrapRecord }
   | { type: "APPLY_LOCAL_DELIVERY"; states: Parameters<typeof applyStates>[1] }
@@ -611,6 +613,13 @@ export function reducer(state: CharterState, action: Action): CharterState {
         ...state,
         requests: state.requests.map((r) =>
           r.id === action.id ? { ...r, chosenMinutes: action.minutes } : r,
+        ),
+      };
+    case "SET_REQUEST_APP_OPEN_GRANTED":
+      return {
+        ...state,
+        requests: state.requests.map((r) =>
+          r.id === action.id ? { ...r, appOpenGranted: action.granted } : r,
         ),
       };
     case "ADD_ACTIVITY":
@@ -3253,6 +3262,11 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       const req = stateRef.current.requests.find((r) => r.id === id);
       if (!req) return;
       if (req.status === "approved" || req.status === "denied") return; // see approveRequest
+      // The hold already opened the app: "not now" would be untrue, and would
+      // not close it. Only the answer is left to send.
+      if (req.appOpenGranted) {
+        throw new Error("They can already open it, so this can't be a no now. Send your answer again instead.");
+      }
       // A deny still travels as a signed GRANT (decision "deny", 0 minutes) —
       // the device tells the child "not now" instead of leaving them hanging.
       // For app.open this is the WHOLE answer (no clause change at all — the
@@ -3350,8 +3364,13 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           `Can't find ${child?.name ?? "their"} app rules yet — open their Limits once, then try again.`,
         );
       }
+      // An earlier attempt already landed the hold: retry only the answer,
+      // for the window that hold carries, never a second hold.
+      const landed = req.appOpenGranted;
+      const holdUntil = landed?.untilUnix ?? untilUnix;
+      const holdWindow = landed?.window ?? window;
       const nowUnix = Math.floor(Date.now() / 1000);
-      const minutesGranted = Math.max(0, Math.round((untilUnix - nowUnix) / 60));
+      const minutesGranted = Math.max(0, Math.round((holdUntil - nowUnix) / 60));
 
       // Composed when the save's turn comes, from the policy as it is then,
       // so a rule save still in flight is not undone by this hold.
@@ -3362,19 +3381,26 @@ export function CharterProvider({ children }: { children: ReactNode }) {
           req.deviceId,
           appId,
           "allowed",
-          untilUnix,
+          holdUntil,
           nowUnix,
         );
       // The ordering itself is the load-bearing part (N2) — run it through
       // the separately-tested orchestrator rather than reimplementing the
       // sequencing inline here.
-      let holdWraps: string[] = [];
+      let hold: AppOpenGranted | undefined = landed;
       let decisionWaiting: string[] = [];
       const result = await runApproveAppOpenFlow({
-        saveHold: async () => {
-          const delivery = await savePolicy(req.childId, devicePolicy.id, compose);
-          if (delivery.outcome === "sent" || delivery.outcome === "queued") holdWraps = delivery.wraps ?? [];
-          return delivery;
+        holdLanded: !!landed,
+        saveHold: () => savePolicy(req.childId, devicePolicy.id, compose),
+        recordHold: (delivery) => {
+          hold = {
+            untilUnix: holdUntil,
+            window: holdWindow,
+            wraps: delivery.wraps,
+            waiting: delivery.outcome === "queued" ? delivery.devices : undefined,
+            failed: delivery.outcome === "queued" ? delivery.failed : undefined,
+          };
+          dispatch({ type: "SET_REQUEST_APP_OPEN_GRANTED", id, granted: hold });
         },
         sendDecision: async () => {
           const sent = await signDecisionIfConnected(id, "approved", decisionContext(req, minutesGranted));
@@ -3383,21 +3409,27 @@ export function CharterProvider({ children }: { children: ReactNode }) {
         },
       });
       if (result.outcome === "refused") throw new Error(result.message);
-      // The clause landed (the app can open); only the courtesy echo's own
-      // confirm was declined. Nothing false to claim, nothing to refuse —
-      // just don't mark this ask "answered" when the loop didn't fully close.
+      // The hold landed (the app can open) and is recorded; only the answer
+      // is outstanding. The card offers to send just that again.
+      if (result.outcome === "answer-failed") {
+        throw new Error(
+          `They can open it now, but your answer to their ask didn't send (${result.message}). Send the answer again.`,
+        );
+      }
       if (result.outcome === "decision-cancelled") return;
+      const landedHold: AppOpenGranted | undefined = hold;
 
       // Tie the apps clause to this ask: "applied" is only claimed once the
       // grant AND this device's clause both are (see ./localDelivery).
+      const holdWraps = landedHold?.wraps ?? [];
       if (req.reqId && holdWraps.length > 0) {
         dispatch({ type: "LINK_LOCAL_WRAPS", wraps: holdWraps, reqId: req.reqId });
       }
       // Held clause and/or held grant: the approval stands, and the log says
       // who it is still waiting for.
-      const waitingDevices = [...new Set([...(result.holdQueued?.devices ?? []), ...decisionWaiting])];
+      const waitingDevices = [...new Set([...(landedHold?.waiting ?? []), ...decisionWaiting])];
       // A hold that did not get to some device says so, as a plain warning.
-      const holdFailed = result.holdQueued?.failed ?? [];
+      const holdFailed = landedHold?.failed ?? [];
       const waiting =
         (waitingDevices.length > 0 ? waitingAnswerNote(waitingDevices) : "") +
         (holdFailed.length > 0 ? ` — ${holdFailed.join(" ")}` : "");
@@ -3408,7 +3440,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       addActivity(
         req.childId,
         "enacted",
-        `You let them open ${app ? askedAppText(app) : "that app"} ${APP_OPEN_WINDOW_PHRASE[window]}${app ? wardLabelNote(app) : ""}${waiting}`,
+        `You let them open ${app ? askedAppText(app) : "that app"} ${APP_OPEN_WINDOW_PHRASE[holdWindow]}${app ? wardLabelNote(app) : ""}${waiting}`,
       );
     },
     [savePolicy, signDecisionIfConnected, decisionContext, addActivity, askedAppFor],

@@ -493,6 +493,18 @@ export type Requester = "device" | "persona";
  *  `wire/grant.ts`'s `buildAppOpenGrant` and `domain/appHolds.ts`. */
 export type RequestKind = "time.extend" | "install.app" | "run.program" | "app.open";
 
+/** An app-open hold that landed while its answer has not yet been sent. */
+export interface AppOpenGranted {
+  untilUnix: number;
+  window: "30m" | "1h" | "restOfDay";
+  /** The hold's wraps, tied to the ask once the answer goes too. */
+  wraps?: string[];
+  /** Devices the carrier is still holding the hold for. */
+  waiting?: string[];
+  /** Devices the hold could not reach, as the delivery reported them. */
+  failed?: string[];
+}
+
 export interface ChildRequest {
   id: string;
   childId: string;
@@ -517,6 +529,13 @@ export interface ChildRequest {
    * still defaulting to `minutesRequested`.
    */
   chosenMinutes?: number;
+  /**
+   * app.open only: the hold that opens the app was signed and sent (or held
+   * for the home network), but the answer to the ask was not. Recorded apart
+   * from `status` so a retry sends only the answer, the same window again,
+   * never a second hold.
+   */
+  appOpenGranted?: AppOpenGranted;
   limitHit?: "schedule" | "budget" | "bucket";
   /** Present only when `limitHit === 'bucket'` — the specific named-times
    *  group asked about. Echoed verbatim into the grant. */

@@ -206,6 +206,8 @@ export function RequestCard({
   const isExtend = req.kind === "time.extend";
   const isArtifact = req.kind === "install.app" || req.kind === "run.program";
   const isAppOpen = req.kind === "app.open";
+  // The hold that opens the app already landed; only the answer is owed.
+  const answerOwed = isAppOpen ? req.appOpenGranted : undefined;
   // Persisted on the REQUEST record (M-1, hardware round 2026-08-03), not
   // component state — a `useState` here reset to the FULL requested amount on
   // remount, which is exactly what happens on a failed send (C-1's error path:
@@ -331,6 +333,21 @@ export function RequestCard({
     void run({ action: "approve", window }, () => approveAppOpen(req.id, untilUnix, window));
   };
 
+  // Retries only the answer: the store reuses the landed hold's window.
+  const onSendAnswer = () => {
+    if (!answerOwed) return;
+    void run({ action: "approve", window: answerOwed.window }, () =>
+      approveAppOpen(req.id, answerOwed.untilUnix, answerOwed.window),
+    );
+  };
+
+  /** The hold landed and the answer did not: say so, and offer just that. */
+  const answerOwedNote = (
+    <p className="card-sub" style={{ margin: "8px 0 0" }}>
+      They can open it now. Your answer to their ask hasn&apos;t been sent yet.
+    </p>
+  );
+
   const onDeny = () => run({ action: "deny" }, () => denyRequest(req.id));
 
   // Local-only: signs nothing, tells the ward nothing (see store.tsx's
@@ -429,6 +446,7 @@ export function RequestCard({
             {decideError}
           </p>
         )}
+        {answerOwed && !expired && answerOwedNote}
         {stopped && !expired && (
           <div style={{ marginTop: 8 }}>
             <StoppedNotice name={child.name} onAllowBack={allowBack} />
@@ -446,6 +464,10 @@ export function RequestCard({
                 Dismiss
               </Button>
             </>
+          ) : answerOwed ? (
+            <Button className="lever-primary" disabled={isBusy} onClick={onSendAnswer}>
+              {approving ? "Sending…" : "Send answer again"}
+            </Button>
           ) : (
             <>
               {isAppOpen ? (
@@ -643,7 +665,8 @@ export function RequestCard({
       {/* app.open: one-tap windows stand in for the usual Approve button —
           granting IS picking how long, there is no separate "approve, then
           decide" step. */}
-      {isAppOpen && (
+      {answerOwed && answerOwedNote}
+      {isAppOpen && !answerOwed && (
         <div style={{ marginTop: 16 }}>
           <div className="field-label" id={`open-label-${req.id}`}>
             Open for…
@@ -685,6 +708,11 @@ export function RequestCard({
       )}
 
       <div style={{ display: "flex", gap: 12, marginTop: 18 }}>
+        {answerOwed && (
+          <Button variant="primary" block className="lever-primary" disabled={isBusy || expired} onClick={onSendAnswer}>
+            {approving ? "Sending…" : "Send answer again"}
+          </Button>
+        )}
         {!isAppOpen && !unknownType && (
           <Button
             variant="primary"
@@ -696,15 +724,17 @@ export function RequestCard({
             {approveLabel}
           </Button>
         )}
-        <Button
-          variant="secondary"
-          block
-          className="lever-primary"
-          disabled={isBusy || expired}
-          onClick={() => void onDeny()}
-        >
-          {denying ? "Saving…" : "Not now"}
-        </Button>
+        {!answerOwed && (
+          <Button
+            variant="secondary"
+            block
+            className="lever-primary"
+            disabled={isBusy || expired}
+            onClick={() => void onDeny()}
+          >
+            {denying ? "Saving…" : "Not now"}
+          </Button>
+        )}
       </div>
 
       {isExtend && askedFor > 0 && !expired && (
