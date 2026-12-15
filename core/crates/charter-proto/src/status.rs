@@ -97,6 +97,12 @@ pub struct StatusPayload {
     /// additive under the open STATUS field-set decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_minutes_today: Option<String>,
+    /// THIS device's chargeable minutes today (learning excluded), in the
+    /// same encoding: the pooled budget's union input, which the guardian
+    /// unions into USAGE_SYNC `elsewhereChargeableMinutesToday`. Absent when
+    /// none, or on a device that predates it. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chargeable_minutes_today: Option<String>,
     /// The limits actually in force on this device, so the guardian's app can
     /// SHOW them rather than a blank.
     ///
@@ -546,6 +552,7 @@ mod tests {
             update_health: None,
             install_window: None,
             active_minutes_today: None,
+            chargeable_minutes_today: None,
             groups: None,
             unrecognised_today_secs: None,
             out_of_hours_today_secs: None,
@@ -855,6 +862,17 @@ mod tests {
             back.active_minutes_today.as_deref().map(str::len),
             Some(240)
         );
+    }
+
+    #[test]
+    fn chargeable_minutes_today_serializes_camel_case_and_omits_when_none() {
+        let mut s = sample();
+        assert!(!s.to_json().contains("chargeableMinutesToday"));
+        s.chargeable_minutes_today = Some("A".repeat(240));
+        let json = s.to_json();
+        assert!(json.contains("\"chargeableMinutesToday\""), "got {json}");
+        let back: StatusPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.chargeable_minutes_today, s.chargeable_minutes_today);
     }
 
     #[test]

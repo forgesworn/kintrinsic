@@ -2653,7 +2653,8 @@ diagnostic of a refused reset names the rule it broke, never its content.
 > (`charter-verify::verify_usage_sync` — same signed-inner-event gift-wrap as a
 > CLAUSE, monotonic by `ts`), cache it per subject, and enforce the **pooled**
 > budget (`cap − |own ∪ elsewhere|` under the union rule, scalar fallback).
-> Both wardens also emit `activeMinutesToday` in STATUS. **No new trust root.**
+> Both wardens also emit `activeMinutesToday` in STATUS (and, from the
+> chargeable-minutes extension below, `chargeableMinutesToday`). **No new trust root.**
 > The guardian-side aggregator/publisher is ALSO live (B3b, same day):
 > MyCharter builds each device its elsewhere view from the STATUS feed and
 > publishes guardian-signed USAGE_SYNC wraps, change-gated with per-subject
@@ -2711,6 +2712,12 @@ interface UsageSyncPayload {
    * (bit i = minute i of dayKey local time was active on ≥1 other device).
    */
   elsewhereMinutesToday?: string;
+  /**
+   * CHARGEABLE-MINUTES EXTENSION (additive, optional): the union of all
+   * OTHER devices' chargeable minutes today (their STATUS
+   * `chargeableMinutesToday`), same encoding. Learning minutes are not in it.
+   */
+  elsewhereChargeableMinutesToday?: string;
 }
 ```
 
@@ -2729,6 +2736,21 @@ bitmap is absent — degrading to the scalar model, never failing). Bitmaps are
 per-`dayKey` in the device's local tz, same as `usedTodaySecs`; the weekly
 figure sums the daily unions. Freshness/monotonicity/offline rules are
 unchanged — a stale or missing elsewhere-bitmap only *under*-counts the pool.
+
+**Chargeable minutes (additive).** `activeMinutesToday` marks every active
+minute, learning included, because learning is still screen time in the
+guardian's picture. Learning is time-free for the budget, though, so the pool
+must not union it: a minute of learning on the laptop would otherwise spend
+the phone's allowance. So each device's STATUS also carries
+`chargeableMinutesToday` (the minutes that drained its own budget: learning
+excluded), the guardian unions the other devices' into USAGE_SYNC
+`elsewhereChargeableMinutesToday`, and the device computes
+`pooledUsed = |ownChargeable ∪ elsewhereChargeable|` (floored at its own
+`usedTodaySecs`). `activeMinutesToday` / `elsewhereMinutesToday` stay for
+reporting and are never unioned for enforcement. The guardian sends
+`elsewhereChargeableMinutesToday` only when every other device with
+`usedTodaySecs > 0` reported `chargeableMinutesToday`; a view without it (an
+older guardian, or an older device in the pool) takes the scalar fallback.
 
 **Device enforcement extension (pure, additive layer).** Budget enforcement moves
 from

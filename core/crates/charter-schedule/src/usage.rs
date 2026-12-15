@@ -90,6 +90,13 @@ pub struct UsageLedger {
     /// "off screen". `#[serde(default)]` so pre-B3 snapshots restore empty.
     #[serde(default)]
     minutes_today: MinuteSet,
+    /// Day-keyed journal of the minutes that drained the budget (`Screen`
+    /// only). The pooled budget unions these, never `minutes_today`, so
+    /// learning on one device does not spend the day on another. Empty in a
+    /// snapshot from before it existed, which the pool reads as "no bitmap"
+    /// and answers with scalars. `#[serde(default)]` for those snapshots.
+    #[serde(default)]
+    chargeable_minutes_today: MinuteSet,
     /// Day-keyed meters for the guardian's named app buckets ("Play"), keyed by
     /// `AppBucket.id`. Separate from `learning_today_secs` because the two are
     /// opposites: learning time is FREE (never drains the day), whereas a
@@ -150,6 +157,8 @@ struct DayCounters {
     #[serde(default)]
     minutes_today: MinuteSet,
     #[serde(default)]
+    chargeable_minutes_today: MinuteSet,
+    #[serde(default)]
     bucket_today_secs: BTreeMap<String, u64>,
 }
 
@@ -188,6 +197,9 @@ impl DayCounters {
             .out_of_hours_today_secs
             .saturating_add(other.out_of_hours_today_secs);
         self.minutes_today = self.minutes_today.union(&other.minutes_today);
+        self.chargeable_minutes_today = self
+            .chargeable_minutes_today
+            .union(&other.chargeable_minutes_today);
         add_buckets(&mut self.bucket_today_secs, &other.bucket_today_secs);
     }
 }
@@ -325,6 +337,7 @@ impl UsageLedger {
             out_of_hours_week_secs: 0,
             out_of_hours_nights_week: 0,
             minutes_today: MinuteSet::default(),
+            chargeable_minutes_today: MinuteSet::default(),
             bucket_today_secs: BTreeMap::new(),
             bucket_week_secs: BTreeMap::new(),
             clock_trusted: false,
@@ -438,6 +451,7 @@ impl UsageLedger {
                 unrecognised_today_secs: std::mem::take(&mut self.unrecognised_today_secs),
                 out_of_hours_today_secs: std::mem::take(&mut self.out_of_hours_today_secs),
                 minutes_today: std::mem::take(&mut self.minutes_today),
+                chargeable_minutes_today: std::mem::take(&mut self.chargeable_minutes_today),
                 bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
             };
             if !self.clock_trusted {
@@ -456,6 +470,7 @@ impl UsageLedger {
                     unrecognised_today_secs: self.unrecognised_today_secs,
                     out_of_hours_today_secs: self.out_of_hours_today_secs,
                     minutes_today: std::mem::take(&mut self.minutes_today),
+                    chargeable_minutes_today: std::mem::take(&mut self.chargeable_minutes_today),
                     bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
                 };
                 cur.absorb(r);
@@ -464,6 +479,7 @@ impl UsageLedger {
                 self.unrecognised_today_secs = cur.unrecognised_today_secs;
                 self.out_of_hours_today_secs = cur.out_of_hours_today_secs;
                 self.minutes_today = cur.minutes_today;
+                self.chargeable_minutes_today = cur.chargeable_minutes_today;
                 self.bucket_today_secs = cur.bucket_today_secs;
             }
         } else if self.drop_back(days_ahead(&self.day_key, &dk), 1) {
@@ -553,6 +569,10 @@ impl UsageLedger {
         // Either bucket is time at the glass: journal the minutes.
         self.minutes_today
             .mark_span(self.tz(), now_unix, elapsed_secs);
+        if bucket == Bucket::Screen {
+            self.chargeable_minutes_today
+                .mark_span(self.tz(), now_unix, elapsed_secs);
+        }
     }
 
     /// Credit `elapsed_secs` to the unrecognised-time counter (spec §2.3):
@@ -720,6 +740,16 @@ impl UsageLedger {
             MinuteSet::default()
         } else {
             self.minutes_today.clone()
+        }
+    }
+
+    /// Today's journal of the minutes that drained the budget: the pooled
+    /// budget's unit (empty once the local day has changed).
+    pub fn chargeable_minutes_today(&self, now_unix: i64) -> MinuteSet {
+        if self.day_has_rolled(now_unix) {
+            MinuteSet::default()
+        } else {
+            self.chargeable_minutes_today.clone()
         }
     }
 

@@ -77,6 +77,8 @@ pub fn build_status(
         install_window: None,
         // Stamped by the loop from the ledger's minute journal (B3).
         active_minutes_today: None,
+        // Stamped by the loop from the ledger's chargeable-minute journal.
+        chargeable_minutes_today: None,
         // Stamped by the loop from the bucket meters when a `buckets` clause
         // is in force (same pattern as pair_token/apps).
         groups: None,
