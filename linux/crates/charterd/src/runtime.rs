@@ -850,12 +850,93 @@ fn save_child_usage(
 /// much of them is spent — with the same durability and mode as the usage
 /// one. A failure here means a reboot loses today's grants, which is
 /// fail-closed for the ward, so it is reported and never fatal.
-fn save_child_extension(uid: u32, extension: &str) {
-    if let Err(e) = atomic_write(&child_extension_path(uid), extension.as_bytes(), 0o600) {
-        eprintln!(
-            "charterd: could not persist the extension ledger for uid {uid} ({e}) — \
-             a restart would lose any time given today"
-        );
+fn save_child_extension(uid: u32, extension: &str) -> bool {
+    match atomic_write(&child_extension_path(uid), extension.as_bytes(), 0o600) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "charterd: could not persist the extension ledger for uid {uid} ({e}) — \
+                 a restart would lose any time given today"
+            );
+            false
+        }
+    }
+}
+
+/// Step 1c for one ward: apply every live gift filed for `subject` (see
+/// `charter_spine::gifts::live_gifts`) to its extension ledger, returning
+/// the ids applied, for retirement once that ledger is saved. The ledger's
+/// id keeps a gift re-read on a later tick to one application.
+fn apply_live_gifts<S: SystemLayer>(
+    sys: &S,
+    multi: &mut MultiChildEnforcer,
+    uid: u32,
+    subject: &str,
+    now: i64,
+    buckets: Option<&charter_schedule::GrantBuckets>,
+    times: Option<&charter_spine::times::GrantTimes>,
+) -> Vec<String> {
+    let mut applied = Vec::new();
+    for body in charter_spine::gifts::live_gifts(sys.child_clauses(), subject, now as u64) {
+        let Some(minutes) = body.minutes_now(now as u64) else {
+            continue;
+        };
+        // A named-times gift tops up that bucket's own pool; a plain gift
+        // (no groupId — every gift before named-times, and any gift a
+        // guardian still addresses to the whole device) lands exactly as
+        // before. Named-times gifts never touch stand-down: a stand-down
+        // is checked separately by the enforcer core and a bucket pool
+        // has no bearing on it. A groupId naming a bucket that no longer
+        // exists (deleted, or the buckets clause never arrived) must NOT
+        // vanish silently — that is exactly "Mum gave me time and
+        // nothing happened" — so it falls back to the whole-device pool,
+        // generously, exactly like a groupId-less gift.
+        let reqid = format!("gift:{}", body.id);
+        let lock_reason = multi.remaining(uid, now).and_then(|r| r.reason);
+        match gift_route(&body, lock_reason, buckets) {
+            GiftRoute::Bucket(group_id) => {
+                multi.apply_bucket_extension(uid, now, &reqid, minutes, &group_id);
+            }
+            // §Times: minutes of a NAMED time land in that time's own pool
+            // and run as that time. An id the device's `times` clause does
+            // not define enacts no extra time (banked for a clause that
+            // lands later today, never run as Free) — logged once, on the
+            // application, not on every re-read of the clause.
+            GiftRoute::Time(time_id) => {
+                let newly = multi.apply_time_extension(uid, now, &reqid, minutes, &time_id);
+                if newly && !crate::times_routing::is_known(times, &time_id) {
+                    eprintln!(
+                        "charterd: gift {} for uid {uid} names time {time_id:?}, which this \
+                         device's times clause does not define — no extra time until it does",
+                        body.id
+                    );
+                }
+            }
+            GiftRoute::Dimension(dim) => {
+                if body.group_id.is_some() {
+                    eprintln!(
+                        "charterd: gift {} named unknown group {:?} for uid {uid} — \
+                         routing to the whole-device pool instead",
+                        body.id, body.group_id
+                    );
+                }
+                multi.apply_extension(uid, now, &reqid, minutes, dim);
+            }
+        }
+        applied.push(body.id.clone());
+    }
+    applied
+}
+
+/// Retire the gifts applied this tick to a ward whose extension ledger has
+/// just been saved: from now on that ledger holds them, so the pending gift
+/// record need not. A gift whose retirement fails stays live and is applied
+/// again (the ledger's id makes that a no-op) and retired on a later save.
+fn retire_applied_gifts<S: SystemLayer>(sys: &S, applied: Option<Vec<(String, String)>>, now: u64) {
+    for (subject, id) in applied.unwrap_or_default() {
+        if let Err(e) = charter_spine::gifts::retire_gift(sys.child_clauses(), &subject, &id, now) {
+            eprintln!("charterd: could not retire applied gift {id} ({e}); it is retried");
+        }
     }
 }
 
@@ -3118,67 +3199,31 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         // 1c) Minutes the guardian GAVE, with no ask outstanding — the same
         //     ledger a granted ask lands in, so nothing downstream needs a new
         //     case. Every configured child, not just the brokered one: a gift
-        //     is addressed to a child, not to whoever last asked. The clause is
-        //     re-read every tick and the ledger's id keeps it to one application.
+        //     is addressed to a child, not to whoever last asked. Every live
+        //     gift filed for the child is applied, not just the slot's (two in
+        //     one poll would otherwise lose the first); each is re-read every
+        //     tick until it is retired, the ledger's id keeping it to one
+        //     application, and retired only once that ledger is saved (4).
+        let mut applied_gifts: std::collections::BTreeMap<u32, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
         for (user, cfg) in configs.iter() {
             let (Some(subject), Some(uid)) = (cfg.subject.as_deref(), uid_for_user(&passwd, user))
             else {
                 continue;
             };
-            let Ok(Some(json)) = sys
-                .child_clauses()
-                .get_child_clause(subject, ClauseKind::Gift.store_key())
-            else {
-                continue;
-            };
-            let Ok(body) = serde_json::from_str::<charter_proto::GiftBody>(&json) else {
-                continue;
-            };
-            let Some(minutes) = body.minutes_now(now as u64) else {
-                continue;
-            };
-            // A named-times gift tops up that bucket's own pool; a plain gift
-            // (no groupId — every gift before named-times, and any gift a
-            // guardian still addresses to the whole device) lands exactly as
-            // before. Named-times gifts never touch stand-down: a stand-down
-            // is checked separately by the enforcer core and a bucket pool
-            // has no bearing on it. A groupId naming a bucket that no longer
-            // exists (deleted, or the buckets clause never arrived) must NOT
-            // vanish silently — that is exactly "Mum gave me time and
-            // nothing happened" — so it falls back to the whole-device pool,
-            // generously, exactly like a groupId-less gift.
-            let reqid = format!("gift:{}", body.id);
-            let lock_reason = multi.remaining(uid, now).and_then(|r| r.reason);
-            match gift_route(&body, lock_reason, buckets_by_uid.get(&uid)) {
-                GiftRoute::Bucket(group_id) => {
-                    multi.apply_bucket_extension(uid, now, &reqid, minutes, &group_id);
-                }
-                // §Times: minutes of a NAMED time land in that time's own pool
-                // and run as that time. An id the device's `times` clause does
-                // not define enacts no extra time (banked for a clause that
-                // lands later today, never run as Free) — logged once, on the
-                // application, not on every re-read of the clause.
-                GiftRoute::Time(time_id) => {
-                    let newly = multi.apply_time_extension(uid, now, &reqid, minutes, &time_id);
-                    if newly && !crate::times_routing::is_known(times_by_uid.get(&uid), &time_id) {
-                        eprintln!(
-                            "charterd: gift {} for uid {uid} names time {time_id:?}, which this \
-                             device's times clause does not define — no extra time until it does",
-                            body.id
-                        );
-                    }
-                }
-                GiftRoute::Dimension(dim) => {
-                    if body.group_id.is_some() {
-                        eprintln!(
-                            "charterd: gift {} named unknown group {:?} for uid {uid} — \
-                             routing to the whole-device pool instead",
-                            body.id, body.group_id
-                        );
-                    }
-                    multi.apply_extension(uid, now, &reqid, minutes, dim);
-                }
-            }
+            let ids = apply_live_gifts(
+                &sys,
+                &mut multi,
+                uid,
+                subject,
+                now,
+                buckets_by_uid.get(&uid),
+                times_by_uid.get(&uid),
+            );
+            applied_gifts
+                .entry(uid)
+                .or_default()
+                .extend(ids.into_iter().map(|id| (subject.to_string(), id)));
         }
 
         // 1d) Minutes given or TAKEN BACK at this computer, by an admin who
@@ -4084,7 +4129,9 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
             for (uid, usage, ext) in multi.snapshots() {
                 save_child_usage(&mut usage_saves, uid, &usage, mono_secs);
                 multi.set_usage_unsaved(uid, usage_saves.is_unsaved(uid));
-                save_child_extension(uid, &ext);
+                if save_child_extension(uid, &ext) {
+                    retire_applied_gifts(&sys, applied_gifts.remove(&uid), now as u64);
+                }
             }
         }
 
@@ -4756,6 +4803,63 @@ mod tests {
             &mut undelivered
         ));
         assert!(undelivered.is_empty());
+    }
+
+    /// Two gifts filed in one poll both land in the ward's ledger, and each
+    /// stays live (re-applied as a no-op) until it is retired once that
+    /// ledger is saved.
+    #[test]
+    fn every_live_gift_is_applied_and_retired_only_when_asked() {
+        use charter_spine::child_policy::{EffectivePolicy, PolicySource};
+        use charter_spine::multi_child::MultiChildEnforcer;
+        use charter_sys::SystemLayer as _;
+        const UID: u32 = 1001;
+        const NOW: i64 = 1_782_691_200 + 20 * 3600;
+        let subject = "bb".repeat(32);
+        let sys = charter_sys::MockSystem::new(NOW as u64);
+        for (id, minutes) in [("a", 10), ("b", 20)] {
+            let gift = serde_json::json!({
+                "v": 1, "issuedAt": NOW - 60, "id": id, "minutes": minutes,
+                "expiresAt": NOW + 3600,
+            });
+            assert!(charter_spine::gifts::record_pending_gift(
+                sys.child_clauses(),
+                &subject,
+                &gift,
+                NOW as u64
+            )
+            .unwrap());
+        }
+        let schedule: charter_schedule::GrantSchedule = serde_json::from_str(
+            r#"{"v":1,"tz":"Etc/UTC","weekly":{"mon":[{"start":"16:00","end":"19:00"}]},"issuedAt":1}"#,
+        )
+        .unwrap();
+        let mut multi = MultiChildEnforcer::new();
+        multi.sync(
+            &[(
+                UID,
+                EffectivePolicy {
+                    schedule: Some(schedule),
+                    budget: None,
+                    learning: None,
+                    source: PolicySource::Guardian,
+                },
+            )],
+            NOW,
+            |_| (None, None),
+        );
+        let applied = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(applied, ["a", "b"]);
+        let ledger = |m: &MultiChildEnforcer| m.snapshots().into_iter().next().unwrap().2;
+        let first = ledger(&multi);
+        assert!(first.contains("gift:a") && first.contains("gift:b"));
+        // Not yet retired: read again, applied again, the ledger unchanged.
+        let again = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(again, ["a", "b"]);
+        assert_eq!(ledger(&multi), first);
+        super::retire_applied_gifts(&sys, Some(vec![(subject.clone(), "a".into())]), NOW as u64);
+        let left = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
+        assert_eq!(left, ["b"]);
     }
 
     #[test]
