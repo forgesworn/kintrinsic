@@ -106,6 +106,16 @@ const decision = ev.check(signedInChildPubkey);
 if (!decision.allow) showLockoutScreen(decision.reason);
 ```
 
+`init()` waits for every connected relay to send end-of-stored-events (or the
+cold-start timeout, default 5 s) before resolving, so `check()` straight after
+it sees any existing clause. If no relay has answered by then, `check()` returns
+`{ allow: false, reason: "relay_unavailable" }`: treat that as "clause not
+confirmed", not as "no clause" (`{ allow: true, reason: "no_clause" }`, which
+means a relay answered and holds none). Dropped sockets reconnect with capped
+backoff (1 s up to 30 s) and resubscribe, so a tightened or revoked clause is
+picked up mid-session; `relayConnected` reports live sockets at the moment
+`init()` returns. `shutdown()` closes sockets and cancels all timers.
+
 `evaluateSchedule` (clause payload + `Date` → `{allow, reason}`) is also exported
 standalone for dashboards. See [`docs/integrating.md`](docs/integrating.md) for the
 protocol semantics.

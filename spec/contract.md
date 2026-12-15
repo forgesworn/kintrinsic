@@ -198,7 +198,8 @@ bunker. Charter for Linux (`charterd`: Firefox policy + DNS) and Android (a
 DO-pinned DNS-filter `VpnService`) each cache the signed clause and enforce it
 locally against the device's DNS / browser traffic. Unlike `schedule` and
 `budget`, `content` is **machine-wide** — it is not routed per-child on
-multi-child devices (see Device-broker transport, below).
+multi-child devices, even when it carries a `subject` (see Device-broker
+transport, below).
 
 ```ts
 interface GrantContent {
@@ -238,6 +239,23 @@ interface GrantContent {
   issuedAt: number;
 }
 ```
+
+**`parentAllow` and `parentDeny` precedence.** Both lists match a host and
+all its subdomains. Between them the **longest matching entry wins, and a
+deny wins a tie**: with `example.com` allowed and `chat.example.com` denied,
+`chat.example.com` and its subdomains never load while the rest of
+`example.com` does; with `example.com` denied and `school.example.com`
+allowed, only the school's site loads. Whatever the guardian's two lists
+decide outranks curators, categories and posture: a curator cannot admit a
+subdomain of a denied site, and a guardian's allow lifts a narrower curator
+or category block. Only when neither list matches does the posture decide.
+`EffectiveWebPolicy` carries `parentDeny` as its own field alongside
+`allowExceptions` (the allows not also denied), and so does the DNS plan,
+so every enforcer can apply this rule; the shared vectors in
+`content/content_vectors.json` pin it per host. A browser policy that
+cannot express a deny inside an allowed site (Firefox's `WebsiteFilter`,
+whose exceptions beat its blocks) narrows that allow to the bare host
+rather than let the denied subdomain load.
 
 `content` has **store_key 3** in the per-clause-kind rollback-protected clause
 store. The full `ClauseKind` set (wire tag → store key) is `schedule` (1),
@@ -503,8 +521,35 @@ enforcer the two are the same thing, so the lock math, the time-left readout
 and STATUS need no new cases), and that ledger is idempotent by id. The clause
 is re-read every tick, so `id` — not the clause slot — is what keeps one gift
 to one application; a SECOND gift is a new id and therefore genuinely adds
-again. Rollback protection is unchanged: the per-(subject, kind) monotonic
-`issuedAt` floor still refuses a replayed older gift.
+again. Gifts are accepted **by id, not latest-wins**, so the per-(subject,
+kind) `issuedAt` floor does **not** apply to them: relays serve newest first,
+and the newer of two gifts would otherwise shut out the older. A gift still
+needs a valid signature from the pinned guardian, must not predate the
+pairing, and is refused once its `expiresAt` has passed. Replay protection is
+by id: a device remembers each applied gift's `id` until that gift expires,
+so a replayed gift is either remembered or already dead.
+
+**Gift id retention.** A device remembers a gift's `id` for at most
+`172800` s (2 days) after its `issuedAt`, so it refuses a gift whose
+`issuedAt` is more than `172800` s before its clock, and one whose
+`expiresAt` is more than `172800` s after its `issuedAt`. The guardian sends
+`expiresAt` at the end of the ward's day (at most 25 hours after
+`issuedAt`), well inside this. A release does not forget used ids: every gift
+the device holds, applied or not, is retired and its `id` kept until the gift
+expires, so a release and re-pair cannot apply one gift twice, and a gift
+still waiting at the release is never applied. A retired `id` is refused
+unless it is the gift the slot already holds. If the device's record of gift
+ids is damaged (present but unreadable), it is started again and every gift
+whose `issuedAt` is before that moment is refused: the ids it held are lost.
+
+Because the clause slot holds only the latest gift, a device files each
+accepted gift under its `id` (a device-local record, store key `103`; a
+release keeps it, with every gift in it retired), and keeps it until the
+gift is applied to a durable extension ledger or expires. Two gifts in one poll, in either order, an older gift
+arriving after a newer one, or a restart between acceptance and application
+therefore lose nothing. Wardens apply every live filed gift, not just the
+slot's (`charter_spine::gifts`). Every other clause kind in one poll is
+filed oldest `issuedAt` first.
 
 **Which pool** is the DEVICE's call, never the guardian's: minutes charged to
 the budget pool while a closed window is what is holding the ward out would
@@ -1459,7 +1504,8 @@ kind 30063, content = release notes
 ["version_code", <positive int>]    strictly-greater comparison only
 ["x", <sha256 of the artifact>]     lowercase hex
 ["size", <bytes>]
-["cert", <signing-cert sha256>]     APK channels only; required there
+["cert", <signing-cert sha256>]     APK channels only; required there (an APK
+                                    announcement without it is refused)
 ["url", <https url>]                one or more, in preference order
 ```
 
@@ -1729,6 +1775,87 @@ author == pinned guardian **before** acting (a GRANT) or caching (a CLAUSE). A
 hostile relay can delay/drop but can **never forge** a grant or a clause. The
 gift-wrap spread MUST preserve the inner `sig`.
 
+**Delivery window.** A device opens a wrap whose `created_at` is at most
+`172800` s (2 days) ahead of its clock, whatever it holds. Behind its clock,
+the bound depends on the inner kind: a wrap holding a CLAUSE (31113) opens up
+to `2592000` s (30 days) old, because a clause carries its own signature and
+`issuedAt` floor; every other kind (GRANT, RELEASE, USAGE_SYNC, screen-lock
+reset, pair offer) keeps the 2-day bound and its own freshness rules. The
+device reads its whole inbox (every gift wrap `#p`-tagged to it) in one query
+per poll, asking `since = now - 30 days` on its first poll after start and
+on its first poll after more than an hour without a successful one;
+otherwise `since = now - 2 days`. A successful poll is one in which at least
+one relay was **read across the whole window** (below). A device therefore
+collects a clause sent while it was off or offline for up to 30 days. Older
+than that, it does not, and the guardian must resend. The query also carries
+`until = now + 2 days`, which the device enforces on what a relay returns: a
+wrap from further ahead would not open, and asking for one would let
+future-dated junk fill a relay's newest-first result for good.
+
+**Paging.** Every page asks `limit: 500`, but relays commonly cap a page
+lower and then send `EOSE`, so the size of a page proves nothing. After any
+page that brought a new event id, the device asks again with `until` = the
+oldest `created_at` seen (inclusive; ids are deduplicated), until a page
+brings no new id. A page whose events all share one second and bring nothing
+new is followed by a step below that second before stopping. A page whose
+events fall outside the filter the device sent (a relay that ignores
+`until`, say) does not finish the read.
+
+**Flooded seconds.** `until` cannot split a second, so when one second holds
+more events than a relay serves in a page, the rest of that second cannot be
+paged to: junk stamped with the same second as a guardian's wrap could hide
+it. A page of one second alone holding 100 or more events (no relay's page
+cap is lower, and a guardian's wraps to one device never share a second that
+densely) marks that second **flooded** on that relay. The read still steps
+below it, so older events are read, but the second stays owed by that relay,
+which is then not read across the whole window. Later polls ask for it again
+with `since = until =` that second; once a page of it holds fewer than 100
+events it has been read. Each poll reports how many seconds were found
+flooded (`PollCounts.flooded_seconds`).
+
+A relay read that ends at a page with nothing new, with no flooded second
+in the window, has been **read across the whole window**.
+
+A device bounds each relay read: at most 8 pages, 4096 events and 8 MiB of
+event content, shared by every page of that read. A read that stops at one
+of these, at an error, a timeout or a page without `EOSE`, leaves the
+relay's window unfinished. The device keeps, per relay and in memory, the
+stretches that relay still owes (gaps), and the span of every window it has
+asked of it. Each poll reads the newest events first (2 pages while the
+relay owes anything, all 8 otherwise), then, with the pages left, the
+relay's gaps and any part of this window it was never asked for, newest
+first, with flooded single seconds last so they cannot starve an older
+stretch. A relay that cannot be reached, or times out before serving
+anything, owes the whole of that poll's window. A relay owes a stretch
+until a read covers it: a dead or flooded relay keeps its gaps even after
+`since` has moved on, and is asked for them when it answers again, within
+the same page and byte bounds. The gap list is
+bounded at 16 per relay by merging the two nearest gaps into one wider one
+(never by dropping one), and a gap is forgotten only once it is older than
+30 days, the deepest a poll looks back.
+
+**Several relays.** The window counts as read when **any one** relay was
+read across it: the guardian publishes to every relay, so one good relay is
+enough to move `since` on. A dead, flooded or lying relay only keeps its own
+gaps, which cost at most its page budget per poll and never hold `since`
+back while another relay reads in full. If no relay reads the whole window,
+`since` stays where it was, and the next poll asks again (after an hour,
+for the full 30 days) while the gaps continue: every event is still read,
+over several polls, except one a flooded second hides, which stays owed and
+reported.
+
+**Clauses from an earlier pairing.** A device refuses a clause whose
+`issuedAt` is more than `172800` s (2 days) before the `paired_at` of its
+current pairing. The 30-day lookback could otherwise feed a re-paired device
+the rules its earlier pairing was given; the 2-day grace allows for the
+guardian's clock and for clauses signed while the pairing was being made.
+`paired_at` is the device's own clock at pairing (no guardian-signed time is
+kept with it), so the floor's base is `min(paired_at, now)`: a clock that ran
+days fast while pairing must not refuse every clause once it is put right.
+While the floor is refusing clauses, STATUS carries `pairingFloorRefusals`,
+the number of distinct clauses it has refused, so the guardian's app can say
+so (usually: the device clock was wrong when it paired; re-pair it).
+
 **Envelopes** (the inner event `content`, JSON, `camelCase`; bytes pinned by
 `charter-proto` golden vectors — 32-byte ids/nonces are lowercase hex):
 
@@ -1739,8 +1866,12 @@ interface RequestPayload { v: 1; op: 'install.flatpak'|'exec.allow'|'time.extend
 // GRANT (31112, guardian → machine, inner event signed by the pinned guardian)
 interface GrantPayload   { v: 1; op: …; reqId: Hex32; nonce: Hex32; decision: 'allow'|'deny';
   ts: number; exp: number /* exp > ts; device accepts within ±300s skew */; params: OpParams; }
-// CLAUSE (31113, guardian → machine, inner event signed) — body is GrantSchedule | GrantBudget
-interface ClausePayload  { kind: 'schedule'|'budget'; subject?: Hex32 /* the child this clause targets (== Signet dependantId); absent = the pairing's sole subject_pubkey, back-compat */; issuedAt: number; body: object; }
+// CLAUSE (31113, guardian → machine, inner event signed) — body is the kind's shape (Clause data shapes, above)
+interface ClausePayload  { v: 1 /* required; any other value refuses the clause */;
+  kind: 'schedule'|'budget'|'content'|'apps'|'learning'|'apprules'|'tethering'|'update'|'lifeline'|
+        'buckets'|'maintenance'|'gift'|'standdown'|'listening'|'alwaysavailable'|'debugging'|'times'|'connections';
+  subject?: Hex32 /* the child this clause targets (== Signet dependantId); absent = the pairing's sole subject_pubkey, back-compat */;
+  issuedAt: number; body: object; }
 ```
 
 The GRANT echoes the request's `reqId`+`nonce` verbatim and (for install/exec)
@@ -1856,7 +1987,12 @@ safety net must not depend on a guardian having configured anything — so the
 guardian app MUST send an explicit `enabled: false` to turn it off) — and the lifeline `numbers` cap grows **1..3 →
 1..5** plus an optional platform-sourced emergency entry
 (`emergencyServices?: boolean`; the device resolves the region-correct number
-itself, never a wire-carried digit string). Device-side acceptance of the
+itself, never a wire-carried digit string). **Absent = on**, like `breakGlass`:
+the emergency-services button shows whenever the phone can place a call,
+including with no lifeline clause at all or one that cannot be read, and only
+an explicit `emergencyServices: false` hides it. The guardian app always sends
+the field explicitly, `true` or `false`; absent is read as on only so that an
+older or partial clause can never take the button away. Device-side acceptance of the
 wider shapes MUST ship before MyCharter authors them (fail-closed validation
 would otherwise render no lifeline at all).
 
@@ -1992,6 +2128,7 @@ interface StatusPayload {
   screenLockResetReady?: boolean;  // Android: a guardian screen-lock reset can be applied right now (the reset token is active)
   screenLockResetSupported?: boolean; // Android: false = the platform refuses a reset token on this device for good (it had a screen lock before Kintrinsic became Device Owner); see "Screen-lock reset"
   screenLockResets?: { id: string; result: string; at: number }[]; // Android: recent screen-lock reset outcomes, newest first, at most 16 — see "Screen-lock reset"
+  pairingFloorRefusals?: number; // distinct clauses refused as older than this pairing since the warden started (at most 256); absent when none — see "Clauses from an earlier pairing"
 }
 ```
 
@@ -2520,8 +2657,9 @@ delivery decides it afresh. Otherwise a restart would forget what the
 guardian was told. A platform result (below) whose write fails is kept in
 memory and written again on each tick until it lands.
 
-The relays re-deliver every wrap for about two days, and the local link may
-resend: steps 2 to 4 make every re-delivery a no-op.
+A device opens a reset's wrap until it is two days old (see "Delivery
+window"), and may see it on every poll until then; the local link may also
+resend. Steps 2 to 4 make every re-delivery a no-op.
 
 **Result.** The ward app applies the reset with the platform's reset-password
 token and reports one of four results, which replaces `accepted`:
@@ -2617,7 +2755,8 @@ diagnostic of a refused reset names the rule it broke, never its content.
 > (`charter-verify::verify_usage_sync` — same signed-inner-event gift-wrap as a
 > CLAUSE, monotonic by `ts`), cache it per subject, and enforce the **pooled**
 > budget (`cap − |own ∪ elsewhere|` under the union rule, scalar fallback).
-> Both wardens also emit `activeMinutesToday` in STATUS. **No new trust root.**
+> Both wardens also emit `activeMinutesToday` in STATUS (and, from the
+> chargeable-minutes extension below, `chargeableMinutesToday`). **No new trust root.**
 > The guardian-side aggregator/publisher is ALSO live (B3b, same day):
 > MyCharter builds each device its elsewhere view from the STATUS feed and
 > publishes guardian-signed USAGE_SYNC wraps, change-gated with per-subject
@@ -2675,6 +2814,12 @@ interface UsageSyncPayload {
    * (bit i = minute i of dayKey local time was active on ≥1 other device).
    */
   elsewhereMinutesToday?: string;
+  /**
+   * CHARGEABLE-MINUTES EXTENSION (additive, optional): the union of all
+   * OTHER devices' chargeable minutes today (their STATUS
+   * `chargeableMinutesToday`), same encoding. Learning minutes are not in it.
+   */
+  elsewhereChargeableMinutesToday?: string;
 }
 ```
 
@@ -2693,6 +2838,25 @@ bitmap is absent — degrading to the scalar model, never failing). Bitmaps are
 per-`dayKey` in the device's local tz, same as `usedTodaySecs`; the weekly
 figure sums the daily unions. Freshness/monotonicity/offline rules are
 unchanged — a stale or missing elsewhere-bitmap only *under*-counts the pool.
+
+**Chargeable minutes (additive).** `activeMinutesToday` marks every active
+minute, learning included, because learning is still screen time in the
+guardian's picture. Learning is time-free for the budget, though, so the pool
+must not union it: a minute of learning on the laptop would otherwise spend
+the phone's allowance. So each device's STATUS also carries
+`chargeableMinutesToday` (the minutes that drained its own budget: learning
+excluded), the guardian unions the other devices' into USAGE_SYNC
+`elsewhereChargeableMinutesToday`, and the device computes
+`pooledUsed = |ownChargeable ∪ elsewhereChargeable|` (floored at its own
+`usedTodaySecs`). The guardian sends `elsewhereChargeableMinutesToday` only
+when every other device with `usedTodaySecs > 0` reported
+`chargeableMinutesToday`. A view without it (an older guardian, or an older
+device in the pool) but with `elsewhereMinutesToday` takes
+`min(usedTodaySecs + spentElsewhereTodaySecs, |ownActive ∪ elsewhereActive|)`,
+floored at the device's own `usedTodaySecs`: the scalar sum counts minutes on
+two devices at once twice and the all-activity union counts learning, so each
+only over-counts and the smaller is used. A view with neither bitmap takes the
+scalar sum.
 
 **Device enforcement extension (pure, additive layer).** Budget enforcement moves
 from
@@ -3084,6 +3248,9 @@ you change it in both, or a red test tells you which stack drifted.
 | Constant | Value | Rust | PWA |
 |---|---|---|---|
 | Wrap freshness jitter | `172800` (2 days) | `nip59::MAX_JITTER_SECS` | `MAX_WRAP_JITTER_SECS` |
+| CLAUSE wrap maximum age | `2592000` (30 days) | `nip59::CLAUSE_WRAP_MAX_AGE_SECS` | (device-side only) |
+| Long poll lookback after start or a gap over | `3600` s | `nip59::POLL_RESYNC_GAP_SECS` | (device-side only) |
+| CLAUSE grace before `paired_at` | `172800` (2 days) | `CLAUSE_PAIRING_GRACE_SECS` | (device-side only) |
 | Grant freshness skew | `300` s | `verify::FRESHNESS_SKEW_SECS` | (device-side only) |
 | Max `time.extend` minutes | `1440` | `MAX_EXTEND_MINUTES` | `MAX_EXTEND_MINUTES` |
 | Max child `reason`/`label` len | `280` | `MAX_REASON_LEN` | `MAX_REASON_LEN` |

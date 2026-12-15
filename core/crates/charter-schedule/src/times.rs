@@ -33,7 +33,7 @@ use chrono::{DateTime, Datelike, Timelike};
 use chrono_tz::Tz;
 
 use crate::clause::{GrantSchedule, GrantScheduleWindow};
-use crate::schedule_eval::local_wall_ts;
+use crate::schedule_eval::{local_minute_on, local_wall_ts};
 
 /// Why a locked span is locked. Every cause is `lockReason: 'schedule'` on the
 /// wire (so a current guardian app parses it); the distinction is for the
@@ -292,6 +292,13 @@ fn next_open_secs(
         for b in boundaries(&wins) {
             if label_at(&wins, known, b).runnable() {
                 let open = local_wall_ts(tz, probe, b);
+                // A start inside a spring-forward gap resolves past it: count
+                // it only if something runnable is really there then.
+                if !local_minute_on(tz, probe, open)
+                    .is_some_and(|m| label_at(&wins, known, m).runnable())
+                {
+                    continue;
+                }
                 if open > now_unix {
                     return Some((open - now_unix) as u64);
                 }
@@ -337,6 +344,16 @@ pub fn next_window(
             let starts = b == 0 || label_at(&wins, known, b - 1) != label;
             if label.runnable() && starts {
                 let start = local_wall_ts(tz, probe, b);
+                // The label and time shown are what is in force at that
+                // instant: a span the spring-forward gap swallowed is skipped,
+                // and one it shortened shows when it really opens.
+                let Some(m) = local_minute_on(tz, probe, start) else {
+                    continue;
+                };
+                let label = label_at(&wins, known, m);
+                if !label.runnable() {
+                    continue;
+                }
                 if start > now_unix {
                     return Some(NextWindow {
                         time: match label {
@@ -344,7 +361,7 @@ pub fn next_window(
                             _ => None,
                         },
                         start,
-                        start_hhmm: hhmm(b),
+                        start_hhmm: hhmm(m),
                         day_offset,
                     });
                 }
@@ -636,6 +653,33 @@ mod tests {
         // No windows today at all: Free.
         let tue = at(24 + 10, 0);
         assert_eq!(default_ask_time(&s, k, tue), None);
+    }
+
+    /// A window wholly inside the skipped hour never opens: the lock card
+    /// must name the real next opening, at its real time.
+    #[test]
+    fn a_window_swallowed_by_spring_forward_is_skipped() {
+        let mut s = sched(vec![]);
+        s.tz = "Europe/London".into();
+        s.weekly = WeeklySchedule {
+            sun: Some(vec![
+                w("01:10", "01:40", Some("learning")),
+                w("09:00", "10:00", None),
+            ]),
+            ..Default::default()
+        };
+        let known = |id: &str| id == "learning";
+        let at_0030 = 1_774_744_200; // 2026-03-29 00:30 GMT
+        let next = next_window(&s, &known, at_0030).expect("an opening");
+        assert_eq!(next.time, None);
+        assert_eq!(next.start_hhmm, "09:00");
+        assert_eq!(next.start, at_0030 + 7 * 3600 + 1800);
+        match evaluate_times(&s, &known, at_0030) {
+            TimedStatus::Locked {
+                seconds_to_open, ..
+            } => assert_eq!(seconds_to_open, Some(7 * 3600 + 1800)),
+            other => panic!("expected locked, got {other:?}"),
+        }
     }
 
     /// A day with a missing hour: 00:00–06:00 London on the spring-forward date

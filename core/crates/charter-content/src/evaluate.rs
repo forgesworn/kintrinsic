@@ -25,6 +25,11 @@ pub struct EffectiveWebPolicy {
     /// at that layer). In allowlist posture these are also folded into
     /// `allow_domains`.
     pub allow_exceptions: BTreeSet<String>,
+    /// The guardian's `parentDeny`, matched by suffix. Between the guardian's
+    /// two lists the longest match wins and a deny wins a tie; a deny then
+    /// beats everything else, curators included. See [`parent_verdict`].
+    #[serde(default)]
+    pub parent_deny: BTreeSet<String>,
     pub safe_search: bool,
     pub youtube_restrict: YoutubeRestrict,
     /// `parentAllow` / `parentDeny` entries that were dropped for not being a
@@ -48,6 +53,7 @@ impl EffectiveWebPolicy {
             block_domains: BTreeSet::new(),
             block_categories: BTreeSet::new(),
             allow_exceptions: BTreeSet::new(),
+            parent_deny: BTreeSet::new(),
             safe_search: true,
             youtube_restrict: YoutubeRestrict::Off,
             rejected_domains: Vec::new(),
@@ -64,11 +70,65 @@ impl EffectiveWebPolicy {
             block_domains: BTreeSet::new(),
             block_categories: BTreeSet::new(),
             allow_exceptions: BTreeSet::new(),
+            parent_deny: BTreeSet::new(),
             safe_search: false,
             youtube_restrict: YoutubeRestrict::Off,
             rejected_domains: Vec::new(),
             rejected_curators: 0,
         }
+    }
+}
+
+/// Whether `host` is `domain` or one of its subdomains.
+pub fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// The longest entry of `set` that `host` matches by suffix.
+fn longest_match<'a>(set: &'a BTreeSet<String>, host: &str) -> Option<&'a str> {
+    set.iter()
+        .filter(|d| host_matches(host, d))
+        .map(String::as_str)
+        .max_by_key(|d| d.len())
+}
+
+/// What the guardian's own lists say about `host`: `Some(false)` when a
+/// `parentDeny` entry is the longest match (a deny wins a tie with an allow),
+/// `Some(true)` when a strictly longer `parentAllow` entry matches, `None`
+/// when neither list matches. A guardian's answer outranks curators,
+/// categories and posture.
+pub fn parent_verdict(policy: &EffectiveWebPolicy, host: &str) -> Option<bool> {
+    let deny = longest_match(&policy.parent_deny, host).map(str::len);
+    let allow = longest_match(&policy.allow_exceptions, host).map(str::len);
+    match (deny, allow) {
+        (Some(d), Some(a)) => Some(a > d),
+        (Some(_), None) => Some(false),
+        (None, Some(_)) => Some(true),
+        (None, None) => None,
+    }
+}
+
+/// The reference decision for one normalised host, as every warden must
+/// reach it: locked blocks all, no posture allows all, then
+/// [`parent_verdict`], then the posture (allowlist: an `allow_domains` match
+/// by suffix; blocklist: no `block_domains` match). Categories expand only at
+/// the DNS layer and are not consulted here.
+pub fn host_allowed(policy: &EffectiveWebPolicy, host: &str) -> bool {
+    if policy.locked {
+        return false;
+    }
+    let Some(posture) = policy.posture else {
+        return true;
+    };
+    if let Some(v) = parent_verdict(policy, host) {
+        return v;
+    }
+    match posture {
+        Posture::Allowlist => longest_match(&policy.allow_domains, host).is_some(),
+        Posture::Blocklist => longest_match(&policy.block_domains, host).is_none(),
     }
 }
 
@@ -154,6 +214,13 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
     // DNS applier happened to rank first.
     let allow_exceptions: BTreeSet<String> =
         parent_allow.difference(&parent_deny).cloned().collect();
+    // A subdomain of an allowed site can still be denied, and a narrower
+    // allow can open part of a denied one: see `parent_verdict`.
+    let verdict = EffectiveWebPolicy {
+        allow_exceptions: allow_exceptions.clone(),
+        parent_deny: parent_deny.clone(),
+        ..EffectiveWebPolicy::unrestricted()
+    };
 
     match clause.posture {
         Posture::Allowlist => {
@@ -180,9 +247,9 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
                 .map(|(d, _)| d)
                 .collect();
             allow.extend(parent_allow.iter().cloned());
-            for d in &parent_deny {
-                allow.remove(d);
-            }
+            // Drop what the guardian denies, by suffix: a curator cannot
+            // admit a subdomain of a denied site.
+            allow.retain(|d| parent_verdict(&verdict, d) != Some(false));
             EffectiveWebPolicy {
                 posture: Some(Posture::Allowlist),
                 locked: false,
@@ -190,6 +257,7 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
                 block_domains: BTreeSet::new(),
                 block_categories: BTreeSet::new(),
                 allow_exceptions: allow_exceptions.clone(),
+                parent_deny: parent_deny.clone(),
                 safe_search,
                 youtube_restrict,
                 rejected_domains,
@@ -217,10 +285,10 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
                 .iter()
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            // parentAllow unblocks; parentDeny adds (parentDeny beats parentAllow).
-            for d in &parent_allow {
-                block.remove(d);
-            }
+            // parentAllow unblocks, by suffix: a curator's block at or beneath
+            // a site the guardian allows is dropped (unless a deny is nearer).
+            // parentDeny adds, and beats parentAllow.
+            block.retain(|d| parent_verdict(&verdict, d) != Some(true));
             block.extend(parent_deny.iter().cloned());
             EffectiveWebPolicy {
                 posture: Some(Posture::Blocklist),
@@ -229,6 +297,7 @@ pub fn evaluate_content(clause: &GrantContent, lists: &[CuratorList]) -> Effecti
                 block_domains: block,
                 block_categories: categories,
                 allow_exceptions: allow_exceptions.clone(),
+                parent_deny: parent_deny.clone(),
                 safe_search,
                 youtube_restrict,
                 rejected_domains,

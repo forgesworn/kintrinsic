@@ -70,3 +70,29 @@ fn the_golden_release_is_rejected_under_a_different_pin() {
         Err(SoftwareReleaseError::WrongAuthor)
     );
 }
+
+#[derive(serde::Deserialize)]
+struct NoCertCase {
+    channel: String,
+    event: NostrEvent,
+}
+
+#[derive(serde::Deserialize)]
+struct NoCert {
+    release_pubkey: PubKey,
+    cases: Vec<NoCertCase>,
+}
+
+#[test]
+fn an_apk_release_without_a_cert_is_refused_on_both_channels() {
+    let v: NoCert = charter_testkit::golden::load_json("nostr/software_release_no_cert.json");
+    assert_eq!(v.cases.len(), 2);
+    for c in v.cases {
+        assert_eq!(
+            verify_software_release(&c.event, &v.release_pubkey, &c.channel),
+            Err(SoftwareReleaseError::BadShape("cert")),
+            "{}",
+            c.channel
+        );
+    }
+}

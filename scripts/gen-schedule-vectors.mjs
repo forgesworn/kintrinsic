@@ -51,6 +51,8 @@ const cases = [
   ["friday_2300_in_window", fridayNight, "2026-06-26T22:00:00Z"], // Fri 23:00 BST -> allow
   ["saturday_0500_in_window", fridayNight, "2026-06-27T04:00:00Z"], // Sat 05:00 BST -> allow
   ["saturday_0700_out_of_window", fridayNight, "2026-06-27T06:30:00Z"], // Sat 07:30 BST -> lock
+  ["friday_0200_before_window", fridayNight, "2026-06-26T01:00:00Z"], // Fri 02:00 BST -> lock (the morning half is Saturday's)
+  ["saturday_0200_in_window", fridayNight, "2026-06-27T01:00:00Z"], // Sat 02:00 BST -> allow
   // Two windows same day.
   ["weekend_first_window", twoWindows, "2026-06-27T09:00:00Z"], // Sat 10:00 BST -> allow
   ["weekend_gap_locked", twoWindows, "2026-06-27T12:00:00Z"], // Sat 13:00 BST -> lock

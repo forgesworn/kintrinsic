@@ -804,6 +804,18 @@ impl MultiChildEnforcer {
         }
     }
 
+    /// Today's chargeable-minutes journal (learning excluded) for one
+    /// tracked child as the STATUS `chargeableMinutesToday` wire string, on
+    /// the same terms as [`Self::minutes_today_b64`].
+    pub fn chargeable_minutes_today_b64(&self, uid: u32, now: i64) -> Option<String> {
+        let m = self.children.get(&uid)?.usage.chargeable_minutes_today(now);
+        if m.is_empty() {
+            None
+        } else {
+            Some(m.to_b64url())
+        }
+    }
+
     /// Learning-bucket seconds today for one tracked child (`None` untracked).
     pub fn learning_today(&self, uid: u32, now: i64) -> Option<u64> {
         Some(self.children.get(&uid)?.usage.learning_today_secs(now))

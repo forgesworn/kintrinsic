@@ -76,10 +76,13 @@ pub struct EffectivePolicy {
 pub(crate) const UNRESOLVED_TZ: &str = "";
 
 /// The fail-SAFE schedule used when a guardian schedule clause is present but
-/// unparseable: `paused` blocks all time regardless of tz, so the child locks.
+/// unparseable. Its version marks it unreadable, so it evaluates as
+/// `Unparseable` and locks with no extension pool counted: leftover extra
+/// time must not hold the device open over a clause nobody can read.
+/// `paused` is kept for any reader that looks at the body alone.
 pub(crate) fn fail_safe_schedule(tz: &str) -> GrantSchedule {
     GrantSchedule {
-        v: 1,
+        v: charter_schedule::UNREADABLE_SCHEDULE_V,
         tz: tz.to_string(),
         paused: Some(true),
         weekly: WeeklySchedule::default(),
@@ -418,6 +421,18 @@ mod tests {
 
     const SCHEDULE: u16 = 1;
     const BUDGET: u16 = 2;
+
+    #[test]
+    fn the_fail_safe_schedule_is_unparseable_not_merely_locked() {
+        // Locked would let a schedule extension pool reopen the device.
+        assert_eq!(
+            charter_schedule::evaluate_grant_schedule(
+                &fail_safe_schedule("Europe/London"),
+                1_782_734_400
+            ),
+            charter_schedule::ScheduleStatus::Unparseable
+        );
+    }
 
     #[test]
     fn guardian_clauses_win_over_device_only() {

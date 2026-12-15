@@ -18,6 +18,25 @@ use crate::event::{event_id, signature_is_valid};
 // (no-clause = unlocked-by-default, and the guardian's real clause always wins on
 // `issuedAt`). A durable issuedAt floor is the complete fix (deferred).
 
+/// How far a clause's `issuedAt` may precede the current pairing's
+/// `paired_at` and still be taken: two days, for the guardian's clock and a
+/// clause signed while the pairing was being made.
+pub const CLAUSE_PAIRING_GRACE_SECS: u64 = 2 * 24 * 60 * 60;
+
+/// Whether a clause issued at `issued_at` belongs to an earlier pairing than
+/// the one made at `paired_at` (more than [`CLAUSE_PAIRING_GRACE_SECS`]
+/// before it), and must be refused. Wardens look back 30 days for clauses, so
+/// a re-paired device would otherwise be fed its earlier pairing's rules.
+/// `paired_at == 0` (unknown) refuses nothing.
+///
+/// The floor's base is `min(paired_at, now)`: `paired_at` is the device's own
+/// clock at pairing (no guardian-signed time is kept with the pairing), and a
+/// clock that was days fast then would otherwise leave it in the future and
+/// refuse every clause once the clock was put right.
+pub fn clause_predates_pairing(issued_at: u64, paired_at: u64, now: u64) -> bool {
+    issued_at.saturating_add(CLAUSE_PAIRING_GRACE_SECS) < paired_at.min(now)
+}
+
 /// An authenticated clause. Fields are private; only [`verify_clause`] builds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedClause {
@@ -97,4 +116,41 @@ pub fn verify_clause(
         issued_at: payload.issued_at,
         body: payload.body,
     })
+}
+
+#[cfg(test)]
+mod pairing_floor_tests {
+    use super::*;
+
+    #[test]
+    fn clause_more_than_two_days_before_pairing_is_refused() {
+        let paired = 1_700_000_000;
+        let now = paired + 60;
+        assert!(!clause_predates_pairing(paired, paired, now));
+        assert!(!clause_predates_pairing(
+            paired - CLAUSE_PAIRING_GRACE_SECS,
+            paired,
+            now
+        ));
+        assert!(clause_predates_pairing(
+            paired - CLAUSE_PAIRING_GRACE_SECS - 1,
+            paired,
+            now
+        ));
+        assert!(!clause_predates_pairing(1, 0, now));
+    }
+
+    /// Paired with a clock five days fast, then put right: a clause issued
+    /// now, after the real pairing, must be taken.
+    #[test]
+    fn a_pairing_stamped_by_a_fast_clock_does_not_refuse_todays_clauses() {
+        let now = 1_700_000_000;
+        let paired = now + 5 * 24 * 60 * 60;
+        assert!(!clause_predates_pairing(now - 60, paired, now));
+        assert!(clause_predates_pairing(
+            now - CLAUSE_PAIRING_GRACE_SECS - 1,
+            paired,
+            now
+        ));
+    }
 }

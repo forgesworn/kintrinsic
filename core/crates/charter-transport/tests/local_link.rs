@@ -152,9 +152,24 @@ fn unwrap_inbound_refuses_what_is_not_for_this_machine() {
     tampered.content.push('A');
     assert!(t.unwrap_inbound(&tampered, NOW).is_none());
 
-    // Outside the transport's jitter window, exactly as on the poll path.
+    // Outside the transport's window, exactly as on the poll path: a clause
+    // wrap may be up to 30 days old, never from beyond the jitter future.
     assert!(t
         .unwrap_inbound(&w, NOW + nip59::MAX_JITTER_SECS + 1)
+        .is_some());
+    assert!(t
+        .unwrap_inbound(&w, NOW + nip59::CLAUSE_WRAP_MAX_AGE_SECS + 1)
+        .is_none());
+    assert!(t
+        .unwrap_inbound(&w, NOW - nip59::MAX_JITTER_SECS - 1)
+        .is_none());
+    // Only a clause may be that old: a grant past the jitter window is not.
+    let grant = GrantBuilder::install_allow(ReqId::from_bytes([1; 32]), Nonce::from_bytes([2; 32]))
+        .build(&guardian);
+    let gw = wrap_to(&grant, &me, 0x07);
+    assert!(t.unwrap_inbound(&gw, NOW).is_some());
+    assert!(t
+        .unwrap_inbound(&gw, NOW + nip59::MAX_JITTER_SECS + 1)
         .is_none());
 
     // A bare rumor (no inner id/sig) does not come out as an event.

@@ -36,6 +36,10 @@ pub fn load_consolidated_from(
             .elsewhere_minutes_today
             .as_deref()
             .and_then(MinuteSet::from_b64url),
+        elsewhere_chargeable_minutes_today: payload
+            .elsewhere_chargeable_minutes_today
+            .as_deref()
+            .and_then(MinuteSet::from_b64url),
     })
 }
 

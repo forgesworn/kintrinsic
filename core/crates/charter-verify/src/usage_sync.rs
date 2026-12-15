@@ -61,7 +61,13 @@ pub fn verify_usage_sync(
 
     // A present-but-undecodable bitmap is a malformed payload, not "scalar
     // fallback" — fail closed at the trust boundary.
-    if let Some(bm) = &payload.elsewhere_minutes_today {
+    for bm in [
+        &payload.elsewhere_minutes_today,
+        &payload.elsewhere_chargeable_minutes_today,
+    ]
+    .into_iter()
+    .flatten()
+    {
         if MinuteSet::from_b64url(bm).is_none() {
             return Err(UsageSyncError::Malformed);
         }

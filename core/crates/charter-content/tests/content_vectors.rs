@@ -1,6 +1,8 @@
 //! The shared `content_vectors.json` — the device-enforced content arithmetic.
 
-use charter_content::{evaluate_content, CuratorEntry, CuratorList, GrantContent, Rating};
+use charter_content::{
+    evaluate_content, host_allowed, CuratorEntry, CuratorList, GrantContent, Rating,
+};
 
 #[derive(serde::Deserialize)]
 struct VecFile {
@@ -40,6 +42,9 @@ struct VecExpect {
     block: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
+    /// Host -> allowed, by the reference decision every warden must reach.
+    #[serde(default)]
+    hosts: std::collections::BTreeMap<String, bool>,
 }
 
 fn parse_rating(s: &str) -> Rating {
@@ -89,6 +94,14 @@ fn content_vectors_match() {
             assert!(
                 got.block_categories.contains(cat),
                 "{} cat {cat}",
+                case.name
+            );
+        }
+        for (host, allowed) in &case.expect.hosts {
+            assert_eq!(
+                host_allowed(&got, host),
+                *allowed,
+                "{} host {host}",
                 case.name
             );
         }

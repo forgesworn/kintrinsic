@@ -1,7 +1,7 @@
 //! Schedule evaluation. `evaluate_schedule` is an **exact** port of the SDK's
-//! `evaluateSchedule` (same order, start-inclusive/end-exclusive, the
-//! midnight-crossing same-day quirk, and fail-OPEN on a malformed tz) used ONLY
-//! for parity. `evaluate_grant_schedule` is the runtime-canonical evaluator the
+//! `evaluateSchedule` (same order, start-inclusive/end-exclusive, a window
+//! crossing midnight whose morning half belongs to the day after its listed
+//! day, and fail-OPEN on a malformed tz) used ONLY for parity. `evaluate_grant_schedule` is the runtime-canonical evaluator the
 //! enforcer uses (and is wrapped fail-SAFE at the enforcement layer).
 
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
@@ -70,15 +70,15 @@ pub fn evaluate_schedule(clause: &ChartedClause, now_unix: i64) -> EvaluateResul
         }
     };
     let (day, minute) = day_minute_in_tz(now_unix, tz);
+    let prev_day = (day + 6) % 7;
     for w in &clause.windows {
-        if !w.days_of_week.contains(&(day as u8)) {
-            continue;
-        }
+        let on = |d: u32| w.days_of_week.contains(&(d as u8));
         let allow = if w.end_minute > w.start_minute {
-            minute >= w.start_minute && minute < w.end_minute
+            on(day) && minute >= w.start_minute && minute < w.end_minute
         } else {
-            // Crosses midnight (same-day quirk): early-morning OR late-night.
-            minute >= w.start_minute || minute < w.end_minute
+            // Crosses midnight: the evening half belongs to the listed day,
+            // the morning half to the day after it.
+            (on(day) && minute >= w.start_minute) || (on(prev_day) && minute < w.end_minute)
         };
         if allow {
             return EvaluateResult {
@@ -135,6 +135,15 @@ pub(crate) fn local_wall_ts(tz: Tz, date: NaiveDate, minute_of_day: u32) -> i64 
             )
             .unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp()),
     }
+}
+
+/// The local minute-of-day `ts` falls on in `tz`, if it falls on `date`.
+/// A start resolved by [`local_wall_ts`] inside a spring-forward gap lands
+/// after the gap; asking what minute that really is tells a window that
+/// still runs from one the gap swallowed.
+pub(crate) fn local_minute_on(tz: Tz, date: NaiveDate, ts: i64) -> Option<u32> {
+    let dt = DateTime::from_timestamp(ts, 0)?.with_timezone(&tz);
+    (dt.date_naive() == date).then(|| dt.hour() * 60 + dt.minute())
 }
 
 fn parse_hhmm(s: &str) -> Option<u32> {
@@ -276,10 +285,9 @@ fn next_open_secs(sched: &GrantSchedule, tz: &Tz, now_unix: i64) -> Option<u64> 
         let probe = today.checked_add_days(chrono::Days::new(day_offset))?;
         let day = probe.weekday().num_days_from_sunday();
         let date_key = probe.format("%Y-%m-%d").to_string();
-        if let Some(windows) = windows_for(sched, &date_key, day) {
-            let mut starts: Vec<u32> = windows.iter().map(|(s, _)| *s).collect();
-            starts.sort_unstable();
-            for start in starts {
+        if let Some(mut windows) = windows_for(sched, &date_key, day) {
+            windows.sort_unstable();
+            for (start, end) in windows {
                 // The countdown is the distance between two INSTANTS, so a
                 // short or long day counts as it will actually elapse.
                 // `day_offset * 1440 + start - now_minute` assumed every day
@@ -287,6 +295,11 @@ fn next_open_secs(sched: &GrantSchedule, tz: &Tz, now_unix: i64) -> Option<u64> 
                 // boundary — on the very number the lock screen shows as
                 // "access resumes in …".
                 let open = local_wall_ts(*tz, probe, start);
+                // A window wholly inside a spring-forward gap never runs: its
+                // start resolves past the gap, where the window is over.
+                if !local_minute_on(*tz, probe, open).is_some_and(|m| m >= start && m < end) {
+                    continue;
+                }
                 if open > now_unix {
                     return Some((open - now_unix) as u64);
                 }
@@ -483,6 +496,33 @@ mod parity_tests {
             evaluate_grant_schedule(&morning, sat_2300),
             ScheduleStatus::Locked {
                 seconds_to_open: Some(7 * 3600)
+            }
+        );
+    }
+
+    /// A window wholly inside the skipped hour never opens, so the countdown
+    /// must name the next window that does.
+    #[test]
+    fn a_window_swallowed_by_spring_forward_is_not_the_next_opening() {
+        let mut sched = every_day_window_in("Europe/London", "09:00", "10:00");
+        sched.weekly.sun = Some(vec![
+            crate::clause::GrantScheduleWindow {
+                start: "01:10".into(),
+                end: "01:40".into(),
+                time: None,
+            },
+            crate::clause::GrantScheduleWindow {
+                start: "09:00".into(),
+                end: "10:00".into(),
+                time: None,
+            },
+        ]);
+        // Sun 2026-03-29 00:30 GMT; 09:00 BST is 08:00 UTC, 7h30m away.
+        let at_0030 = 1_774_744_200;
+        assert_eq!(
+            evaluate_grant_schedule(&sched, at_0030),
+            ScheduleStatus::Locked {
+                seconds_to_open: Some(7 * 3600 + 1800)
             }
         );
     }

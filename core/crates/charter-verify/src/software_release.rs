@@ -54,6 +54,10 @@ pub struct SoftwareRelease {
     pub created_at: u64,
 }
 
+/// The one channel whose announcement carries no `cert` tag: every other
+/// channel is an APK and must name its signing cert.
+pub const DEB_CHANNEL: &str = "charter-deb";
+
 /// Authenticate a SOFTWARE RELEASE event for `channel`, signed by the pinned
 /// release key. Order: kind → channel → id integrity → signature → pinned
 /// author → shape.
@@ -116,6 +120,11 @@ pub fn verify_software_release(
             Some(Sha256Hex::from_hex(c).map_err(|_| SoftwareReleaseError::BadShape("cert"))?)
         }
     };
+    // The signing cert is what pins an APK to its publisher; only the Debian
+    // channel goes without one (as the guardian app's parser has it).
+    if cert_sha256.is_none() && channel != DEB_CHANNEL {
+        return Err(SoftwareReleaseError::BadShape("cert"));
+    }
 
     Ok(SoftwareRelease {
         channel: channel.to_string(),
@@ -185,6 +194,19 @@ mod tests {
         );
         assert_eq!(r.cert_sha256.unwrap().to_hex(), CERT);
         assert_eq!(r.created_at, NOW);
+    }
+
+    #[test]
+    fn an_apk_release_without_cert_is_rejected() {
+        let key = TestGuardian::new();
+        for channel in ["charter-apk", "mycharter-apk"] {
+            let ev = release_event(&key.signer, without(tags(channel), "cert"));
+            assert_eq!(
+                verify_software_release(&ev, &key.pubkey(), channel),
+                Err(SoftwareReleaseError::BadShape("cert")),
+                "{channel}"
+            );
+        }
     }
 
     #[test]

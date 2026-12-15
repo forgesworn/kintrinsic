@@ -272,17 +272,44 @@ pub fn time_extend_eod<S: SystemLayer>(sys: &S, now_unix: i64) -> i64 {
         Ok(None) => None,
         Err(_) => Some(fail_safe_budget(UNRESOLVED_TZ)),
     };
+    later_eod(schedule.as_ref(), budget.as_ref(), now_unix)
+}
+
+/// [`time_extend_eod`] for one ward: end-of-day from the effective policy of
+/// `subject_hex`, read from the per-child clause store the broker files that
+/// ward's schedule and budget in. A ward with no time clause of its own falls
+/// back to the machine-wide store, then UTC, as before.
+pub fn time_extend_eod_for<S: SystemLayer>(sys: &S, subject_hex: &str, now_unix: i64) -> i64 {
+    use charter_sys::persistence::{ChildClauseStore, ChildClauses};
+    let clauses = sys
+        .child_clauses()
+        .clauses_for(subject_hex)
+        .unwrap_or_else(|_| ChildClauses {
+            clauses: Vec::new(),
+            unreadable: vec![
+                ClauseKind::Schedule.store_key(),
+                ClauseKind::Budget.store_key(),
+            ],
+        });
+    let policy = crate::child_policy::resolve_effective(&clauses, None, None);
+    if policy.source == crate::child_policy::PolicySource::Guardian {
+        later_eod(policy.schedule.as_ref(), policy.budget.as_ref(), now_unix)
+    } else {
+        time_extend_eod(sys, now_unix)
+    }
+}
+
+/// The later of the schedule's and the budget's local end-of-day.
+fn later_eod(schedule: Option<&GrantSchedule>, budget: Option<&GrantBudget>, now_unix: i64) -> i64 {
     // The extension is dimension-isolated, but the grant `exp` may legitimately
     // be the end-of-day in EITHER clause's tz (a schedule extension uses the
     // schedule tz, a budget extension the budget tz). Cap at the LATER of the two
     // local midnights so a valid same-day grant is never wrongly rejected — the
     // enforcer re-keys the pools per tz, so this only bounds the today-only check.
-    let sched_eod = schedule
-        .as_ref()
-        .map(|s| charter_schedule::enforcement_eod_unix(Some(s), None, now_unix));
-    let budget_eod = budget
-        .as_ref()
-        .map(|b| charter_schedule::enforcement_eod_unix(None, Some(b), now_unix));
+    let sched_eod =
+        schedule.map(|s| charter_schedule::enforcement_eod_unix(Some(s), None, now_unix));
+    let budget_eod =
+        budget.map(|b| charter_schedule::enforcement_eod_unix(None, Some(b), now_unix));
     match (sched_eod, budget_eod) {
         (Some(a), Some(b)) => a.max(b),
         (Some(a), None) => a,

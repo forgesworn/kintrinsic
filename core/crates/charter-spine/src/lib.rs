@@ -19,6 +19,7 @@ pub mod enactors;
 pub mod enforce_mode;
 pub mod enforcer_runtime;
 pub mod error;
+pub mod gifts;
 pub mod lifecycle;
 pub mod local_limits;
 pub mod lock_info;
@@ -38,5 +39,5 @@ pub use lifecycle::{transition, Effect, Event, RequestRecord, RequestState};
 pub use ports::{EventSink, TimeLeftProvider, TimeLeftSnapshot, TimeLeftState};
 pub use transport_facade::{
     classify_inbound, CharterTransportAdapter, LocalInbound, MockTransport, PollHealth,
-    TransportFacade,
+    PolledInbox, TransportFacade,
 };

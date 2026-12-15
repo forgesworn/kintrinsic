@@ -90,6 +90,13 @@ pub struct UsageLedger {
     /// "off screen". `#[serde(default)]` so pre-B3 snapshots restore empty.
     #[serde(default)]
     minutes_today: MinuteSet,
+    /// Day-keyed journal of the minutes that drained the budget (`Screen`
+    /// only). The pooled budget unions these, never `minutes_today`, so
+    /// learning on one device does not spend the day on another. Empty in a
+    /// snapshot from before it existed, which the pool reads as "no bitmap"
+    /// and answers with scalars. `#[serde(default)]` for those snapshots.
+    #[serde(default)]
+    chargeable_minutes_today: MinuteSet,
     /// Day-keyed meters for the guardian's named app buckets ("Play"), keyed by
     /// `AppBucket.id`. Separate from `learning_today_secs` because the two are
     /// opposites: learning time is FREE (never drains the day), whereas a
@@ -150,6 +157,8 @@ struct DayCounters {
     #[serde(default)]
     minutes_today: MinuteSet,
     #[serde(default)]
+    chargeable_minutes_today: MinuteSet,
+    #[serde(default)]
     bucket_today_secs: BTreeMap<String, u64>,
 }
 
@@ -188,6 +197,9 @@ impl DayCounters {
             .out_of_hours_today_secs
             .saturating_add(other.out_of_hours_today_secs);
         self.minutes_today = self.minutes_today.union(&other.minutes_today);
+        self.chargeable_minutes_today = self
+            .chargeable_minutes_today
+            .union(&other.chargeable_minutes_today);
         add_buckets(&mut self.bucket_today_secs, &other.bucket_today_secs);
     }
 }
@@ -325,6 +337,7 @@ impl UsageLedger {
             out_of_hours_week_secs: 0,
             out_of_hours_nights_week: 0,
             minutes_today: MinuteSet::default(),
+            chargeable_minutes_today: MinuteSet::default(),
             bucket_today_secs: BTreeMap::new(),
             bucket_week_secs: BTreeMap::new(),
             clock_trusted: false,
@@ -438,6 +451,7 @@ impl UsageLedger {
                 unrecognised_today_secs: std::mem::take(&mut self.unrecognised_today_secs),
                 out_of_hours_today_secs: std::mem::take(&mut self.out_of_hours_today_secs),
                 minutes_today: std::mem::take(&mut self.minutes_today),
+                chargeable_minutes_today: std::mem::take(&mut self.chargeable_minutes_today),
                 bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
             };
             if !self.clock_trusted {
@@ -456,6 +470,7 @@ impl UsageLedger {
                     unrecognised_today_secs: self.unrecognised_today_secs,
                     out_of_hours_today_secs: self.out_of_hours_today_secs,
                     minutes_today: std::mem::take(&mut self.minutes_today),
+                    chargeable_minutes_today: std::mem::take(&mut self.chargeable_minutes_today),
                     bucket_today_secs: std::mem::take(&mut self.bucket_today_secs),
                 };
                 cur.absorb(r);
@@ -464,6 +479,7 @@ impl UsageLedger {
                 self.unrecognised_today_secs = cur.unrecognised_today_secs;
                 self.out_of_hours_today_secs = cur.out_of_hours_today_secs;
                 self.minutes_today = cur.minutes_today;
+                self.chargeable_minutes_today = cur.chargeable_minutes_today;
                 self.bucket_today_secs = cur.bucket_today_secs;
             }
         } else if self.drop_back(days_ahead(&self.day_key, &dk), 1) {
@@ -553,6 +569,10 @@ impl UsageLedger {
         // Either bucket is time at the glass: journal the minutes.
         self.minutes_today
             .mark_span(self.tz(), now_unix, elapsed_secs);
+        if bucket == Bucket::Screen {
+            self.chargeable_minutes_today
+                .mark_span(self.tz(), now_unix, elapsed_secs);
+        }
     }
 
     /// Credit `elapsed_secs` to the unrecognised-time counter (spec §2.3):
@@ -723,6 +743,16 @@ impl UsageLedger {
         }
     }
 
+    /// Today's journal of the minutes that drained the budget: the pooled
+    /// budget's unit (empty once the local day has changed).
+    pub fn chargeable_minutes_today(&self, now_unix: i64) -> MinuteSet {
+        if self.day_has_rolled(now_unix) {
+            MinuteSet::default()
+        } else {
+            self.chargeable_minutes_today.clone()
+        }
+    }
+
     /// Seconds used today (0 once the local calendar day has changed).
     pub fn used_today(&self, now_unix: i64) -> u64 {
         if self.day_has_rolled(now_unix) {
@@ -757,6 +787,12 @@ impl UsageLedger {
         if self.tz == tz && self.week_start == week_start {
             return;
         }
+        // Roll under the OLD tz and week start first, as the extension
+        // ledger does: re-keying stamps the keys with today, so counters from
+        // a day or week that has already ended (a snapshot restored after a
+        // restart) would otherwise be carried into today. Counters that are
+        // really today's survive the roll and are re-keyed below.
+        self.roll(now_unix);
         let parsed: Tz = tz.parse().unwrap_or(chrono_tz::UTC);
         let dt = local(now_unix, parsed);
         self.tz = tz.to_string();
@@ -779,6 +815,39 @@ mod tests {
     const TZ: &str = "Europe/London";
     // 2026-06-29 12:00 BST (a Monday).
     const NOON: i64 = 1_782_734_400;
+
+    #[test]
+    fn reconcile_rolls_a_past_day_before_rekeying() {
+        // Tuesday's 60 minutes, then the device is off until Wednesday, when
+        // the guardian has changed the week start.
+        let tuesday = NOON + 86_400;
+        let wednesday = tuesday + 86_400;
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, tuesday);
+        u.credit(tuesday, Activity::Active, 3600);
+        let mut restored = UsageLedger::from_snapshot(&u.snapshot()).unwrap();
+        restored.reconcile(TZ, WeekStart::Sun, wednesday);
+        assert_eq!(restored.used_today(wednesday), 0, "Tuesday is not today");
+        assert_eq!(
+            restored.used_week(wednesday),
+            3600,
+            "the week edit never refills the week"
+        );
+
+        // A timezone change the next day likewise starts the day clean.
+        let mut restored = UsageLedger::from_snapshot(&u.snapshot()).unwrap();
+        restored.reconcile("America/New_York", WeekStart::Mon, wednesday);
+        assert_eq!(restored.used_today(wednesday), 0);
+    }
+
+    #[test]
+    fn reconcile_on_the_same_day_keeps_todays_counters() {
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, NOON);
+        u.credit(NOON, Activity::Active, 1800);
+        u.reconcile(TZ, WeekStart::Sun, NOON + 60);
+        assert_eq!(u.used_today(NOON + 60), 1800);
+        u.reconcile("Europe/Paris", WeekStart::Sun, NOON + 120);
+        assert_eq!(u.used_today(NOON + 120), 1800);
+    }
 
     #[test]
     fn learning_credit_does_not_drain_screen() {

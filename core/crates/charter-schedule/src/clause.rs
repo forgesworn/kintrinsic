@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 // --- SDK-parity shapes (non-runtime; parity shim only) --------------------
 
 /// One window in the SDK's `ChartedClause`. `endMinute <= startMinute` means
-/// the window crosses midnight (a same-day quirk — see `evaluate_schedule`).
+/// the window crosses midnight: its morning half applies to the day after each
+/// listed day (see `evaluate_schedule`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleWindow {
@@ -99,6 +100,12 @@ impl WeeklySchedule {
 /// The frozen `schedule` clause body version — the highest this build
 /// implements. See [`GrantSchedule::is_supported_version`].
 pub const SCHEDULE_VERSION: u32 = 1;
+
+/// The `v` of a stand-in for a schedule clause that is present but cannot be
+/// read. No build implements it, so the stand-in evaluates as
+/// [`ScheduleStatus::Unparseable`](crate::ScheduleStatus) and no extension
+/// pool can hold the device open over a clause nobody can read.
+pub const UNREADABLE_SCHEDULE_V: u32 = u32::MAX;
 
 /// The runtime-canonical schedule clause (the device authority).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -18,6 +18,42 @@ use crate::nip44;
 /// Two days of jitter, in seconds — the NIP-59 backdating bound.
 pub const MAX_JITTER_SECS: u64 = 2 * 24 * 60 * 60;
 
+/// How old a wrap may be when its inner event is a CLAUSE: 30 days. A clause
+/// carries its own guardian signature and a monotonic `issuedAt` floor, so it
+/// needs no two-day age bound; without this, a clause sent while the device
+/// was off for a long weekend would never be collected. Every other kind
+/// keeps [`MAX_JITTER_SECS`], and the bound into the future is the same for
+/// all.
+pub const CLAUSE_WRAP_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// A gap without a successful poll longer than this makes the next poll look
+/// back the full [`CLAUSE_WRAP_MAX_AGE_SECS`], as the first poll after start
+/// does: one hour.
+pub const POLL_RESYNC_GAP_SECS: u64 = 60 * 60;
+
+/// The `since` for a warden's next relay poll of its gift wraps.
+///
+/// `last_ok_poll` is when the warden last completed a poll with at least one
+/// relay reachable (`None` before the first one since start). The first poll
+/// after start, or after more than [`POLL_RESYNC_GAP_SECS`] without a
+/// successful poll, looks back [`CLAUSE_WRAP_MAX_AGE_SECS`] so a clause sent
+/// while the device was away is still collected; otherwise
+/// [`MAX_JITTER_SECS`], which keeps a backdated or late-redelivered wrap in
+/// view. Reprocessing is harmless: clauses stop at their `issuedAt` floor and
+/// grants at their single-use state.
+pub fn poll_since(now: u64, last_ok_poll: Option<u64>) -> u64 {
+    let resync = match last_ok_poll {
+        None => true,
+        Some(t) => now.saturating_sub(t) > POLL_RESYNC_GAP_SECS,
+    };
+    let back = if resync {
+        CLAUSE_WRAP_MAX_AGE_SECS
+    } else {
+        MAX_JITTER_SECS
+    };
+    now.saturating_sub(back)
+}
+
 /// The innermost event. For machine->guardian messages (request/audit) the
 /// `sig` is absent (the seal author vouches). For guardian->machine messages
 /// (grant/clause) the inner guardian `sig` is **preserved** so `verify_grant` /
@@ -169,6 +205,9 @@ pub fn wrap(
 
 /// Unwrap a gift-wrap with the recipient's secret. Enforces the wrap/seal kinds
 /// + signatures, the author binding, and the jitter bound.
+///
+/// A wrap more than `max_jitter_secs` old opens only if its inner event is a
+/// CLAUSE no older than [`CLAUSE_WRAP_MAX_AGE_SECS`].
 pub fn unwrap(
     wrap: &NostrEvent,
     recipient_sk: &[u8; 32],
@@ -191,8 +230,13 @@ pub fn unwrap_with_author(
         return Err(Nip59Error::WrongWrapKind);
     }
     // Jitter: wraps are backdated; reject one too far from now in either dir.
-    let delta = now.abs_diff(wrap.created_at);
-    if delta > max_jitter_secs {
+    // An older wrap is held to the clause bound here and to its inner kind
+    // once open.
+    if wrap.created_at > now && wrap.created_at - now > max_jitter_secs {
+        return Err(Nip59Error::JitterTooLarge);
+    }
+    let age = now.saturating_sub(wrap.created_at);
+    if age > max_jitter_secs.max(CLAUSE_WRAP_MAX_AGE_SECS) {
         return Err(Nip59Error::JitterTooLarge);
     }
     if !sig_valid(wrap) {
@@ -218,6 +262,9 @@ pub fn unwrap_with_author(
     // The sealed author must equal the rumor author (no forged sender).
     if rumor.pubkey != seal.pubkey {
         return Err(Nip59Error::AuthorMismatch);
+    }
+    if age > max_jitter_secs && rumor.kind != kinds::CHARTER_DEVICE_CLAUSE {
+        return Err(Nip59Error::JitterTooLarge);
     }
     Ok((rumor, seal.pubkey))
 }
@@ -314,5 +361,88 @@ mod tests {
             unwrap(&w, &recipient, far, MAX_JITTER_SECS),
             Err(Nip59Error::JitterTooLarge)
         );
+    }
+
+    fn wrapped_at(kind: u16, wrap_at: u64) -> NostrEvent {
+        let author = secret(0x22);
+        let recipient_pk = charter_crypto::xonly_pubkey(&secret(0x11)).unwrap();
+        let rumor = Rumor {
+            id: None,
+            pubkey: PubKey::from_bytes(charter_crypto::xonly_pubkey(&author).unwrap()),
+            created_at: wrap_at,
+            kind,
+            tags: vec![],
+            content: "x".into(),
+            sig: None,
+        };
+        let r = WrapRandomness {
+            ephemeral_secret: secret(0x55),
+            seal_nonce: [1; 32],
+            wrap_nonce: [2; 32],
+            seal_created_at: wrap_at,
+            wrap_created_at: wrap_at,
+        };
+        wrap(&rumor, &author, &recipient_pk, &r).unwrap()
+    }
+
+    #[test]
+    fn clause_wrap_opens_up_to_thirty_days_old() {
+        let t = 1_700_000_000;
+        let clause = wrapped_at(kinds::CHARTER_DEVICE_CLAUSE, t);
+        let recipient = secret(0x11);
+        let week = t + 7 * 24 * 3600;
+        assert!(unwrap(&clause, &recipient, week, MAX_JITTER_SECS).is_ok());
+        let edge = t + CLAUSE_WRAP_MAX_AGE_SECS;
+        assert!(unwrap(&clause, &recipient, edge, MAX_JITTER_SECS).is_ok());
+        assert_eq!(
+            unwrap(&clause, &recipient, edge + 1, MAX_JITTER_SECS),
+            Err(Nip59Error::JitterTooLarge)
+        );
+    }
+
+    #[test]
+    fn other_kinds_keep_two_day_age_bound() {
+        let t = 1_700_000_000;
+        let recipient = secret(0x11);
+        for kind in [
+            kinds::CHARTER_DEVICE_GRANT,
+            kinds::CHARTER_DEVICE_RELEASE,
+            kinds::CHARTER_DEVICE_SCREEN_LOCK_RESET,
+            kinds::CHARTER_DEVICE_USAGE_SYNC,
+        ] {
+            let w = wrapped_at(kind, t);
+            assert!(unwrap(&w, &recipient, t + MAX_JITTER_SECS, MAX_JITTER_SECS).is_ok());
+            assert_eq!(
+                unwrap(&w, &recipient, t + MAX_JITTER_SECS + 1, MAX_JITTER_SECS),
+                Err(Nip59Error::JitterTooLarge),
+                "kind {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_bound_holds_for_clauses_too() {
+        let t = 1_700_000_000;
+        let clause = wrapped_at(kinds::CHARTER_DEVICE_CLAUSE, t + MAX_JITTER_SECS + 1);
+        assert_eq!(
+            unwrap(&clause, &secret(0x11), t, MAX_JITTER_SECS),
+            Err(Nip59Error::JitterTooLarge)
+        );
+    }
+
+    #[test]
+    fn poll_since_looks_back_thirty_days_after_start_or_a_gap() {
+        let now = 1_700_000_000;
+        assert_eq!(poll_since(now, None), now - CLAUSE_WRAP_MAX_AGE_SECS);
+        assert_eq!(poll_since(now, Some(now - 60)), now - MAX_JITTER_SECS);
+        assert_eq!(
+            poll_since(now, Some(now - POLL_RESYNC_GAP_SECS)),
+            now - MAX_JITTER_SECS
+        );
+        assert_eq!(
+            poll_since(now, Some(now - POLL_RESYNC_GAP_SECS - 1)),
+            now - CLAUSE_WRAP_MAX_AGE_SECS
+        );
+        assert_eq!(poll_since(10, None), 0);
     }
 }

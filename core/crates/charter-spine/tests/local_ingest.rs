@@ -24,7 +24,9 @@ use charter_spine::{
     Broker, CharterTransportAdapter, EnactError, EnactorRegistry, LocalInbound, LocalIngestOptions,
     PollHealth, RequestRecord, RequestState, TransportFacade,
 };
-use charter_sys::persistence::{ChildClauseStore, ConsumedIdStore, MockDisk, PairingStore};
+use charter_sys::persistence::{
+    ChildClauseStore, ClauseStore, ConsumedIdStore, MockDisk, PairingStore,
+};
 use charter_sys::relay::{Filter, MockRelayTransport, RelayTransport};
 use charter_sys::{MockSystem, SystemLayer};
 use charter_transport::nip59::{self, Rumor, WrapRandomness};
@@ -657,6 +659,79 @@ fn paired(b: &B) -> bool {
     b.sys().pairing().load().unwrap().is_some()
 }
 
+/// Web rules are machine-wide even when the clause names a ward: the web
+/// enforcers read only the machine-wide store.
+#[tokio::test]
+async fn a_content_clause_naming_a_subject_is_stored_machine_wide() {
+    let w = Ward::new();
+    let b = w.broker();
+    pair(&b, &w.guardian);
+    let content = ClauseBuilder::content(NOW - 50)
+        .subject(SUBJECT)
+        .build(&w.guardian);
+    assert_eq!(
+        b.ingest_local(&w.wrap(&content, 1), LOCAL).await.result,
+        AckResult::Applied
+    );
+    assert!(b
+        .sys()
+        .clauses()
+        .get_clause(ClauseKind::Content.store_key())
+        .unwrap()
+        .is_some());
+    assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Content).is_none());
+}
+
+/// A release leaves nothing the guardian set: not the machine-wide web rules,
+/// not another subject's clauses.
+#[tokio::test]
+async fn a_release_clears_machine_wide_and_every_subjects_clauses() {
+    let w = Ward::new();
+    let b = w.broker();
+    pair(&b, &w.guardian);
+    let content = ClauseBuilder::content(NOW - 50).build(&w.guardian);
+    let own = ClauseBuilder::schedule(NOW - 50)
+        .subject(SUBJECT)
+        .build(&w.guardian);
+    let other = ClauseBuilder::budget(NOW - 50)
+        .subject(ALICE)
+        .build(&w.guardian);
+    for (i, c) in [content, own, other].iter().enumerate() {
+        assert_eq!(
+            b.ingest_local(&w.wrap(c, i as u8 + 1), LOCAL).await.result,
+            AckResult::Applied
+        );
+    }
+    assert!(b
+        .sys()
+        .clauses()
+        .get_clause(ClauseKind::Content.store_key())
+        .unwrap()
+        .is_some());
+
+    let rel = b
+        .ingest_local(&w.wrap(&release_event(&w.guardian, NOW), 9), LOCAL)
+        .await;
+    assert!(rel.released);
+    assert_eq!(
+        b.sys()
+            .clauses()
+            .get_clause(ClauseKind::Content.store_key())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        b.sys()
+            .clauses()
+            .highest_issued_at(ClauseKind::Content.store_key())
+            .unwrap(),
+        None,
+        "the floor goes too, so a later pairing starts clean"
+    );
+    assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Schedule).is_none());
+    assert!(stored_child_clause(&b, &ALICE, ClauseKind::Budget).is_none());
+}
+
 #[tokio::test]
 async fn a_release_is_applied_here_when_asked_to() {
     let w = Ward::new();
@@ -683,7 +758,7 @@ async fn a_release_is_handed_back_untouched_otherwise() {
     let w = Ward::new();
     let b = w.broker();
     pair(&b, &w.guardian);
-    let c = ClauseBuilder::schedule(100)
+    let c = ClauseBuilder::schedule(NOW - 50)
         .subject(SUBJECT)
         .build(&w.guardian);
     b.ingest_local(&w.wrap(&c, 2), LOCAL).await;
@@ -802,7 +877,7 @@ async fn nothing_is_stored_locally_after_a_release_applies() {
     let w = Ward::new();
     let b = w.broker();
     pair(&b, &w.guardian);
-    let before = ClauseBuilder::schedule(100)
+    let before = ClauseBuilder::schedule(NOW - 50)
         .subject(SUBJECT)
         .build(&w.guardian);
     assert_eq!(
@@ -815,7 +890,7 @@ async fn nothing_is_stored_locally_after_a_release_applies() {
     assert!(rel.released);
     assert!(stored_child_clause(&b, &SUBJECT, ClauseKind::Schedule).is_none());
 
-    let after = ClauseBuilder::schedule(200)
+    let after = ClauseBuilder::schedule(NOW - 40)
         .subject(SUBJECT)
         .build(&w.guardian);
     assert_eq!(

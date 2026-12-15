@@ -87,6 +87,9 @@ pub trait ClauseStore: Send + Sync {
     fn replay_floor(&self, kind: u16) -> SysResult<Option<ReplayFloor>> {
         Ok(self.highest_issued_at(kind)?.map(ReplayFloor::Record))
     }
+    /// Forget every clause and its floor (a release: nothing the released
+    /// guardian set may outlive the pairing).
+    fn clear_all(&self) -> SysResult<()>;
 }
 
 /// Cache of signature-verified curator web lists, keyed by an opaque string
@@ -193,6 +196,20 @@ pub trait ChildClauseStore: Send + Sync {
     /// Forget every clause for `subject_hex` (a release: enforcement must stop,
     /// and the rollback floor must reset so a later re-pair starts clean).
     fn clear_for(&self, subject_hex: &str) -> SysResult<()>;
+    /// Forget every clause for every subject (a release).
+    fn clear_all(&self) -> SysResult<()>;
+    /// Every subject with anything stored. Default: none, for a store that
+    /// cannot list its subjects.
+    fn subjects(&self) -> SysResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// [`Self::clear_all`], keeping each subject's `keep` record and its
+    /// floor (a release that must still remember what was used). Default:
+    /// clears everything.
+    fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+        let _ = keep;
+        self.clear_all()
+    }
 }
 
 /// Usage-accounting snapshot store (opaque JSON; shape owned by Phase 6).
@@ -448,6 +465,12 @@ mod mock {
             g.clauses.insert(kind, (issued_at, json.to_string()));
             Ok(true)
         }
+        fn clear_all(&self) -> SysResult<()> {
+            let mut g = self.disk.0.lock().expect("disk lock");
+            g.clauses.clear();
+            g.clause_high.clear();
+            Ok(())
+        }
         fn get_clause(&self, kind: u16) -> SysResult<Option<String>> {
             if self.disk.clause_reads_broken() {
                 return Err(unreadable());
@@ -613,6 +636,25 @@ mod mock {
                 .retain(|(s, _), _| s != subject_hex);
             Ok(())
         }
+        fn clear_all(&self) -> SysResult<()> {
+            self.disk.0.lock().expect("disk lock").child_clauses.clear();
+            Ok(())
+        }
+        fn subjects(&self) -> SysResult<Vec<String>> {
+            let g = self.disk.0.lock().expect("disk lock");
+            let mut out: Vec<String> = g.child_clauses.keys().map(|(s, _)| s.clone()).collect();
+            out.dedup();
+            Ok(out)
+        }
+        fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+            self.disk
+                .0
+                .lock()
+                .expect("disk lock")
+                .child_clauses
+                .retain(|(_, k), _| *k == keep);
+            Ok(())
+        }
     }
 
     macro_rules! blob_store {
@@ -685,7 +727,7 @@ mod real {
 
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     use charter_primitives::ReqId;
@@ -719,8 +761,34 @@ mod real {
         fn path(&self) -> PathBuf {
             self.base.join("consumed.json")
         }
+        /// The consumed ids. A file that will not parse is set aside as
+        /// `consumed.json.corrupt-<secs>` and the store starts empty: left in
+        /// place it refused every later approval, for good. Starting empty
+        /// costs little, since a grant must also match a Pending record and
+        /// its nonce, and a consumed one's record has already moved on. An
+        /// unreadable file (EIO, permissions) is still an error.
         fn load(&self) -> SysResult<BTreeMap<String, u64>> {
-            Ok(read_json(&self.path())?.unwrap_or_default())
+            let path = self.path();
+            let Some(text) = read_opt(&path)? else {
+                return Ok(BTreeMap::new());
+            };
+            match serde_json::from_str(&text) {
+                Ok(map) => Ok(map),
+                Err(e) => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let aside = self.base.join(format!("consumed.json.corrupt-{secs}"));
+                    fs::rename(&path, &aside).map_err(|e| io_err("set aside consumed ids", e))?;
+                    eprintln!(
+                        "charter: consumed-id store would not parse ({e}); set aside as {} and \
+                         started empty",
+                        aside.display()
+                    );
+                    Ok(BTreeMap::new())
+                }
+            }
         }
     }
     impl ConsumedIdStore for RealConsumedIdStore {
@@ -947,6 +1015,15 @@ mod real {
         Ok(true)
     }
 
+    /// Remove a directory tree; one that is not there is already removed.
+    fn remove_tree(dir: &Path) -> SysResult<()> {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err("remove clauses", e)),
+        }
+    }
+
     pub struct RealClauseStore {
         base: PathBuf,
         lock: Mutex<()>,
@@ -989,6 +1066,10 @@ mod real {
             // Locked: `floor_of` may backfill the sidecar.
             let _g = self.lock.lock().expect("clause lock");
             floor_of(self.current(kind), &self.floor(kind))
+        }
+        fn clear_all(&self) -> SysResult<()> {
+            let _g = self.lock.lock().expect("clause lock");
+            remove_tree(&self.base.join("clauses"))
         }
     }
 
@@ -1159,6 +1240,77 @@ mod real {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(io_err("remove child clauses", e)),
             }
+        }
+        fn clear_all(&self) -> SysResult<()> {
+            let _g = self.lock.lock().expect("child clause lock");
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            // Only each child's `clauses` directory: anything else kept per
+            // child is not this store's to remove.
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                remove_tree(&entry.path().join("clauses"))?;
+            }
+            Ok(())
+        }
+        fn subjects(&self) -> SysResult<Vec<String>> {
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            let mut out = Vec::new();
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                let name = entry.file_name();
+                let Some(subject) = name.to_str().and_then(Self::safe) else {
+                    continue;
+                };
+                if entry.path().join("clauses").is_dir() {
+                    out.push(subject);
+                }
+            }
+            out.sort();
+            Ok(out)
+        }
+        fn clear_all_but(&self, keep: u16) -> SysResult<()> {
+            let _g = self.lock.lock().expect("child clause lock");
+            let rd = match fs::read_dir(self.base.join("children")) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err("read_dir children", e)),
+            };
+            // The record and its floor (see `floor_file`).
+            let kept = [format!("{keep}.json"), format!("floor-{keep}")];
+            for entry in rd {
+                let entry = entry.map_err(|e| io_err("read_dir children", e))?;
+                let dir = entry.path().join("clauses");
+                let files = match fs::read_dir(&dir) {
+                    Ok(files) => files,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_err("read_dir child clauses", e)),
+                };
+                for file in files {
+                    let file = file.map_err(|e| io_err("read_dir child clauses", e))?;
+                    let path = file.path();
+                    if kept.iter().any(|k| file.file_name().to_str() == Some(k)) {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        remove_tree(&path)?;
+                    } else {
+                        match fs::remove_file(&path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(io_err("remove child clause", e)),
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1338,6 +1490,26 @@ mod real {
         }
 
         #[test]
+        fn a_corrupt_consumed_file_is_set_aside_and_approvals_resume() {
+            let base = tmp("consumed-corrupt");
+            fs::create_dir_all(&base).unwrap();
+            fs::write(base.join("consumed.json"), b"{\"ab\": 12").unwrap();
+            let s = RealConsumedIdStore::with_base(&base);
+            assert!(s.check_and_consume(&rid(1), 9999).unwrap());
+            assert!(!s.check_and_consume(&rid(1), 9999).unwrap());
+            let aside = fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("consumed.json.corrupt-")
+                })
+                .count();
+            assert_eq!(aside, 1, "the damaged file is kept for inspection");
+        }
+
+        #[test]
         fn consumed_id_replay_purge_and_durable() {
             let base = tmp("consumed");
             {
@@ -1401,6 +1573,54 @@ mod real {
                 ChildClauses::default(),
                 "an absent directory is a child nobody has set anything for"
             );
+        }
+
+        #[test]
+        fn clear_all_but_keeps_one_kind_and_lists_subjects() {
+            let base = tmp("clear-all-but");
+            let c = RealChildClauseStore::with_base(&base);
+            assert_eq!(c.subjects().unwrap(), Vec::<String>::new());
+            let (aa, bb) = (subj("a"), subj("b"));
+            assert!(c.put_child_clause(&aa, 1, 100, r#"{"s":1}"#).unwrap());
+            assert!(c.put_child_clause(&aa, 103, 7, r#"{"g":1}"#).unwrap());
+            assert!(c.put_child_clause(&bb, 2, 100, r#"{"b":1}"#).unwrap());
+            let mut both = vec![aa.clone(), bb.clone()];
+            both.sort();
+            assert_eq!(c.subjects().unwrap(), both);
+            c.clear_all_but(103).unwrap();
+            assert_eq!(c.get_child_clause(&aa, 1).unwrap(), None);
+            assert_eq!(c.highest_issued_at(&aa, 1).unwrap(), None);
+            assert_eq!(c.get_child_clause(&bb, 2).unwrap(), None);
+            assert_eq!(
+                c.get_child_clause(&aa, 103).unwrap().as_deref(),
+                Some(r#"{"g":1}"#)
+            );
+            // Its floor is kept with it.
+            assert!(!c.put_child_clause(&aa, 103, 7, "{}").unwrap());
+        }
+
+        #[test]
+        fn clear_all_forgets_every_clause_and_floor() {
+            let base = tmp("clear-all");
+            let m = RealClauseStore::with_base(&base);
+            assert!(m.put_clause(3, 100, r#"{"c":1}"#).unwrap());
+            let c = RealChildClauseStore::with_base(&base);
+            let (aa, bb) = (subj("a"), subj("b"));
+            assert!(c.put_child_clause(&aa, 1, 100, r#"{"s":1}"#).unwrap());
+            assert!(c.put_child_clause(&bb, 2, 100, r#"{"b":1}"#).unwrap());
+            m.clear_all().unwrap();
+            c.clear_all().unwrap();
+            assert_eq!(m.get_clause(3).unwrap(), None);
+            assert_eq!(m.highest_issued_at(3).unwrap(), None);
+            assert!(m.put_clause(3, 50, r#"{"c":2}"#).unwrap());
+            assert_eq!(c.clauses_for(&aa).unwrap(), ChildClauses::default());
+            assert_eq!(c.clauses_for(&bb).unwrap(), ChildClauses::default());
+            assert_eq!(c.highest_issued_at(&aa, 1).unwrap(), None);
+            // Clearing what is already gone is not an error.
+            c.clear_all().unwrap();
+            RealChildClauseStore::with_base(tmp("clear-none"))
+                .clear_all()
+                .unwrap();
         }
 
         #[test]

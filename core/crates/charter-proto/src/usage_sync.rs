@@ -44,6 +44,11 @@ pub struct UsageSyncPayload {
     /// scalar fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elsewhere_minutes_today: Option<String>,
+    /// The union of the OTHER devices' CHARGEABLE minutes today (learning
+    /// excluded), in the same encoding. The pooled budget unions this with
+    /// the receiver's own chargeable minutes; absent → scalar fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsewhere_chargeable_minutes_today: Option<String>,
 }
 
 impl UsageSyncPayload {
@@ -75,6 +80,7 @@ mod tests {
             week_key: None,
             spent_elsewhere_week_secs: None,
             elsewhere_minutes_today: None,
+            elsewhere_chargeable_minutes_today: None,
         }
     }
 
@@ -84,10 +90,12 @@ mod tests {
             week_key: Some("2026-06-29".to_string()),
             spent_elsewhere_week_secs: Some(7200),
             elsewhere_minutes_today: Some("A".repeat(240)),
+            elsewhere_chargeable_minutes_today: Some("A".repeat(240)),
             ..payload()
         };
         let json = p.to_json();
         for key in [
+            "\"elsewhereChargeableMinutesToday\"",
             "\"dayKey\"",
             "\"spentElsewhereTodaySecs\"",
             "\"weekKey\"",

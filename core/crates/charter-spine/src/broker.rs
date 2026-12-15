@@ -16,7 +16,7 @@ use charter_proto::{
 };
 use charter_sys::error::SysResult;
 use charter_sys::persistence::{
-    ChildClauseStore, ClauseStore, PairingStore, PendingStore, ReplayFloor,
+    ChildClauseStore, ClauseStore, ConsumedIdStore, PairingStore, PendingStore, ReplayFloor,
 };
 use charter_sys::{Clock, SystemLayer};
 use charter_transport::{Entropy, ReceivedClause, ReceivedGrant};
@@ -29,11 +29,24 @@ use crate::enactor::{EnactContext, EnactorRegistry};
 use crate::error::BrokerError;
 use crate::lifecycle::{transition, Effect, Event, RequestRecord, RequestState};
 use crate::ports::EventSink;
-use crate::transport_facade::{LocalInbound, TransportFacade};
+use crate::transport_facade::{LocalInbound, PolledInbox, TransportFacade};
+
+/// The most refused-clause ids [`Broker::pairing_floor_refusals`] counts.
+const MAX_PAIRING_FLOOR_REFUSALS: usize = 256;
 
 struct State {
     requests: BTreeMap<String, RequestRecord>,
-    cursor: u64,
+    /// When the last poll with a reachable relay finished; `None` until the
+    /// first one. Drives the next poll's `since`: see
+    /// [`charter_transport::nip59::poll_since`], whose 30-day lookback after
+    /// start or an hour's outage lets a clause sent while the device was away
+    /// still be collected. Reprocessing is harmless: a clause stops at its
+    /// `issuedAt` floor, a grant at its Pending state and `consumed_ids`.
+    last_ok_poll: Option<u64>,
+    /// Distinct clause events refused by the pairing floor since start (at
+    /// most [`MAX_PAIRING_FLOOR_REFUSALS`]), for STATUS: a run of them means
+    /// the device clock was wrong when it paired.
+    pairing_floor_refused: std::collections::BTreeSet<EventId>,
     /// Submit timestamps per caller, newest last, pruned to
     /// [`SUBMIT_WINDOW_SECS`] on every check — the sliding window behind
     /// [`MAX_SUBMITS_PER_HOUR`]. In memory only, deliberately: a restart is a
@@ -44,19 +57,6 @@ struct State {
     /// budget; `None` (root / unidentified) is its own key.
     submits: BTreeMap<Option<u32>, VecDeque<u64>>,
 }
-
-/// How far BEHIND wall-clock the next poll's `since` cursor sits. A guardian
-/// gift-wrap's `created_at` may legitimately trail the device's clock by up to
-/// the transport's NIP-59 jitter tolerance (clock skew + store-and-forward
-/// backdating), and a lossy relay may redeliver across poll boundaries.
-/// Advancing the cursor to bare wall-clock `now` lets the relay's `since` filter
-/// **permanently** exclude any such event (its `created_at` < `now`) until the
-/// daemon restarts. Keeping the cursor a full jitter window behind now makes the
-/// relay re-offer anything the transport would still accept. Reprocessing is
-/// side-effect-free: a clause re-verifies and is rejected by the per-(subject,
-/// kind) monotonic `issuedAt` floor, and a grant is gated by its reqId/Pending
-/// state + single-use `consumed_ids`.
-const POLL_LOOKBACK_SECS: u64 = charter_transport::nip59::MAX_JITTER_SECS;
 
 /// Cap on retained **terminal** request records in the persisted `PendingStore`.
 /// Every brokered request eventually reaches a terminal state (Enacted / Denied /
@@ -511,6 +511,15 @@ pub struct PollCounts {
     /// managed" means on its platform — on Linux, a `systemctl try-restart`
     /// that brings charterd back through its unpaired arm.
     pub released: bool,
+    /// No relay was read across this round's whole window (a relay capped
+    /// its pages, a ceiling, an error or a missing `EOSE` ended every read
+    /// early): the next `since` stays put, and the relays resume.
+    pub window_incomplete: bool,
+    /// Seconds, one per relay and second, a relay could not serve in full
+    /// this round: a page of that second alone was full, so a rule stamped
+    /// with it may be unread. The relay asks for each again on later rounds,
+    /// and the window is not complete on that relay while one lies in it.
+    pub flooded_seconds: u32,
     /// At least one poll this round could not reach ANY relay in the set
     /// (`charter_sys::relay::RelayIoError::Unreachable`, surfaced through
     /// [`crate::transport_facade::PollHealth`]). Distinct from every count
@@ -644,7 +653,8 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             subject,
             state: Mutex::new(State {
                 requests,
-                cursor: 0,
+                last_ok_poll: None,
+                pairing_floor_refused: Default::default(),
                 submits: BTreeMap::new(),
             }),
             handlers: tokio::sync::Mutex::new(()),
@@ -975,9 +985,15 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 source_path: rec.source_path.clone(),
                 now_unix: Some(now as i64),
                 // M11: time.extend's today-only cap derives from the CLAUSE
-                // enforcement tz, not the daemon's ambient runtime tz.
-                eod_unix: (vg.op() == OpType::TimeExtend)
-                    .then(|| crate::enforcer_runtime::time_extend_eod(&self.sys, now as i64)),
+                // enforcement tz of the ward's own effective policy, not the
+                // daemon's ambient runtime tz.
+                eod_unix: (vg.op() == OpType::TimeExtend).then(|| {
+                    crate::enforcer_runtime::time_extend_eod_for(
+                        &self.sys,
+                        &self.subject.to_hex(),
+                        now as i64,
+                    )
+                }),
             };
             // M8: a transient enact failure may retry the SAME in-memory verified
             // grant (never re-verify, never re-consume). A terminal failure or an
@@ -1075,6 +1091,13 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             Ok(p) => p,
             Err(_) => return ClauseDisposition::Refused,
         };
+        // A clause from an earlier pairing (the 30-day lookback can reach
+        // one) must not configure this one.
+        if charter_verify::clause_predates_pairing(payload.issued_at, self.paired_at(), self.now())
+        {
+            self.note_pairing_floor_refusal(received.clause.id);
+            return ClauseDisposition::Refused;
+        }
         let store_key = payload.kind.store_key();
         let pinned = self.transport.pinned_guardian();
         let now = self.now();
@@ -1083,6 +1106,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // absent subject on a screen-time clause routes to the pairing's sole
         // subject; `content` has no per-child routing (machine-wide).
         let per_child_subject = match payload.subject {
+            // Content is machine-wide whatever it names: the web enforcers
+            // read only the machine-wide store, so filing it per child would
+            // ACK it applied and enforce nothing.
+            Some(_) if payload.kind == ClauseKind::Content => None,
             Some(subject) => Some(subject),
             None => match payload.kind {
                 // Per-child dimensions route to the sole ward when subject absent.
@@ -1115,6 +1142,10 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             None => ClauseSlot::Machine,
         };
 
+        if payload.kind == ClauseKind::Gift {
+            return self.gift_disposition(received, &slot, &pinned, now);
+        }
+
         // A sidecar floor (the record torn, or left below the sidecar by a
         // crash) takes the pinned guardian's re-send at the floor itself
         // (R2-7): `verify_bound` is one below it.
@@ -1146,6 +1177,60 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 self.stale_clause_disposition(&slot, store_key, floor, &payload)
             }
             Err(_) => ClauseDisposition::Refused,
+        }
+    }
+
+    /// Gifts are accepted by id, not latest-wins, so the slot's `issuedAt`
+    /// floor does not apply: relays serve newest first, and the newer of two
+    /// gifts would otherwise shut out the older. Signature, pinning, the
+    /// pairing floor (checked by the caller) and the gift's own expiry still
+    /// do. A retired id is remembered until its gift expires, across a
+    /// release too, and an expired gift is refused here, as is one outside
+    /// the id retention or issued before a damaged gift record was started
+    /// again (see `crate::gifts`), so a replay can never land twice. The slot
+    /// still gets the newest gift, for a warden that reads only the slot.
+    fn gift_disposition(
+        &self,
+        received: &ReceivedClause,
+        slot: &ClauseSlot,
+        pinned: &PubKey,
+        now: u64,
+    ) -> ClauseDisposition {
+        let ClauseSlot::Child(subject_hex) = slot else {
+            return ClauseDisposition::Refused;
+        };
+        let Ok(vc) = verify_clause(&received.clause, pinned, ClauseKind::Gift, None, now) else {
+            return ClauseDisposition::Refused;
+        };
+        match crate::gifts::gift_admissible(self.sys.child_clauses(), subject_hex, vc.body(), now) {
+            Ok(true) => {}
+            Ok(false) => return ClauseDisposition::Refused,
+            Err(e) => {
+                warn_write_failed(&format!("pending gifts {subject_hex}"), e);
+                return ClauseDisposition::WriteFailed;
+            }
+        }
+        let filed = match crate::gifts::record_pending_gift(
+            self.sys.child_clauses(),
+            subject_hex,
+            vc.body(),
+            now,
+        ) {
+            Ok(filed) => filed,
+            Err(e) => {
+                warn_write_failed(&format!("pending gifts {subject_hex}"), e);
+                return ClauseDisposition::WriteFailed;
+            }
+        };
+        let store_key = ClauseKind::Gift.store_key();
+        let body = serde_json::to_string(vc.body()).unwrap_or_default();
+        match self.slot_put(slot, store_key, vc.issued_at(), &body) {
+            Err(e) => {
+                warn_write_failed(&slot.describe(store_key), e);
+                ClauseDisposition::WriteFailed
+            }
+            Ok(slotted) if filed || slotted => ClauseDisposition::Stored,
+            Ok(_) => ClauseDisposition::Unchanged,
         }
     }
 
@@ -1347,7 +1432,12 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // Order matters: the clauses first, so a crash between the two leaves a
         // still-pinned device with no rules rather than an unpinned device
         // still enforcing rules nobody can lift.
-        let _ = self.sys.child_clauses().clear_for(&self.subject.to_hex());
+        // Every clause, every subject's and the machine-wide ones (web
+        // rules): none may outlive the guardian who set it. Only the record
+        // of used gift ids stays, every gift in it retired, so a re-paired
+        // device cannot apply one twice.
+        let _ = crate::gifts::release_clear(self.sys.child_clauses(), now);
+        let _ = self.sys.clauses().clear_all();
         let _ = self.sys.pairing().clear();
         // Say it on the audit feed BEFORE the caller tears the daemon down —
         // this is the last thing this process will ever have a guardian to
@@ -1403,9 +1493,14 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             self.expire_stale_pending();
         }
         let now = self.now();
+        // Consumed ids are kept only until their grant's `exp`; without this
+        // the file grew for ever and was rewritten in full on every grant.
+        if let Err(e) = self.sys.consumed_ids().purge_expired(now) {
+            eprintln!("charter: could not purge expired consumed ids ({e})");
+        }
         let cursor = {
             let st = self.state.lock().expect("state lock");
-            st.cursor
+            charter_transport::nip59::poll_since(now, st.last_ok_poll)
         };
         let mut counts = PollCounts::default();
         let stopped = PollCounts {
@@ -1423,7 +1518,22 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         // Each handler call below holds the handler turn (see `handlers`) for
         // that call only; the `poll_*` relay queries and audit publishes run
         // outside it, so a local-link ingest is never stuck behind relay IO.
-        for (event, _seal_author) in self.transport.poll_releases(cursor, now).await {
+        // One read of the inbox where the facade offers it; otherwise the
+        // per-kind polls, whose window is taken as read.
+        let inbox = match self.transport.poll_inbox(cursor, now).await {
+            Some(inbox) => inbox,
+            None => PolledInbox {
+                releases: self.transport.poll_releases(cursor, now).await,
+                clauses: self.transport.poll_clauses(cursor, now).await,
+                usage_syncs: self.transport.poll_usage_syncs(cursor, now).await,
+                grants: self.transport.poll_grants(cursor, now).await,
+                complete: true,
+                flooded_seconds: 0,
+            },
+        };
+        counts.window_incomplete = !inbox.complete;
+        counts.flooded_seconds = inbox.flooded_seconds;
+        for (event, _seal_author) in inbox.releases {
             let (applied, audits) = {
                 let _turn = self.handlers.lock().await;
                 self.on_release(&event, now)
@@ -1434,7 +1544,15 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 return counts;
             }
         }
-        for clause in self.transport.poll_clauses(cursor, now).await {
+        // Oldest first: a relay serves newest first, and each slot keeps
+        // only the latest, so this files every clause in the order issued.
+        let mut clauses = inbox.clauses;
+        clauses.sort_by_key(|c| {
+            ClausePayload::from_json(&c.clause.content)
+                .map(|p| p.issued_at)
+                .unwrap_or(u64::MAX)
+        });
+        for clause in clauses {
             counts.clauses_seen += 1;
             let outcome = {
                 let _turn = self.handlers.lock().await;
@@ -1449,7 +1567,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 return stopped;
             }
         }
-        for (event, _seal_author) in self.transport.poll_usage_syncs(cursor, now).await {
+        for (event, _seal_author) in inbox.usage_syncs {
             {
                 let _turn = self.handlers.lock().await;
                 self.usage_sync_result(&event);
@@ -1462,7 +1580,7 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
             return stopped;
         }
         crate::curator_sync::refresh_curator_lists(&self.sys, &self.transport).await;
-        for grant in self.transport.poll_grants(cursor, now).await {
+        for grant in inbox.grants {
             let (_, audits) = {
                 let _turn = self.handlers.lock().await;
                 self.grant_disposition(grant).await
@@ -1477,11 +1595,13 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         let health = self.transport.poll_health();
         counts.relays_unreachable = health.relays_unreachable;
         counts.publish_failed = health.publish_failed;
-        let mut st = self.state.lock().expect("state lock");
-        // Lag the cursor a jitter window behind now (see `POLL_LOOKBACK_SECS`) so
-        // a slightly-backdated or late-redelivered guardian event is never
-        // permanently filtered out by the relay's `since` bound.
-        st.cursor = now.saturating_sub(POLL_LOOKBACK_SECS);
+        // A round that read its whole window on at least one relay moves the
+        // next `since` up to a jitter window behind now (see `last_ok_poll`);
+        // one that reached no relay, or read none to the end, leaves it, so
+        // what was missed is asked for again.
+        if !counts.relays_unreachable && inbox.complete {
+            self.state.lock().expect("state lock").last_ok_poll = Some(now);
+        }
         counts
     }
 
@@ -1589,10 +1709,25 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
         audits.0.emit(&self.transport).await;
     }
 
-    /// The current subscription cursor (the `since` used by the next poll).
-    /// Introspection for tests — see [`POLL_LOOKBACK_SECS`].
+    /// How many distinct clauses the pairing floor has refused since start
+    /// (capped): STATUS `pairingFloorRefusals`. Zero means none.
+    pub fn pairing_floor_refusals(&self) -> u32 {
+        let st = self.state.lock().expect("state lock");
+        st.pairing_floor_refused.len() as u32
+    }
+
+    fn note_pairing_floor_refusal(&self, id: EventId) {
+        let mut st = self.state.lock().expect("state lock");
+        if st.pairing_floor_refused.len() < MAX_PAIRING_FLOOR_REFUSALS {
+            st.pairing_floor_refused.insert(id);
+        }
+    }
+
+    /// The current subscription cursor (the `since` the next poll would use
+    /// now). Introspection for tests.
     pub fn cursor(&self) -> u64 {
-        self.state.lock().expect("state lock").cursor
+        let last = self.state.lock().expect("state lock").last_ok_poll;
+        charter_transport::nip59::poll_since(self.now(), last)
     }
 
     /// Status of one request (empty key = all), newest first.

@@ -99,16 +99,35 @@ describe('evaluateSchedule', () => {
     )
     expect(r1.allow).toBe(true)
 
-    // Friday 02:00 same day (00:00–06:00 still in the window from previous Friday's spec)
-    const friday0200 = new Date(Date.UTC(2026, 0, 9, 2, 0))
+    // Saturday 02:00: morning half of Friday's window
+    const sat0200 = new Date(Date.UTC(2026, 0, 10, 2, 0))
     const r2 = evaluateSchedule(
+      baseClause({
+        timezone: 'UTC',
+        windows: [{ daysOfWeek: [5], startMinute: 1320, endMinute: 360 }],
+      }),
+      sat0200,
+    )
+    expect(r2.allow).toBe(true)
+  })
+
+  test('midnight-crossing window denies the morning half on the listed day', () => {
+    // Friday 02:00 is the tail of Thursday's window, which is not listed
+    const friday0200 = new Date(Date.UTC(2026, 0, 9, 2, 0))
+    const r = evaluateSchedule(
       baseClause({
         timezone: 'UTC',
         windows: [{ daysOfWeek: [5], startMinute: 1320, endMinute: 360 }],
       }),
       friday0200,
     )
-    expect(r2.allow).toBe(true)
+    expect(r).toEqual({ allow: false, reason: 'schedule_locked' })
+    // Saturday 23:30 is the evening half on an unlisted day
+    const sat2330 = new Date(Date.UTC(2026, 0, 10, 23, 30))
+    expect(evaluateSchedule(
+      baseClause({ timezone: 'UTC', windows: [{ daysOfWeek: [5], startMinute: 1320, endMinute: 360 }] }),
+      sat2330,
+    ).allow).toBe(false)
   })
 
   test('midnight-crossing window denies in the gap', () => {
