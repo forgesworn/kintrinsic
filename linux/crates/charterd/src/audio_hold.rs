@@ -446,6 +446,7 @@ mod tests {
             start_time: 1,
             cgroup: Some(cgroup.to_string()),
             name: "pipewire".into(),
+            loginuid: Some(uid),
         }
     }
 

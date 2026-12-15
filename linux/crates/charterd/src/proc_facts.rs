@@ -19,6 +19,11 @@ pub struct ProcFacts {
     pub cgroup: Option<String>,
     /// `Name:` from `status` (the kernel's comm, at most 15 bytes).
     pub name: String,
+    /// The audit login uid (`loginuid`): who logged in to start the session
+    /// this process descends from. Set by `pam_loginuid` (login, cron, atd)
+    /// and fixed for an unprivileged process. `None` when unset, missing or
+    /// unreadable.
+    pub loginuid: Option<u32>,
 }
 
 /// Every numeric entry under `root`.
@@ -49,7 +54,16 @@ pub fn read_facts(root: &Path, pid: u32) -> Option<ProcFacts> {
         name: status_field(&status, "Name:")
             .unwrap_or_default()
             .to_string(),
+        loginuid: std::fs::read_to_string(dir.join("loginuid"))
+            .ok()
+            .and_then(|l| parse_loginuid(&l)),
     })
+}
+
+/// A `loginuid` file's uid; the kernel's "unset" value (`(uid_t)-1`) is
+/// `None`, as is anything unparsable.
+pub fn parse_loginuid(doc: &str) -> Option<u32> {
+    doc.trim().parse::<u32>().ok().filter(|u| *u != u32::MAX)
 }
 
 fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
@@ -165,12 +179,20 @@ pub fn pidfd_signal(pid: u32, signal: i32, still_same: impl FnOnce() -> bool) ->
 }
 
 /// SIGKILL `facts.pid` under `root` (normally `/proc`) if it still has the
-/// same start time and uids it was judged on.
+/// same start time, uids, login uid and cgroup it was judged on.
 pub fn kill_if_unchanged(root: &Path, facts: &ProcFacts) -> bool {
     pidfd_signal(facts.pid, libc::SIGKILL, || {
-        read_facts(root, facts.pid)
-            .is_some_and(|now| now.start_time == facts.start_time && now.uids == facts.uids)
+        read_facts(root, facts.pid).is_some_and(|now| unchanged(facts, &now))
     })
+}
+
+/// Whether `now` is still the process judged as `then`, in every fact a
+/// kill decision rests on.
+pub fn unchanged(then: &ProcFacts, now: &ProcFacts) -> bool {
+    now.start_time == then.start_time
+        && now.uids == then.uids
+        && now.loginuid == then.loginuid
+        && now.cgroup == then.cgroup
 }
 
 #[cfg(test)]
@@ -221,6 +243,20 @@ pub(crate) mod fake {
                 format!("{pid} ({name}) S {ppid} {fillers} {}\n", 1000 + pid),
             )
             .unwrap();
+            std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+            // A session's processes carry the uid that logged in.
+            self.set_loginuid(pid, Some(uids[0]));
+        }
+
+        /// Set (`None`: unset, as the kernel writes it) a process's login uid.
+        pub fn set_loginuid(&self, pid: u32, uid: Option<u32>) {
+            let d = self.dir.join(pid.to_string());
+            std::fs::write(d.join("loginuid"), uid.unwrap_or(u32::MAX).to_string()).unwrap();
+        }
+
+        /// Move a process to another cgroup.
+        pub fn set_cgroup(&self, pid: u32, cgroup: &str) {
+            let d = self.dir.join(pid.to_string());
             std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
         }
     }
@@ -291,12 +327,37 @@ mod tests {
         assert_eq!(f.ppid, 10);
         assert_eq!(f.start_time, 1020);
         assert_eq!(f.name, "runuser");
+        assert_eq!(f.loginuid, Some(1001));
+        p.set_loginuid(20, None);
+        assert_eq!(read_facts(p.root(), 20).unwrap().loginuid, None);
+        std::fs::remove_file(p.root().join("20/loginuid")).unwrap();
+        assert_eq!(read_facts(p.root(), 20).unwrap().loginuid, None);
         assert!(descends_from(p.root(), 20, 10));
         assert!(!descends_from(p.root(), 30, 10));
         assert!(read_facts(p.root(), 99).is_none());
         let mut pids = list_pids(p.root());
         pids.sort();
         assert_eq!(pids, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn a_changed_login_uid_or_cgroup_is_a_different_judgement() {
+        let p = FakeProc::new("unchanged");
+        p.add(30, 1, 1001, "/system.slice/cron.service", "sh");
+        let then = read_facts(p.root(), 30).unwrap();
+        assert!(unchanged(&then, &read_facts(p.root(), 30).unwrap()));
+        p.set_loginuid(30, Some(1000));
+        assert!(!unchanged(&then, &read_facts(p.root(), 30).unwrap()));
+        p.set_loginuid(30, Some(1001));
+        p.set_cgroup(30, "/user.slice/user-1000.slice/session-3.scope");
+        assert!(!unchanged(&then, &read_facts(p.root(), 30).unwrap()));
+    }
+
+    #[test]
+    fn an_unset_login_uid_reads_as_none() {
+        assert_eq!(parse_loginuid("4294967295"), None);
+        assert_eq!(parse_loginuid("1001\n"), Some(1001));
+        assert_eq!(parse_loginuid("x"), None);
     }
 
     #[test]

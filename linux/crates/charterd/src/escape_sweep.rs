@@ -4,10 +4,18 @@
 //! never frozen and can close or out-grab the lock. Every locked tick, and
 //! before the lock is spawned, such processes are killed.
 //!
+//! Only what the ward started is killed, judged by the audit login uid, which
+//! `pam_loginuid` sets for cron and `at` jobs and an unprivileged process
+//! cannot change: a login uid equal to the ward's is theirs; an unset or
+//! unreadable one counts only inside the cron or `at` service's cgroup; any
+//! other login uid (a guardian's `sudo -u`, a service with `User=` the ward,
+//! a container whose uid happens to match) is spared.
+//!
 //! Spared, always: anything carrying uid 0 in any of its uids, a uid that is
-//! not a lockable ward, and processes the warden itself started (its own
-//! cgroup, or descended from it: the lock's "Ask for more time" runs as the
-//! ward). A process whose uids or cgroup cannot be read is left alone.
+//! not a lockable ward, anything in another user's slice or in a session
+//! scope, and processes the warden itself started (its own cgroup, or
+//! descended from it: the lock's "Ask for more time" runs as the ward). A
+//! process whose uids or cgroup cannot be read is left alone.
 
 use crate::proc_facts::{self, ProcFacts};
 use std::path::Path;
@@ -51,7 +59,35 @@ pub fn is_escapee(f: &ProcFacts, ward: u32, warden: &Warden, from_warden: bool) 
             return false;
         }
     }
-    !proc_facts::cgroup_within(cg, &proc_facts::ward_slice_cgroup(ward))
+    if proc_facts::cgroup_within(cg, &proc_facts::ward_slice_cgroup(ward)) {
+        return false;
+    }
+    // Another user's slice, or anyone's login session, is never ours to touch.
+    if proc_facts::cgroup_within(cg, "/user.slice")
+        || cg
+            .split('/')
+            .any(|c| c.starts_with("session-") && c.ends_with(".scope"))
+    {
+        return false;
+    }
+    match f.loginuid {
+        Some(l) => l == ward,
+        None => in_job_scheduler(cg),
+    }
+}
+
+/// The cron and `at` services, whose jobs run outside the ward's slice.
+const JOB_SCHEDULERS: &[&str] = &[
+    "/system.slice/cron.service",
+    "/system.slice/crond.service",
+    "/system.slice/cronie.service",
+    "/system.slice/atd.service",
+];
+
+fn in_job_scheduler(cg: &str) -> bool {
+    JOB_SCHEDULERS
+        .iter()
+        .any(|s| proc_facts::cgroup_within(cg, s))
 }
 
 /// One kill: `(ward uid, process name, pid)`.
@@ -176,9 +212,52 @@ mod tests {
     #[test]
     fn a_saved_uid_alone_is_enough() {
         let p = FakeProc::new("saved");
-        p.add_uids(60, 1, [2000, 2000, WARD], "/system.slice/x.service", "x");
+        p.add_uids(60, 1, [2000, 2000, WARD], "/system.slice/cron.service", "x");
+        p.set_loginuid(60, Some(WARD));
         let killed = sweep(p.root(), &[WARD], &warden(), |_| true);
         assert_eq!(killed.len(), 1);
+    }
+
+    #[test]
+    fn only_what_the_ward_started_is_killed() {
+        let p = FakeProc::new("loginuid");
+        // A guardian's `sudo -u ward rsync`, from their own session and from
+        // a system unit: the guardian's login uid.
+        p.add(
+            61,
+            1,
+            WARD,
+            "/user.slice/user-1000.slice/session-3.scope",
+            "rsync",
+        );
+        p.set_loginuid(61, Some(1000));
+        p.add(62, 1, WARD, "/system.slice/backup.service", "rsync");
+        p.set_loginuid(62, Some(1000));
+        // A service with User=ward, and a container process whose uid
+        // matches: no login uid, and not a job scheduler.
+        p.add(63, 1, WARD, "/system.slice/sync.service", "sync");
+        p.set_loginuid(63, None);
+        p.add(64, 1, WARD, "/machine.slice/libpod-ab.scope", "nginx");
+        p.set_loginuid(64, None);
+        // Even with the ward's login uid, another user's slice or a session
+        // scope elsewhere is spared.
+        p.add(65, 1, WARD, "/user.slice/user-1000.slice/app.slice/x", "x");
+        p.set_loginuid(65, Some(WARD));
+        p.add(66, 1, WARD, "/system.slice/session-9.scope", "x");
+        p.set_loginuid(66, Some(WARD));
+        // The ward's cron job without pam_loginuid, and their `at` job.
+        p.add(67, 1, WARD, "/system.slice/cron.service", "sh");
+        p.set_loginuid(67, None);
+        p.add(68, 1, WARD, "/system.slice/atd.service", "sh");
+        p.set_loginuid(68, None);
+        // The ward's login uid in some other system cgroup.
+        p.add(69, 1, WARD, "/system.slice/x.service", "x");
+        let mut pids: Vec<u32> = sweep(p.root(), &[WARD], &warden(), |_| true)
+            .iter()
+            .map(|k| k.2)
+            .collect();
+        pids.sort();
+        assert_eq!(pids, vec![67, 68, 69]);
     }
 
     #[test]
@@ -197,6 +276,7 @@ mod tests {
             start_time: 1,
             cgroup: Some("/system.slice/charterd.service".into()),
             name: "pactl".into(),
+            loginuid: Some(WARD),
         };
         assert!(!is_escapee(&f, WARD, &w, false));
         // An unreadable cgroup is left alone.
@@ -217,6 +297,7 @@ mod tests {
             start_time: 1,
             cgroup: Some("/system.slice/cron.service".into()),
             name: "sh".into(),
+            loginuid: Some(WARD),
         };
         assert!(is_escapee(&f, WARD, &w, false));
         assert!(!is_escapee(&f, WARD, &w, true));
