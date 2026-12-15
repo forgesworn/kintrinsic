@@ -1348,24 +1348,32 @@ mod real {
     }
     /// Root-owned content-addressed exec store. A binary lives at
     /// `<base>/approved/<sha256>/run` and its launcher at
-    /// `<base>/applications/<sha256>.desktop`. `admit` re-hashes the **copied**
+    /// `/usr/share/applications/charter-approved-<sha256>.desktop`, where the
+    /// ward's menu looks (`<base>/applications` for tests). `admit` re-hashes the **copied**
     /// bytes (TOCTOU close) and stores under the sha256 filename — `meta.name`
     /// is validated and only ever reaches the desktop-entry `Name=`, never a
     /// path. The production root is `/var/lib/charter`, matching the fapolicyd
-    /// allow-anchor and the `charter-setup` 0700 dir.
+    /// allow-anchor; hardening sets `approved/` to 0711 on each admit.
     ///
     /// `harden` (on for `Default`, off for `with_base` tests) drives the
-    /// root-only belt-and-braces: store binaries read-only and `chattr +i`
-    /// immutable so the managed user cannot tamper with or unlink them. These
-    /// are best-effort (ignored when unprivileged) and VM-verified.
+    /// root-only belt-and-braces: the store is traversable but not listable
+    /// (`approved/` 0711), each entry and binary is root-owned 0755, so the
+    /// ward can run what was approved but change none of it, and the binary
+    /// is `chattr +i` immutable. `chattr` is best-effort (ignored when
+    /// unprivileged).
     pub struct RealApprovedExecStore {
         base: PathBuf,
+        apps: PathBuf,
         harden: bool,
     }
+    /// Where an approved program's launcher goes: a directory every desktop
+    /// menu reads (and charterd's unit can write).
+    const APPROVED_LAUNCHER_DIR: &str = "/usr/share/applications";
     impl Default for RealApprovedExecStore {
         fn default() -> Self {
             Self {
                 base: CHARTER_BASE.into(),
+                apps: APPROVED_LAUNCHER_DIR.into(),
                 harden: true,
             }
         }
@@ -1374,22 +1382,34 @@ mod real {
         /// Test/override constructor: redirect the store root and skip the
         /// root-only hardening (so headless tests run unprivileged + clean up).
         pub fn with_base(base: impl Into<PathBuf>) -> Self {
+            let base = base.into();
             Self {
-                base: base.into(),
+                apps: base.join("applications"),
+                base,
                 harden: false,
+            }
+        }
+        /// [`with_base`](Self::with_base) with the modes applied, so a test
+        /// can check what another uid may do with the result.
+        #[cfg(test)]
+        fn with_base_hardened(base: impl Into<PathBuf>) -> Self {
+            Self {
+                harden: true,
+                ..Self::with_base(base)
             }
         }
         fn store_dir(&self) -> PathBuf {
             self.base.join("approved")
         }
         fn apps_dir(&self) -> PathBuf {
-            self.base.join("applications")
+            self.apps.clone()
         }
         fn bin_path(&self, sha256_hex: &str) -> PathBuf {
             self.store_dir().join(sha256_hex).join("run")
         }
         fn launcher_path(&self, sha256_hex: &str) -> PathBuf {
-            self.apps_dir().join(format!("{sha256_hex}.desktop"))
+            self.apps_dir()
+                .join(format!("charter-approved-{sha256_hex}.desktop"))
         }
         /// Best-effort `chattr +i/-i` (root-only; ignored otherwise).
         fn set_immutable(&self, path: &Path, immutable: bool) {
@@ -1491,10 +1511,15 @@ mod real {
                 let _ = fs::remove_file(&staging);
                 return Err(io_err("rename admitted binary", e));
             }
-            // Root-only hardening: owner read+exec only, then immutable.
+            // Hardening: the ward may traverse the store and run this entry,
+            // never list, write or replace anything; then immutable.
             if self.harden {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o500));
+                let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o711));
+                if let Some(entry) = dst.parent() {
+                    let _ = fs::set_permissions(entry, fs::Permissions::from_mode(0o755));
+                }
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             }
             self.set_immutable(&dst, true);
             Ok(())
@@ -2232,6 +2257,53 @@ mod real {
             assert!(matches!(err, SysError::NotFound));
         }
 
+        /// An approved program must be runnable by the ward, who is not its
+        /// owner: the store traversable, the entry and binary readable and
+        /// executable by others, and none of it writable by them.
+        #[test]
+        fn a_hardened_store_is_runnable_by_another_uid() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = tmp("exec-hardened");
+            let ops = RealApprovedExecStore::with_base_hardened(&base);
+            let src = base.join("src.sh");
+            fs::create_dir_all(&base).unwrap();
+            let script = b"#!/bin/sh\necho approved-ok\n";
+            fs::write(&src, script).unwrap();
+            let sha = sha_hex(script);
+            let meta = AdmitMeta {
+                name: "Game".into(),
+                size: script.len() as u64,
+                origin: None,
+            };
+            block_on(ops.admit(src.to_str().unwrap(), &sha, &meta)).unwrap();
+            let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let store = base.join("approved");
+            let entry = store.join(&sha);
+            let run = entry.join("run");
+            assert_eq!(mode(&store), 0o711, "traversable, not listable");
+            assert_eq!(mode(&entry), 0o755);
+            assert_eq!(mode(&run), 0o755);
+            // Another uid: execute on every directory, read+execute on the
+            // binary, write on none.
+            assert_eq!(mode(&store) & 0o007, 0o001);
+            assert_eq!(mode(&entry) & 0o007, 0o005);
+            assert_eq!(mode(&run) & 0o007, 0o005);
+            // And it really runs, as whoever this test runs as; as root,
+            // also as an unprivileged account.
+            let out = Command::new(&run).output().unwrap();
+            assert_eq!(out.stdout, b"approved-ok\n");
+            if unsafe { libc::geteuid() } == 0 {
+                let out = Command::new("runuser")
+                    .args(["-u", "nobody", "--"])
+                    .arg(&run)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.stdout, b"approved-ok\n");
+            }
+            block_on(ops.remove(&sha)).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+
         #[test]
         fn approved_launcher_then_remove() {
             let base = tmp("exec-launch");
@@ -2248,7 +2320,9 @@ mod real {
             block_on(ops.admit(src.to_str().unwrap(), &sha, &meta)).unwrap();
             block_on(ops.launcher(&sha, "SuperTuxKart")).unwrap();
 
-            let desktop = base.join("applications").join(format!("{sha}.desktop"));
+            let desktop = base
+                .join("applications")
+                .join(format!("charter-approved-{sha}.desktop"));
             let body = fs::read_to_string(&desktop).unwrap();
             assert!(body.contains("Name=SuperTuxKart"));
             // Exec= points at the stored sha256 path, never the display name.
