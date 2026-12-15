@@ -22,7 +22,7 @@ admins() { usable_other_admins "$1" | tr '\n' ' ' | sed 's/ $//'; }
 is() { [ "$1" = "$2" ]; }
 has() { [[ "$1" == *"$2"* ]]; }
 
-mkdir -p "$WORK/etc"
+mkdir -p "$WORK/etc" "$WORK/run"
 cat > "$WORK/etc/passwd" <<'P'
 root:x:0:0:root:/root:/bin/bash
 kid:x:1001:1001::/srv/kid:/bin/bash
@@ -311,6 +311,36 @@ run_setup --cron-guard "$ME"
 printf 'someone made a new one\n' > "$WORK/var/spool/cron/crontabs/$ME"
 run_setup --undo-cron-all; rc=$?
 check "a failed undo is reported and the saved job stays" bash -c "[ $rc -ne 0 ] && grep -q '^x' '$WORK/var/lib/charter/cron-guard/$ME/crontab'"
+
+echo
+echo "== one run at a time =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+mkdir -p "$WORK/run" "$WORK/stub"
+# Anything that would change the system records itself and fails.
+for c in sudo gpasswd usermod groupadd groupdel systemctl zenity loginctl install; do
+    printf '#!/bin/sh\necho %s >> "%s/stub-calls"\nexit 1\n' "$c" "$WORK" > "$WORK/stub/$c"
+    chmod 0755 "$WORK/stub/$c"
+done
+rm -f "$WORK/stub-calls"
+run_locked() { env -u DISPLAY PATH="$WORK/stub:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" > "$WORK/out" 2>&1; }
+( exec 8>>"$WORK/run/kintrinsic-setup.lock"; flock 8; exec sleep 60 ) &
+holder=$!
+for _ in $(seq 1 50); do flock -n "$WORK/run/kintrinsic-setup.lock" true || break; sleep 0.1; done
+run_locked --cron-guard "$ME"; rc=$?
+check "--cron-guard while another run holds the lock says so and changes nothing" \
+    bash -c "[ $rc -ne 0 ] && [ ! -e '$WORK/etc/cron.deny' ] && grep -q 'another charter-setup is running' '$WORK/out'"
+run_locked "$ME"; rc=$?
+check "setup while another run holds the lock stops before reading or changing anything" \
+    bash -c "[ $rc -ne 0 ] && grep -q 'another Kintrinsic setup is running' '$WORK/out' && [ ! -e '$WORK/stub-calls' ]"
+CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" --cron-guard-auto "$ME" > "$WORK/out" 2>&1 &
+waiter=$!
+sleep 1
+check "the package's own run waits for the lock" bash -c "kill -0 $waiter && [ ! -e '$WORK/etc/cron.deny' ]"
+kill "$holder"; wait "$holder" 2>/dev/null
+wait "$waiter"; rc=$?
+check "and then does its work" bash -c "[ $rc -eq 0 ] && grep -qx '$ME' '$WORK/etc/cron.deny' && grep -q 'waiting for another' '$WORK/out'"
+run_setup --unmanage "$ME"
 
 echo
 echo "== the note about moved jobs =="

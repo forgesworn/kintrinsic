@@ -323,6 +323,21 @@ _cron_state_dir() { printf '%s' "$SETUP_ROOT/var/lib/charter/cron-guard"; }
 _state_file() { printf '%s/%s.state' "$(_cron_state_dir)" "$1"; }
 _optout_file() { printf '%s/%s.optout' "$(_cron_state_dir)" "$1"; }
 
+# One run at a time: every mode that changes anything holds this lock from
+# before it reads the starting state, so two runs cannot undo each other.
+# Root-owned, under /run.
+SETUP_LOCK="$SETUP_ROOT/run/kintrinsic-setup.lock"
+
+# take_setup_lock [wait]: hold SETUP_LOCK until this run ends. Fails at once
+# if another run holds it; with `wait` (the package's own runs), waits.
+take_setup_lock() {
+    exec 9>>"$SETUP_LOCK" || return 1
+    flock -n 9 && return 0
+    [ "${1:-}" = wait ] || return 1
+    echo "charter-setup: waiting for another charter-setup run to finish..." >&2
+    flock 9
+}
+
 # say <message>: to stderr and the log, never fatal (the terminal may be gone).
 say() {
     { printf 'charter-setup: %s\n' "$*" >&2; } 2>/dev/null || true
@@ -649,6 +664,10 @@ if [ -n "$CRON_MODE" ]; then
         echo "charter-setup: must be run as root." >&2
         exit 1
     fi
+    case "$CRON_MODE" in
+        apply-auto|undo-all) take_setup_lock wait || fail "could not take $SETUP_LOCK" ;;
+        *) take_setup_lock || fail "another charter-setup is running right now. Nothing was changed; run this again once it has finished." ;;
+    esac
     if [ "$CRON_MODE" = undo-all ]; then
         cron_guard_undo_all || {
             say "some cron/at restrictions could not be undone; saved jobs stay under /var/lib/charter/cron-guard/"
@@ -707,6 +726,8 @@ if [ -z "$MANAGED_USER" ]; then
     exit 2
 fi
 id "$MANAGED_USER" >/dev/null 2>&1 || fail "user '$MANAGED_USER' does not exist"
+take_setup_lock \
+    || fail "another Kintrinsic setup is running right now. Nothing was changed; run setup again once it has finished."
 
 # Brick guard: never lock down the machine's ONLY administrator. charter-setup
 # strips the chosen account out of the admin groups, so doing that to the sole
@@ -950,6 +971,9 @@ elif [ -f /etc/fapolicyd/rules.d/72-kintrinsic-applock.rules ] && [ -x /usr/sbin
         echo "charter-setup: WARN the app lock does NOT cover \"$MANAGED_USER\" (see above); the guardian's app will show it as not armed. Fix the reason and run 'charter-applock refresh'."
     fi
 fi
+
+# Nothing below changes this setup's state; let a waiting run go ahead.
+exec 9>&-
 
 NOEXEC_NOTE=""
 CRON_NOTE="$(cron_note_for "$MANAGED_USER")"
