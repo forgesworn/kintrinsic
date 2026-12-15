@@ -287,7 +287,18 @@ pub fn locked_tick(
     mut kill: impl FnMut(&ProcFacts) -> bool,
 ) -> Vec<(OwnerVerdict, ProcFacts, bool)> {
     let mut out = Vec::new();
-    for pid in running_playback_owners(asound) {
+    let mut seen = Vec::new();
+    for owner in running_playback_owners(asound) {
+        // ALSA records the thread that opened the stream, which may not be
+        // the process: judge and kill its thread group (a pidfd refuses a
+        // thread id).
+        let Some(pid) = proc_facts::thread_group(proc_root, owner) else {
+            continue;
+        };
+        if seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
         let Some(f) = proc_facts::read_facts(proc_root, pid) else {
             continue;
         };
@@ -536,6 +547,31 @@ mod tests {
         );
         assert_eq!(killed, vec![500]);
         assert_eq!(out.len(), 2);
+        // The stream's owner may be a thread of the server: its process is
+        // the one judged and killed.
+        p.add_thread(501, 500);
+        put(
+            "card0/pcm0p/sub0/status",
+            "state: RUNNING\nowner_pid   : 501\n",
+        );
+        let mut killed = Vec::new();
+        locked_tick(
+            asound.root(),
+            p.root(),
+            WARD,
+            |pid| {
+                if pid == 500 {
+                    (Some("/usr/bin/pipewire".into()), Some(0))
+                } else {
+                    (None, None)
+                }
+            },
+            |f| {
+                killed.push(f.pid);
+                true
+            },
+        );
+        assert_eq!(killed, vec![500]);
         assert!(out
             .iter()
             .any(|(v, f, _)| *v == OwnerVerdict::Report && f.pid == 600));

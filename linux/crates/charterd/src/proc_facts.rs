@@ -66,6 +66,13 @@ pub fn parse_loginuid(doc: &str) -> Option<u32> {
     doc.trim().parse::<u32>().ok().filter(|u| *u != u32::MAX)
 }
 
+/// The thread group (process) a pid belongs to: itself for a process, its
+/// leader for a thread id. `None` if it has gone or is unreadable.
+pub fn thread_group(root: &Path, pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(root.join(pid.to_string()).join("status")).ok()?;
+    status_field(&status, "Tgid:")?.parse().ok()
+}
+
 fn status_field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
     status
         .lines()
@@ -231,7 +238,7 @@ pub(crate) mod fake {
             std::fs::write(
                 d.join("status"),
                 format!(
-                    "Name:\t{name}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\n",
+                    "Name:\t{name}\nTgid:\t{pid}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\n",
                     uids[0], uids[1], uids[2], uids[0]
                 ),
             )
@@ -246,6 +253,19 @@ pub(crate) mod fake {
             std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
             // A session's processes carry the uid that logged in.
             self.set_loginuid(pid, Some(uids[0]));
+        }
+
+        /// Add thread `tid` of process `leader` (which must exist): its own
+        /// entry, as `/proc/<tid>` reads, with the leader's ids.
+        pub fn add_thread(&self, tid: u32, leader: u32) {
+            let from = self.dir.join(leader.to_string());
+            let to = self.dir.join(tid.to_string());
+            std::fs::create_dir_all(&to).unwrap();
+            for f in ["stat", "cgroup", "loginuid"] {
+                let _ = std::fs::copy(from.join(f), to.join(f));
+            }
+            let status = std::fs::read_to_string(from.join("status")).unwrap();
+            std::fs::write(to.join("status"), status).unwrap();
         }
 
         /// Set (`None`: unset, as the kernel writes it) a process's login uid.
