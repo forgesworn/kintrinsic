@@ -140,6 +140,9 @@ pub struct InboxRead {
     /// `charter_sys::relay::WindowRead`. While false, the caller must not
     /// move its `since` past this window.
     pub complete: bool,
+    /// Seconds a relay could not serve in full, by relay: see
+    /// `charter_sys::relay::WindowRead::flooded`.
+    pub flooded: Vec<(String, u64)>,
 }
 
 /// The device transport. Holds the machine secret (for ECDH + sealing) and the
@@ -566,6 +569,7 @@ impl<R: RelayTransport, E: Entropy> CharterTransport<R, E> {
         Ok(InboxRead {
             events,
             complete: read.complete,
+            flooded: read.flooded,
         })
     }
 

@@ -88,6 +88,11 @@ pub struct WindowRead {
     /// At least one relay was read across the whole window. When false the
     /// caller must not treat the window as seen: ask for it again.
     pub complete: bool,
+    /// Seconds a relay could not serve in full this read, by relay: a page
+    /// of that second alone was full, so events in it may be unread. The
+    /// relay keeps each in its gaps and asks for it again on later reads;
+    /// while one lies inside the window, that relay's read is not complete.
+    pub flooded: Vec<(RelayUrl, u64)>,
 }
 
 /// The relay transport port. Multi-relay: publish fans out (per-relay outcome),
@@ -105,8 +110,10 @@ pub trait RelayTransport: Send + Sync {
     /// each relay, wherever an earlier call stopped short of it: a relay that
     /// caps its pages, a ceiling, an error or a missing `EOSE` can end a read
     /// early, and what it left unread is fetched on later calls alongside the
-    /// newest events. [`WindowRead::complete`] is true only when at least
-    /// one relay was read from `until` all the way down to `since`.
+    /// newest events. A second too full to page through stays owed (see
+    /// [`WindowRead::flooded`]). [`WindowRead::complete`] is true only when
+    /// at least one relay was read from `until` all the way down to `since`
+    /// with nothing in it left owed.
     ///
     /// Default: [`Self::query`], taken as complete (a store with no paging,
     /// such as the mock relay).
@@ -118,6 +125,7 @@ pub trait RelayTransport: Send + Sync {
         Ok(WindowRead {
             events: self.query(relays, filter).await?,
             complete: true,
+            flooded: Vec::new(),
         })
     }
     /// Optional: persist nothing — relays are stateless to us.
@@ -521,12 +529,53 @@ mod real {
         At(u64),
     }
 
-    /// What a relay still owes us after an incomplete read: `[floor, until]`.
+    /// A stretch `[floor, until]` (inclusive) a relay still owes us.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Gap {
-        floor: Option<u64>,
+        floor: u64,
         until: u64,
     }
+
+    /// What one relay owes for one window shape: `known` spans every window
+    /// asked of it so far, and inside it everything is read except `gaps`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct Owed {
+        known: Option<Gap>,
+        gaps: Vec<Gap>,
+    }
+
+    impl Owed {
+        /// Everything owed for a window `[since, until]`: the gaps, and any
+        /// part of the window never asked for before.
+        fn for_window(&self, since: u64, until: u64) -> Vec<Gap> {
+            let mut owed = self.gaps.clone();
+            let window = vec![Gap {
+                floor: since,
+                until,
+            }];
+            owed.extend(match self.known {
+                Some(k) => subtract(window, k.floor, k.until),
+                None => window,
+            });
+            normalise(owed)
+        }
+    }
+
+    /// A page holding only one second, with at least this many events in
+    /// it, is taken as a second the relay could not serve in full. A
+    /// relay's own page cap is never below this, and a guardian's wraps to
+    /// one machine never come close to sharing one second this densely, so
+    /// such a page is a flood (or a relay stopping at its cap) and the
+    /// events it left out cannot be paged to: `until` cannot split a second.
+    const FLOODED_SECOND_EVENTS: usize = 100;
+
+    /// Gaps one relay keeps per window shape. Past this the two nearest are
+    /// merged into one wider gap: a gap is never dropped to make room.
+    const MAX_GAPS_PER_RELAY: usize = 16;
+
+    /// A gap older than this is forgotten: the deepest look-back any poll
+    /// makes (`charter-transport`'s `CLAUSE_WRAP_MAX_AGE_SECS`, 30 days).
+    const GAP_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
     /// Read `filter` from `top` down to `floor`, newest first, a page at a
     /// time, using at most `pages` pages, into `out` (new ids only, by
@@ -538,9 +587,13 @@ mod real {
     /// that brought a new id the next asks `until` the oldest `created_at`
     /// seen (inclusive: a second the relay split is read again, deduplicated).
     /// The read is done when a page brings nothing new. A page of one second
-    /// that brings nothing new steps below that second once first, and a page
+    /// that brings nothing new steps below that second first, and a page
     /// whose events all fall outside our filter means the relay ignored a
     /// bound: that read is not done.
+    ///
+    /// A one-second page (or a page asked for one second only) holding
+    /// [`FLOODED_SECOND_EVENTS`] or more events puts that second in
+    /// `floods`: the read still steps below it, but the second stays owed.
     ///
     /// Only the call's first page may fail the read (`Err`); a later failure,
     /// a missing `EOSE` or a ceiling leaves it unfinished at `end`.
@@ -555,6 +608,7 @@ mod real {
         seen: &mut std::collections::HashSet<charter_primitives::EventId>,
         out: &mut Vec<NostrEvent>,
         end: &mut ReadEnd,
+        floods: &mut Vec<u64>,
         signer: Option<&dyn crate::signer::MachineSigner>,
         url: &str,
     ) -> Result<(), String>
@@ -597,8 +651,10 @@ mod real {
             let mut got = Vec::new();
             let result = read_page(ws, &sub, &page_filter, &mut got, spent, signer, url).await;
             let _ = ws.send(Message::text(close_message(&sub))).await;
+            let single = floor.is_some() && floor == until;
             let oldest = got.iter().map(|e| e.created_at).min();
-            let one_second = oldest.is_some() && got.iter().all(|e| Some(e.created_at) == oldest);
+            let one_second =
+                single || (oldest.is_some() && got.iter().all(|e| Some(e.created_at) == oldest));
             let matched = got.len();
             let mut new = 0usize;
             for ev in got {
@@ -622,18 +678,25 @@ mod real {
                 *end = ReadEnd::Done;
                 return Ok(());
             }
-            if new == 0 {
+            if new == 0 || single {
                 if page.served > matched {
                     // Served, but outside what we asked for: not a read we
                     // can call finished.
                     return Ok(());
                 }
                 match oldest {
-                    Some(o) if one_second && !stepped && floor.is_none_or(|f| o > f) => {
-                        stepped = true;
-                        until = Some(o - 1);
-                        *end = ReadEnd::At(o - 1);
-                        continue;
+                    Some(o) if one_second => {
+                        if matched >= FLOODED_SECOND_EVENTS && !floods.contains(&o) {
+                            floods.push(o);
+                        }
+                        if !stepped && floor.is_none_or(|f| o > f) {
+                            stepped = true;
+                            until = Some(o - 1);
+                            *end = ReadEnd::At(o - 1);
+                            continue;
+                        }
+                        *end = ReadEnd::Done;
+                        return Ok(());
                     }
                     _ => {
                         *end = ReadEnd::Done;
@@ -648,21 +711,111 @@ mod real {
     }
 
     /// One relay's read of a window: the newest events first, then, while
-    /// that falls short, the relay's outstanding [`Gap`] from where an
-    /// earlier read stopped. The newest read gets every page when there is
-    /// no gap and [`NEWEST_PAGES_WITH_GAP`] when there is one; the backfill
-    /// gets the rest.
+    /// that falls short, whatever the relay still owes, newest first: its
+    /// [`Gap`]s from earlier reads and the rest of this window. The newest
+    /// read gets every page when the relay owes nothing and
+    /// [`NEWEST_PAGES_WITH_GAP`] when it does; the backfill gets the rest.
     #[derive(Debug)]
     struct WindowProgress {
         newest: ReadEnd,
-        backfill: Option<ReadEnd>,
+        /// Each stretch backfilled, and where its read stopped.
+        backfill: Vec<(Gap, ReadEnd)>,
+        /// Seconds found flooded this read (see [`FLOODED_SECOND_EVENTS`]).
+        floods: Vec<u64>,
+    }
+
+    impl WindowProgress {
+        fn new(filter: &Filter) -> Self {
+            Self {
+                newest: ReadEnd::At(filter.until.unwrap_or(u64::MAX)),
+                backfill: Vec::new(),
+                floods: Vec::new(),
+            }
+        }
+    }
+
+    /// A window's `[since, until]` as plain bounds.
+    fn bounds(filter: &Filter) -> (u64, u64) {
+        (filter.since.unwrap_or(0), filter.until.unwrap_or(u64::MAX))
+    }
+
+    /// `gaps` less `[lo, hi]`.
+    fn subtract(gaps: Vec<Gap>, lo: u64, hi: u64) -> Vec<Gap> {
+        let mut out = Vec::with_capacity(gaps.len() + 1);
+        for g in gaps {
+            if g.until < lo || g.floor > hi {
+                out.push(g);
+                continue;
+            }
+            if g.floor < lo {
+                out.push(Gap {
+                    floor: g.floor,
+                    until: lo - 1,
+                });
+            }
+            if g.until > hi {
+                out.push(Gap {
+                    floor: hi + 1,
+                    until: g.until,
+                });
+            }
+        }
+        out
+    }
+
+    /// What a read covered, taken off `gaps`: everything above where it
+    /// stopped, or all of `[lo, hi]` when it finished.
+    fn take_read(gaps: Vec<Gap>, lo: u64, hi: u64, end: ReadEnd) -> Vec<Gap> {
+        match end {
+            ReadEnd::Done => subtract(gaps, lo, hi),
+            ReadEnd::At(x) if x < hi => subtract(gaps, x.saturating_add(1).max(lo), hi),
+            ReadEnd::At(_) => gaps,
+        }
+    }
+
+    /// Sort `gaps` and join any that overlap or touch.
+    fn normalise(mut gaps: Vec<Gap>) -> Vec<Gap> {
+        gaps.sort_by_key(|g| (g.floor, g.until));
+        let mut out: Vec<Gap> = Vec::with_capacity(gaps.len());
+        for g in gaps {
+            match out.last_mut() {
+                Some(last) if g.floor <= last.until.saturating_add(1) => {
+                    last.until = last.until.max(g.until);
+                }
+                _ => out.push(g),
+            }
+        }
+        out
+    }
+
+    /// Forget what is older than [`GAP_MAX_AGE_SECS`], then, while there are
+    /// more than [`MAX_GAPS_PER_RELAY`], merge the two nearest neighbours.
+    /// `gaps` must be normalised.
+    fn bound_gaps(gaps: Vec<Gap>, now: u64) -> Vec<Gap> {
+        let oldest = now.saturating_sub(GAP_MAX_AGE_SECS);
+        let mut gaps: Vec<Gap> = gaps
+            .into_iter()
+            .filter(|g| g.until >= oldest)
+            .map(|g| Gap {
+                floor: g.floor.max(oldest),
+                until: g.until,
+            })
+            .collect();
+        while gaps.len() > MAX_GAPS_PER_RELAY {
+            let i = (0..gaps.len() - 1)
+                .min_by_key(|&i| gaps[i + 1].floor - gaps[i].until)
+                .expect("at least two gaps");
+            gaps[i].until = gaps[i + 1].until;
+            gaps.remove(i + 1);
+        }
+        gaps
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn read_window<S, E>(
         ws: &mut S,
         filter: &Filter,
-        gap: Option<Gap>,
+        owed: &Owed,
         out: &mut Vec<NostrEvent>,
         progress: &mut WindowProgress,
         signer: Option<&dyn crate::signer::MachineSigner>,
@@ -675,10 +828,10 @@ mod real {
     {
         let mut spent = Spent::default();
         let mut seen = std::collections::HashSet::new();
-        let newest_pages = if gap.is_some() {
-            NEWEST_PAGES_WITH_GAP
-        } else {
+        let newest_pages = if owed.gaps.is_empty() {
             MAX_PAGES_PER_QUERY
+        } else {
+            NEWEST_PAGES_WITH_GAP
         };
         read_down(
             ws,
@@ -690,70 +843,85 @@ mod real {
             &mut seen,
             out,
             &mut progress.newest,
+            &mut progress.floods,
             signer,
             url,
         )
         .await?;
-        let Some(g) = gap.filter(|_| progress.newest != ReadEnd::Done) else {
-            return Ok(());
-        };
-        let mut back = ReadEnd::At(g.until);
-        progress.backfill = Some(back);
-        let left = MAX_PAGES_PER_QUERY.saturating_sub(spent.pages);
-        let r = read_down(
-            ws,
-            filter,
-            g.floor,
-            Some(g.until),
-            left,
-            &mut spent,
-            &mut seen,
-            out,
-            &mut back,
-            signer,
-            url,
-        )
-        .await;
-        progress.backfill = Some(back);
-        // The newest read already reached this relay: a backfill failure
-        // only leaves the gap where it is.
-        let _ = r;
+        // Still owed, less what the newest read covered. Newest first.
+        let (since, until) = bounds(filter);
+        let owed = owed.for_window(since, until);
+        let mut owed = normalise(take_read(owed, since, until, progress.newest));
+        owed.reverse();
+        for g in owed {
+            let left = MAX_PAGES_PER_QUERY.saturating_sub(spent.pages);
+            if left == 0 || spent.exhausted() {
+                break;
+            }
+            progress.backfill.push((g, ReadEnd::At(g.until)));
+            let (_, end) = progress.backfill.last_mut().expect("just pushed");
+            // The newest read already reached this relay: a backfill
+            // failure only leaves the stretch owed.
+            let _ = read_down(
+                ws,
+                filter,
+                Some(g.floor),
+                Some(g.until),
+                left,
+                &mut spent,
+                &mut seen,
+                out,
+                end,
+                &mut progress.floods,
+                signer,
+                url,
+            )
+            .await;
+        }
         Ok(())
     }
 
-    /// A relay's gap after a read, and whether that read covered the window
-    /// in full. The newest read reaching the window's `since` is the whole
-    /// window, whatever gap the relay had. Otherwise the gap continues from
-    /// where its backfill stopped (its floor lowered to this window's
-    /// `since`), or, with no gap or a backfill that finished, opens below
-    /// where the newest read stopped.
-    fn settle(
-        gap: Option<Gap>,
-        since: Option<u64>,
-        progress: &WindowProgress,
-    ) -> (Option<Gap>, bool) {
-        let ReadEnd::At(stopped) = progress.newest else {
-            return (None, true);
-        };
-        let lower = |f: Option<u64>| match (f, since) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            _ => None,
-        };
-        let next = match (gap, progress.backfill) {
-            (Some(g), Some(ReadEnd::At(at))) => Gap {
-                floor: lower(g.floor),
-                until: at,
+    /// What a relay owes after a read, and whether that read covered the
+    /// window in full. What it owed for the window (see
+    /// [`Owed::for_window`]) less every stretch a read covered, plus each
+    /// flooded second; the window is complete for this relay only when none
+    /// of that lies inside it. A read that never happened (an unreachable
+    /// relay) covers nothing, so the whole window stays owed. The gaps are
+    /// bounded (see [`bound_gaps`]).
+    fn settle(before: &Owed, filter: &Filter, progress: &WindowProgress, now: u64) -> (Owed, bool) {
+        let (since, until) = bounds(filter);
+        let mut owed = take_read(
+            before.for_window(since, until),
+            since,
+            until,
+            progress.newest,
+        );
+        for (g, end) in &progress.backfill {
+            owed = take_read(owed, g.floor, g.until, *end);
+        }
+        owed.extend(progress.floods.iter().map(|&t| Gap { floor: t, until: t }));
+        let owed = normalise(owed);
+        let complete = !owed.iter().any(|g| g.floor <= until && g.until >= since);
+        let oldest = now.saturating_sub(GAP_MAX_AGE_SECS);
+        let known = match before.known {
+            Some(k) => Gap {
+                floor: k.floor.min(since),
+                until: k.until.max(until),
             },
-            (Some(g), None) => Gap {
-                floor: lower(g.floor),
-                until: g.until,
-            },
-            _ => Gap {
+            None => Gap {
                 floor: since,
-                until: stopped,
+                until,
             },
         };
-        (Some(next), false)
+        let known = (known.until >= oldest).then_some(Gap {
+            floor: known.floor.max(oldest),
+            until: known.until,
+        });
+        let after = Owed {
+            known,
+            gaps: bound_gaps(owed, now),
+        };
+        (after, complete)
     }
 
     fn unix_now() -> u64 {
@@ -874,9 +1042,9 @@ mod real {
     pub struct RealRelayTransport {
         timeout: Duration,
         auth_signer: Option<std::sync::Arc<dyn crate::signer::MachineSigner>>,
-        /// Each relay's outstanding [`Gap`] per window shape, in memory: a
+        /// Each relay's outstanding [`Gap`]s per window shape, in memory: a
         /// restart begins again from the caller's `since`.
-        gaps: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Gap>>>,
+        gaps: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Owed>>>,
     }
     impl Default for RealRelayTransport {
         fn default() -> Self {
@@ -1049,6 +1217,7 @@ mod real {
                     &mut Default::default(),
                     &mut out,
                     &mut end,
+                    &mut Vec::new(),
                     self.auth_signer.as_deref(),
                     url,
                 ),
@@ -1064,31 +1233,42 @@ mod real {
         }
     }
 
+    /// One relay's part of a [`RelayTransport::query_window`] read.
+    #[derive(Debug, Default)]
+    struct RelayWindow {
+        events: Vec<NostrEvent>,
+        complete: bool,
+        floods: Vec<u64>,
+    }
+
     impl RealRelayTransport {
-        /// [`Self::query_one`] for a window: resumes this relay's gap, and
+        /// [`Self::query_one`] for a window: resumes this relay's gaps, and
         /// says whether this read covered the whole window.
         async fn window_one(
             &self,
             url: &RelayUrl,
             filter: &Filter,
-        ) -> Result<(Vec<NostrEvent>, bool), RelayIoError> {
+        ) -> Result<RelayWindow, RelayIoError> {
             let key = gap_key(url, filter);
-            let gap = self.gaps.lock().expect("gaps lock").get(&key).copied();
+            let owed = self
+                .gaps
+                .lock()
+                .expect("gaps lock")
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
             let mut ws = self
                 .connect_one(url)
                 .await
                 .map_err(|e| RelayIoError::Unreachable(format!("{url}: {e}")))?;
             let mut out = Vec::new();
-            let mut progress = WindowProgress {
-                newest: ReadEnd::At(filter.until.unwrap_or(u64::MAX)),
-                backfill: None,
-            };
+            let mut progress = WindowProgress::new(filter);
             let result = tokio::time::timeout(
                 self.timeout,
                 read_window(
                     &mut ws,
                     filter,
-                    gap,
+                    &owed,
                     &mut out,
                     &mut progress,
                     self.auth_signer.as_deref(),
@@ -1104,46 +1284,50 @@ mod real {
                 }
                 _ => {}
             }
-            let (next, complete) = settle(gap, filter.since, &progress);
-            let mut gaps = self.gaps.lock().expect("gaps lock");
-            match next {
-                Some(g) => gaps.insert(key, g),
-                None => gaps.remove(&key),
-            };
-            Ok((out, complete))
+            let (next, complete) = settle(&owed, filter, &progress, unix_now());
+            self.gaps.lock().expect("gaps lock").insert(key, next);
+            Ok(RelayWindow {
+                events: out,
+                complete,
+                floods: progress.floods,
+            })
         }
     }
 
-    /// Fold per-relay window reads: events deduplicated by id, and the
-    /// window covered when ANY relay read all of it. One good relay is
-    /// enough; a dead, flooded or lying one only keeps its own gap.
+    /// Fold per-relay window reads: events deduplicated by id, the window
+    /// covered when ANY relay read all of it, and every flooded second by
+    /// relay. One good relay is enough; a dead, flooded or lying one only
+    /// keeps its own gaps.
     fn fold_window(
-        relays: usize,
-        results: Vec<Result<(Vec<NostrEvent>, bool), RelayIoError>>,
+        relays: &[RelayUrl],
+        results: Vec<Result<RelayWindow, RelayIoError>>,
     ) -> Result<WindowRead, RelayIoError> {
         let mut seen = std::collections::HashSet::new();
-        let mut events = Vec::new();
-        let mut complete = false;
+        let mut read = WindowRead {
+            complete: relays.is_empty(),
+            ..WindowRead::default()
+        };
         let mut why = Vec::new();
-        for r in results {
+        for (url, r) in relays.iter().zip(results) {
             match r {
-                Ok((evs, done)) => {
-                    complete |= done;
-                    events.extend(evs.into_iter().filter(|e| seen.insert(e.id)));
+                Ok(w) => {
+                    read.complete |= w.complete;
+                    read.events
+                        .extend(w.events.into_iter().filter(|e| seen.insert(e.id)));
+                    read.flooded
+                        .extend(w.floods.into_iter().map(|t| (url.clone(), t)));
                 }
                 Err(RelayIoError::Unreachable(e)) => why.push(e),
             }
         }
-        if relays > 0 && why.len() == relays {
+        if !relays.is_empty() && why.len() == relays.len() {
             return Err(RelayIoError::Unreachable(format!(
-                "no relay reachable ({relays} tried): {}",
+                "no relay reachable ({} tried): {}",
+                relays.len(),
                 why.join("; ")
             )));
         }
-        Ok(WindowRead {
-            events,
-            complete: complete || relays == 0,
-        })
+        Ok(read)
     }
 
     #[async_trait]
@@ -1210,7 +1394,7 @@ mod real {
             filter: Filter,
         ) -> Result<WindowRead, RelayIoError> {
             let results = join_all(relays.iter().map(|r| self.window_one(r, &filter))).await;
-            fold_window(relays.len(), results)
+            fold_window(relays, results)
         }
     }
 
@@ -1847,16 +2031,13 @@ mod real {
         }
 
         /// One poll of one relay through `read_window` + `settle`.
-        async fn poll(relay: &mut FakeRelay, gap: &mut Option<Gap>) -> (Vec<NostrEvent>, bool) {
+        async fn poll(relay: &mut FakeRelay, owed: &mut Owed) -> (Vec<NostrEvent>, bool) {
             let mut out = Vec::new();
-            let mut progress = WindowProgress {
-                newest: ReadEnd::At(UNTIL),
-                backfill: None,
-            };
+            let mut progress = WindowProgress::new(&window());
             read_window(
                 relay,
                 &window(),
-                *gap,
+                owed,
                 &mut out,
                 &mut progress,
                 None,
@@ -1864,8 +2045,8 @@ mod real {
             )
             .await
             .unwrap();
-            let (next, complete) = settle(*gap, Some(SINCE), &progress);
-            *gap = next;
+            let (next, complete) = settle(owed, &window(), &progress, UNTIL);
+            *owed = next;
             (out, complete)
         }
 
@@ -1873,10 +2054,10 @@ mod real {
         async fn a_relay_capping_pages_at_500_is_read_to_the_end() {
             let all = events(1, 1_200, UNTIL - 1);
             let mut relay = FakeRelay::new(all.clone(), 500, true);
-            let mut gap = None;
+            let mut gap = Owed::default();
             let (got, complete) = poll(&mut relay, &mut gap).await;
             assert!(complete, "the whole window was read");
-            assert_eq!(gap, None);
+            assert_eq!(gap.gaps, Vec::new());
             assert_eq!(got.len(), all.len());
             assert!(relay.reqs.iter().all(|f| f["limit"] == PAGE_LIMIT));
             assert!(relay.reqs.len() <= MAX_PAGES_PER_QUERY);
@@ -1886,10 +2067,10 @@ mod real {
         async fn a_relay_capping_pages_at_100_is_finished_on_the_next_poll() {
             let all = events(1, 1_200, UNTIL - 1);
             let mut relay = FakeRelay::new(all.clone(), 100, true);
-            let mut gap = None;
+            let mut gap = Owed::default();
             let (first, complete) = poll(&mut relay, &mut gap).await;
             assert!(!complete, "eight pages of 100 cannot cover 1,200");
-            assert!(gap.is_some(), "where it stopped is kept");
+            assert!(!gap.gaps.is_empty(), "where it stopped is kept");
             let (second, _) = poll(&mut relay, &mut gap).await;
             let mut ids: std::collections::HashSet<EventId> = first.iter().map(|e| e.id).collect();
             ids.extend(second.iter().map(|e| e.id));
@@ -1900,16 +2081,23 @@ mod real {
         async fn a_relay_that_ignores_until_is_never_taken_as_read_in_full() {
             let all = events(1, 1_200, UNTIL - 1);
             let mut relay = FakeRelay::new(all, 500, false);
-            let mut gap = None;
+            let mut gap = Owed::default();
             for _ in 0..3 {
                 let (_, complete) = poll(&mut relay, &mut gap).await;
                 assert!(!complete);
             }
             assert!(relay.reqs.len() <= 3 * MAX_PAGES_PER_QUERY);
             // It does not hold the window open when another relay read it all.
-            let read = fold_window(2, vec![Ok((Vec::new(), false)), Ok((Vec::new(), true))]);
+            let relays = ["wss://a".to_string(), "wss://b".to_string()];
+            let part = |complete| {
+                Ok(RelayWindow {
+                    complete,
+                    ..RelayWindow::default()
+                })
+            };
+            let read = fold_window(&relays, vec![part(false), part(true)]);
             assert!(read.unwrap().complete);
-            let none = fold_window(2, vec![Ok((Vec::new(), false)), Ok((Vec::new(), false))]);
+            let none = fold_window(&relays, vec![part(false), part(false)]);
             assert!(!none.unwrap().complete);
         }
 
@@ -1919,7 +2107,7 @@ mod real {
             let (clause, _) = wrap_at(9_999_999, UNTIL - 6_000, SUB_ID);
             store.push(clause.clone());
             let mut relay = FakeRelay::new(store, 500, true);
-            let mut gap = None;
+            let mut gap = Owed::default();
             let (first, complete) = poll(&mut relay, &mut gap).await;
             assert!(!complete);
             assert!(!first.contains(&clause));
@@ -1927,25 +2115,189 @@ mod real {
             assert!(second.contains(&clause), "read on the second poll");
         }
 
-        #[tokio::test]
-        async fn a_page_of_one_second_that_brings_nothing_new_steps_below_it() {
-            let mut store: Vec<NostrEvent> =
-                (0..600).map(|i| wrap_at(i, 5_000, SUB_ID).0).collect();
+        /// 600 junk wraps in the second 5,000, newest first, and an older
+        /// wrap at 4,000, on a relay capping pages at 500.
+        fn flooded_store(
+            guardian_in_the_second: bool,
+        ) -> (Vec<NostrEvent>, NostrEvent, NostrEvent) {
+            let mut store: Vec<NostrEvent> = (0..600)
+                .map(|i| wrap_at(1_000 + i, 5_000, SUB_ID).0)
+                .collect();
+            // Its id sorts after every junk id: a relay ordering ties by id
+            // never serves it in a page of 500.
+            let (hidden, _) = wrap_at(9_000, 5_000, SUB_ID);
+            if guardian_in_the_second {
+                store.push(hidden.clone());
+            }
             let (older, _) = wrap_at(9_999, 4_000, SUB_ID);
             store.push(older.clone());
+            (store, hidden, older)
+        }
+
+        #[tokio::test]
+        async fn a_flooded_second_is_stepped_below_but_stays_owed() {
+            let (store, hidden, older) = flooded_store(true);
             let mut relay = FakeRelay::new(store, 500, true);
-            let mut gap = None;
-            let (got, complete) = poll(&mut relay, &mut gap).await;
-            assert!(got.contains(&older));
-            assert!(complete);
+            let mut gaps = Owed::default();
+            let (got, complete) = poll(&mut relay, &mut gaps).await;
+            assert!(got.contains(&older), "older events are still read");
             assert!(relay.reqs.iter().any(|f| f["until"] == 4_999));
+            assert!(!got.contains(&hidden));
+            assert!(
+                !complete,
+                "a second the relay could not serve in full is not read"
+            );
+            assert_eq!(
+                gaps.gaps,
+                vec![Gap {
+                    floor: 5_000,
+                    until: 5_000
+                }]
+            );
+            // Later polls keep it owed.
+            for _ in 0..3 {
+                relay.reqs.clear();
+                let (_, complete) = poll(&mut relay, &mut gaps).await;
+                assert!(!complete);
+                assert!(gaps.gaps.contains(&Gap {
+                    floor: 5_000,
+                    until: 5_000
+                }));
+                assert!(relay.reqs.len() <= MAX_PAGES_PER_QUERY);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_flooded_second_is_read_once_the_relay_serves_it_whole() {
+            let (store, hidden, _) = flooded_store(true);
+            let mut relay = FakeRelay::new(store, 500, true);
+            let mut gaps = Owed::default();
+            poll(&mut relay, &mut gaps).await;
+            // The relay drops the junk.
+            relay
+                .store
+                .retain(|e| e.created_at != 5_000 || e.id == hidden.id);
+            let (got, complete) = poll(&mut relay, &mut gaps).await;
+            assert!(got.contains(&hidden));
+            assert!(complete);
+            assert_eq!(gaps.gaps, Vec::new());
+        }
+
+        #[tokio::test]
+        async fn a_flooded_relay_keeps_its_gap_when_since_moves_on() {
+            let (store, _, _) = flooded_store(false);
+            let mut relay = FakeRelay::new(store, 500, true);
+            let mut gaps = Owed::default();
+            poll(&mut relay, &mut gaps).await;
+            // Another relay read everything: the next window starts above
+            // the flooded second, which this relay still asks for.
+            let later = Filter {
+                since: Some(10_000),
+                until: Some(UNTIL),
+                ..Filter::default()
+            };
+            relay.reqs.clear();
+            let mut out = Vec::new();
+            let mut progress = WindowProgress::new(&later);
+            read_window(
+                &mut relay,
+                &later,
+                &gaps,
+                &mut out,
+                &mut progress,
+                None,
+                "wss://r",
+            )
+            .await
+            .unwrap();
+            assert!(relay
+                .reqs
+                .iter()
+                .any(|f| f["since"] == 5_000 && f["until"] == 5_000));
+            let (next, complete) = settle(&gaps, &later, &progress, UNTIL);
+            assert!(complete, "the new window itself was read");
+            assert!(next.gaps.contains(&Gap {
+                floor: 5_000,
+                until: 5_000
+            }));
+        }
+
+        #[tokio::test]
+        async fn a_page_of_one_second_that_brings_nothing_new_steps_below_it() {
+            let mut store: Vec<NostrEvent> = (0..3).map(|i| wrap_at(i, 5_000, SUB_ID).0).collect();
+            let (older, _) = wrap_at(9_999, 4_000, SUB_ID);
+            store.push(older.clone());
+            // A relay capping at 2 cannot hold all three of 5,000: the
+            // step below still reads 4,000.
+            let mut relay = FakeRelay::new(store, 2, true);
+            let mut gaps = Owed::default();
+            let (got, _) = poll(&mut relay, &mut gaps).await;
+            assert!(got.contains(&older));
+            assert!(relay.reqs.iter().any(|f| f["until"] == 4_999));
+        }
+
+        #[test]
+        fn gaps_stay_bounded_by_merging_and_age_out_after_thirty_days() {
+            let now = 100 * 86_400;
+            let gaps: Vec<Gap> = (0..40)
+                .map(|i| Gap {
+                    floor: now - 1_000 * i - (i % 3),
+                    until: now - 1_000 * i,
+                })
+                .collect();
+            let all = normalise(gaps.clone());
+            let bounded = bound_gaps(all.clone(), now);
+            assert!(bounded.len() <= MAX_GAPS_PER_RELAY);
+            // Nothing was dropped: every second owed before is owed still.
+            for g in &gaps {
+                assert!(bounded
+                    .iter()
+                    .any(|b| b.floor <= g.floor && g.until <= b.until));
+            }
+            // A gap older than the look-back is forgotten, one straddling it
+            // is clipped.
+            let old = vec![
+                Gap { floor: 1, until: 2 },
+                Gap {
+                    floor: now - GAP_MAX_AGE_SECS - 10,
+                    until: now - GAP_MAX_AGE_SECS + 10,
+                },
+            ];
+            assert_eq!(
+                bound_gaps(old, now),
+                vec![Gap {
+                    floor: now - GAP_MAX_AGE_SECS,
+                    until: now - GAP_MAX_AGE_SECS + 10
+                }]
+            );
+        }
+
+        #[test]
+        fn flooded_seconds_are_reported_by_relay() {
+            let relays = ["wss://a".to_string(), "wss://b".to_string()];
+            let read = fold_window(
+                &relays,
+                vec![
+                    Ok(RelayWindow {
+                        complete: true,
+                        ..RelayWindow::default()
+                    }),
+                    Ok(RelayWindow {
+                        floods: vec![5_000],
+                        ..RelayWindow::default()
+                    }),
+                ],
+            )
+            .unwrap();
+            assert!(read.complete);
+            assert_eq!(read.flooded, vec![("wss://b".to_string(), 5_000)]);
         }
 
         #[tokio::test]
         async fn a_page_that_ends_at_eose_with_nothing_new_is_the_last() {
             let (ev, _) = wrap_at(1, 2_000, SUB_ID);
             let mut relay = FakeRelay::new(vec![ev.clone()], 500, true);
-            let mut gap = None;
+            let mut gap = Owed::default();
             let (got, complete) = poll(&mut relay, &mut gap).await;
             assert_eq!(got, vec![ev]);
             assert!(complete);
@@ -1971,6 +2323,7 @@ mod real {
                 &mut Default::default(),
                 &mut out,
                 &mut end,
+                &mut Vec::new(),
                 None,
                 "wss://r",
             )

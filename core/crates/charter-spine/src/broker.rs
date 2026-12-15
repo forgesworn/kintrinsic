@@ -515,6 +515,11 @@ pub struct PollCounts {
     /// its pages, a ceiling, an error or a missing `EOSE` ended every read
     /// early): the next `since` stays put, and the relays resume.
     pub window_incomplete: bool,
+    /// Seconds, one per relay and second, a relay could not serve in full
+    /// this round: a page of that second alone was full, so a rule stamped
+    /// with it may be unread. The relay asks for each again on later rounds,
+    /// and the window is not complete on that relay while one lies in it.
+    pub flooded_seconds: u32,
     /// At least one poll this round could not reach ANY relay in the set
     /// (`charter_sys::relay::RelayIoError::Unreachable`, surfaced through
     /// [`crate::transport_facade::PollHealth`]). Distinct from every count
@@ -1517,9 +1522,11 @@ impl<S: SystemLayer, T: TransportFacade, E: Entropy> Broker<S, T, E> {
                 usage_syncs: self.transport.poll_usage_syncs(cursor, now).await,
                 grants: self.transport.poll_grants(cursor, now).await,
                 complete: true,
+                flooded_seconds: 0,
             },
         };
         counts.window_incomplete = !inbox.complete;
+        counts.flooded_seconds = inbox.flooded_seconds;
         for (event, _seal_author) in inbox.releases {
             let (applied, audits) = {
                 let _turn = self.handlers.lock().await;

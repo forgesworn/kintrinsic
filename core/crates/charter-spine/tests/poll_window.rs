@@ -183,9 +183,17 @@ impl charter_sys::relay::RelayTransport for ShortRelay {
         filter: charter_sys::relay::Filter,
     ) -> Result<charter_sys::relay::WindowRead, charter_sys::relay::RelayIoError> {
         self.reads.lock().unwrap().push("window");
+        let complete = self.complete.load(std::sync::atomic::Ordering::Relaxed);
         Ok(charter_sys::relay::WindowRead {
             events: self.inner.query(relays, filter).await?,
-            complete: self.complete.load(std::sync::atomic::Ordering::Relaxed),
+            complete,
+            // A short read here stands for one second the relay was too
+            // full to serve.
+            flooded: if complete {
+                Vec::new()
+            } else {
+                vec![("wss://r".into(), NOW - 60)]
+            },
         })
     }
 }
@@ -217,6 +225,7 @@ async fn a_window_no_relay_read_in_full_is_asked_for_again() {
     );
     let counts = b.poll_once().await;
     assert!(counts.window_incomplete);
+    assert_eq!(counts.flooded_seconds, 1, "a flooded second is reported");
     // The inbox is read once a poll, not once per kind.
     assert_eq!(*relay.reads.lock().unwrap(), ["window"]);
     assert_eq!(b.cursor(), NOW - CLAUSE_WRAP_MAX_AGE_SECS);
@@ -224,6 +233,8 @@ async fn a_window_no_relay_read_in_full_is_asked_for_again() {
     relay
         .complete
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(!b.poll_once().await.window_incomplete);
+    let counts = b.poll_once().await;
+    assert!(!counts.window_incomplete);
+    assert_eq!(counts.flooded_seconds, 0);
     assert_eq!(b.cursor(), NOW - MAX_JITTER_SECS);
 }

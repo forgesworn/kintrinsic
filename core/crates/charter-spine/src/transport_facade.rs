@@ -112,6 +112,9 @@ pub struct PolledInbox {
     /// The whole window was read (see `charter_transport::InboxRead`).
     /// While false the broker does not move its `since` on.
     pub complete: bool,
+    /// Seconds a relay could not serve in full this read, one per relay
+    /// and second (see `charter_transport::InboxRead::flooded`).
+    pub flooded_seconds: u32,
 }
 
 impl PolledInbox {
@@ -287,7 +290,13 @@ impl<R: RelayTransport, E: Entropy> TransportFacade for CharterTransportAdapter<
 
     async fn poll_inbox(&self, since: u64, now: u64) -> Option<PolledInbox> {
         Some(match self.inner.poll_inbox(since, now).await {
-            Ok(read) => PolledInbox::sort(read.events, read.complete),
+            Ok(read) => {
+                let flooded = u32::try_from(read.flooded.len()).unwrap_or(u32::MAX);
+                PolledInbox {
+                    flooded_seconds: flooded,
+                    ..PolledInbox::sort(read.events, read.complete)
+                }
+            }
             Err(RelayIoError::Unreachable(_)) => {
                 self.relays_unreachable.store(true, Ordering::Relaxed);
                 PolledInbox::default()

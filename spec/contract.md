@@ -1784,30 +1784,48 @@ lower and then send `EOSE`, so the size of a page proves nothing. After any
 page that brought a new event id, the device asks again with `until` = the
 oldest `created_at` seen (inclusive; ids are deduplicated), until a page
 brings no new id. A page whose events all share one second and bring nothing
-new is followed by one step below that second, once, before stopping. A page
-whose events fall outside the filter the device sent (a relay that ignores
-`until`, say) does not finish the read. A relay read that ends this way, at
-a page with nothing new, has been **read across the whole window**.
+new is followed by a step below that second before stopping. A page whose
+events fall outside the filter the device sent (a relay that ignores
+`until`, say) does not finish the read.
+
+**Flooded seconds.** `until` cannot split a second, so when one second holds
+more events than a relay serves in a page, the rest of that second cannot be
+paged to: junk stamped with the same second as a guardian's wrap could hide
+it. A page of one second alone holding 100 or more events (no relay's page
+cap is lower, and a guardian's wraps to one device never share a second that
+densely) marks that second **flooded** on that relay. The read still steps
+below it, so older events are read, but the second stays owed by that relay,
+which is then not read across the whole window. Later polls ask for it again
+with `since = until =` that second; once a page of it holds fewer than 100
+events it has been read. Each poll reports how many seconds were found
+flooded (`PollCounts.flooded_seconds`).
+
+A relay read that ends at a page with nothing new, with no flooded second
+in the window, has been **read across the whole window**.
 
 A device bounds each relay read: at most 8 pages, 4096 events and 8 MiB of
 event content, shared by every page of that read. A read that stops at one
 of these, at an error, a timeout or a page without `EOSE`, leaves the
 relay's window unfinished. The device keeps, per relay and in memory, the
-part still unread (from the `until` it reached down to that poll's `since`)
-and resumes it on later polls, alongside a read of the newest events (2
-pages while a gap is outstanding, the rest for the gap). When a gap is
-finished while the newest read still falls short, a new one opens below
-where the newest read stopped. A newest read that reaches `since` drops the
-relay's gap: the whole window has been read.
+stretches that relay still owes (gaps), and the span of every window it has
+asked of it. Each poll reads the newest events first (2 pages while the
+relay owes anything, all 8 otherwise), then, with the pages left, the
+relay's gaps and any part of this window it was never asked for, newest
+first. A relay owes a stretch until a read covers it: a dead or flooded
+relay keeps its gaps even after `since` has moved on. The gap list is
+bounded at 16 per relay by merging the two nearest gaps into one wider one
+(never by dropping one), and a gap is forgotten only once it is older than
+30 days, the deepest a poll looks back.
 
 **Several relays.** The window counts as read when **any one** relay was
 read across it: the guardian publishes to every relay, so one good relay is
 enough to move `since` on. A dead, flooded or lying relay only keeps its own
-gap, which costs at most its page budget per poll and never holds `since`
+gaps, which cost at most its page budget per poll and never hold `since`
 back while another relay reads in full. If no relay reads the whole window,
 `since` stays where it was, and the next poll asks again (after an hour,
 for the full 30 days) while the gaps continue: every event is still read,
-over several polls.
+over several polls, except one a flooded second hides, which stays owed and
+reported.
 
 **Clauses from an earlier pairing.** A device refuses a clause whose
 `issuedAt` is more than `172800` s (2 days) before the `paired_at` of its
