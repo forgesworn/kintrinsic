@@ -46,6 +46,7 @@ import type { FreeGroupRecord } from "../domain/namedTimes";
 import { timeLabelFor } from "../domain/times";
 import { resolveChildTz } from "../domain/childTz";
 import { composeDeviceHold } from "../domain/appHolds";
+import { removeAnywayPlan } from "../domain/removeAnyway";
 import { raceRefresh, REFRESH_OFFLINE_NOTICE } from "../domain/refreshDeadline";
 import { appOpenRequestToCard, timeExtendRequestToCard } from "../domain/requestCards";
 import { askedApp, askedAppText, wardLabelNote } from "../domain/askedApp";
@@ -1640,6 +1641,7 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
       const device = targets[0];
       const pending = device.releasePending!;
+      const plan = removeAnywayPlan(child, deviceId);
       if (pending.action === "unpair") {
         dispatchNow({ type: "SET_DEVICE_RELEASE_PENDING", childId, deviceId, pending: undefined });
         dispatchNow({ type: "SET_DEVICE_PAIRING", childId, deviceId, pairing: "unpaired", devicePubkey: null });
@@ -1648,13 +1650,10 @@ export function CharterProvider({ children }: { children: ReactNode }) {
       }
       dispatchNow({ type: "REMOVE_DEVICE", childId, deviceId });
       addActivity(childId, "rule-changed", `You removed ${device.label} without releasing it. ${note}`);
-      // The child's own removal was waiting only on devices like this one.
-      if (pending.action === "remove-child") {
-        const left = stateRef.current.children.find((c) => c.id === childId);
-        if (left && !left.devices.some((d) => d.releasePending?.action === "remove-child")) {
-          dispatchNow({ type: "REMOVE_CHILD", childId });
-        }
-      }
+      // The child goes only when no other device with a key is left: one
+      // paired since, or with a different release waiting, keeps them.
+      if (plan.childGoes) dispatchNow({ type: "REMOVE_CHILD", childId });
+      else if (plan.staysNote) addActivity(childId, "rule-changed", plan.staysNote);
     },
     [addActivity, dispatchNow],
   );

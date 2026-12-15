@@ -92,6 +92,26 @@ describe("removeAnyway", () => {
     expect(api.state.children).toHaveLength(0);
   });
 
+  it("keeps the child while another device with a key was never released, and says why", () => {
+    seed([dev("a", "Phone", { action: "remove-child", error: "x", at: 1 }), dev("b", "Tablet")]);
+    mount();
+    act(() => api.removeAnyway("c1", "a"));
+    expect(api.state.children).toHaveLength(1);
+    expect(api.state.children[0].devices.map((d) => d.id)).toEqual(["b"]);
+    expect(api.state.activity[0].summary).toBe("Sam stays, because Tablet is still connected and was never released.");
+  });
+
+  it("keeps the child while another device has a different release waiting", () => {
+    seed([
+      dev("a", "Phone", { action: "remove-child", error: "x", at: 1 }),
+      dev("b", "Tablet", { action: "unpair", error: "x", at: 1 }),
+    ]);
+    mount();
+    act(() => api.removeAnyway("c1", "a"));
+    expect(api.state.children).toHaveLength(1);
+    expect(api.state.activity[0].summary).toBe("Sam stays, because Tablet has its own release waiting.");
+  });
+
   it("removes the child and every unreleased device at once, only if none could still be released", () => {
     seed([dev("a", "Phone", { action: "remove-child", error: "x", at: 1 }), dev("b", "Tablet")]);
     mount();
