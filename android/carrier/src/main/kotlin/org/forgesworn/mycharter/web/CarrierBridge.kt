@@ -28,8 +28,22 @@ class CarrierBridge(
     private val selfUpdater: SelfUpdater,
     /** The application context, for the notification settings the console asks about. */
     private val context: Context,
+    /** Saves a key backup through the system document picker. */
+    private val backupSaver: BackupSaver<*>,
     private val onProvisioned: () -> Unit,
 ) {
+    /**
+     * Save a guardian key backup as a file the guardian picks. Returns
+     * "started" or "busy"; [saveBackupState] says when it is written. The
+     * page feature-detects both, as an older shell has neither.
+     */
+    @JavascriptInterface
+    fun saveBackup(text: String, fileName: String): String = backupSaver.begin(text, fileName)
+
+    /** `{"phase":"idle|picking|saved|cancelled|failed","error":…}` */
+    @JavascriptInterface
+    fun saveBackupState(): String = backupSaver.stateJson()
+
     @JavascriptInterface
     fun batterySettings(): String = """{"reconnectCapSecs":${store.reconnectCap()}}"""
 

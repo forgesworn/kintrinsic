@@ -4,6 +4,7 @@ import { Banner, Button } from "../components/ui";
 import { useCharter } from "../store/store";
 import { guardianPubkeyHex } from "../signer/guardianKey";
 import { markKeyBackedUp } from "../signer/backupStatus";
+import { BACKUP_FILE_NAME, canSaveBackupFile, inCarrier, saveBackupFile } from "../carrier/backupFile";
 
 /**
  * Back up (and restore) the guardian key. This is the ONE piece of recovery a
@@ -22,6 +23,10 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
+  // What became of the last copy or save, and whether a browser download is
+  // waiting for the guardian to say the file really saved.
+  const [savedNote, setSavedNote] = useState<string | null>(null);
+  const [askSaved, setAskSaved] = useState(false);
 
   function reset() {
     setMode(null);
@@ -31,6 +36,8 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
     setRestoreBlob("");
     setError(null);
     setOk(null);
+    setSavedNote(null);
+    setAskSaved(false);
   }
 
   async function makeBackup() {
@@ -56,8 +63,9 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
     }
   }
 
-  // A backup only counts once it has left the screen: copied or downloaded.
-  // Making the blob alone is not enough (the parent may close the page).
+  // A backup only counts once it has really left the screen: a copy the
+  // clipboard took, a file the shell wrote, or a download the guardian says
+  // saved. Making the blob alone is not enough (the parent may close the page).
   function noteExported() {
     try {
       markKeyBackedUp(guardianPubkeyHex());
@@ -66,21 +74,53 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
     }
   }
 
-  function copyBackup() {
-    navigator.clipboard?.writeText(blob);
+  async function copyBackup() {
+    setError(null);
+    setSavedNote(null);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(blob);
+    } catch {
+      setError("Couldn't copy it here. Select the text above and copy it yourself, or save it as a file.");
+      return;
+    }
     noteExported();
+    setSavedNote("Copied. Paste it somewhere safe, such as a password manager.");
   }
 
-  function downloadBackup() {
-    noteExported();
+  async function downloadBackup() {
+    setError(null);
+    setSavedNote(null);
+    if (inCarrier()) {
+      const result = await saveBackupFile(blob);
+      if (result === "saved") {
+        noteExported();
+        setSavedNote("Saved.");
+      } else if (result === "failed") {
+        setError("The file was not saved. Try again, or copy the text instead.");
+      }
+      return;
+    }
+    // A browser never says whether the download finished, so ask.
     const file = new Blob([blob], { type: "text/plain" });
     const url = URL.createObjectURL(file);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "charter-guardian-backup.txt";
+    a.download = BACKUP_FILE_NAME;
     a.click();
     URL.revokeObjectURL(url);
+    setAskSaved(true);
   }
+
+  function confirmSaved() {
+    setAskSaved(false);
+    noteExported();
+    setSavedNote("Saved.");
+  }
+
+  // The Android shell saves nothing for a plain download; an older shell with
+  // no file picker gets no Download button at all.
+  const canDownload = !inCarrier() || canSaveBackupFile();
 
   async function doRestore() {
     setError(null);
@@ -180,14 +220,32 @@ export default function KeyBackupSection({ busy }: { busy: boolean }) {
               <Button
                 variant="secondary"
                 block
-                onClick={copyBackup}
+                onClick={() => void copyBackup()}
               >
                 Copy
               </Button>
-              <Button variant="secondary" block onClick={downloadBackup}>
-                Download .txt
-              </Button>
+              {canDownload && (
+                <Button variant="secondary" block onClick={() => void downloadBackup()}>
+                  Download .txt
+                </Button>
+              )}
             </div>
+            {askSaved && (
+              <div className="stack" style={{ gap: 8 }}>
+                <p className="card-sub" style={{ margin: 0 }}>
+                  Did the file save? Check your downloads before you say yes.
+                </p>
+                <Button variant="secondary" block onClick={confirmSaved}>
+                  Yes, the file is saved
+                </Button>
+              </div>
+            )}
+            {savedNote && (
+              <p className="card-sub" style={{ margin: 0 }} aria-live="polite">
+                {savedNote}
+              </p>
+            )}
+            {error && <Banner tone="warn">{error}</Banner>}
             <Button variant="ghost" block onClick={reset}>
               Done
             </Button>
