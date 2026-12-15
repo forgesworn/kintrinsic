@@ -3,8 +3,10 @@
 //! scheduled with cron or `at` runs as the ward in `system.slice`, where it is
 //! never frozen and can close or out-grab the lock. Every locked tick, and
 //! before the lock is spawned, such processes are killed, in passes repeated
-//! until one finds nothing (bounded in count and time), so a job that forks
-//! and exits does not outrun a single listing.
+//! until two in a row find nothing (bounded in count and time). A pass that
+//! finds a process but is too late to kill it counts as finding one, and each
+//! pass reads the newest pids first, so a job that forks and exits does not
+//! outrun the listing.
 //!
 //! Residual: a fork chain faster than the bound survives that tick and is
 //! taken up on the next; the journal says when the bound was reached. The
@@ -101,19 +103,23 @@ pub type Killed = (u32, String, u32);
 
 /// Scan `root` for escapees of each uid in `locked` (already filtered to
 /// lockable wards by the caller; uid 0 is refused here too) and pass each to
-/// `kill`, which re-checks and signals. Returns what was killed.
+/// `kill`, which re-checks and signals. Newest pids first: a process that
+/// forks and exits is read as soon as it is listed. Returns every escapee
+/// found, with whether it was killed (it may have gone first).
 pub fn sweep(
     root: &Path,
     locked: &[u32],
     warden: &Warden,
     mut kill: impl FnMut(&ProcFacts) -> bool,
-) -> Vec<Killed> {
+) -> Vec<(Killed, bool)> {
     let wards: Vec<u32> = locked.iter().copied().filter(|u| *u != 0).collect();
     let mut out = Vec::new();
     if wards.is_empty() {
         return out;
     }
-    for pid in proc_facts::list_pids(root) {
+    let mut pids = proc_facts::list_pids(root);
+    pids.sort_unstable_by(|a, b| b.cmp(a));
+    for pid in pids {
         let Some(f) = proc_facts::read_facts(root, pid) else {
             continue;
         };
@@ -127,9 +133,8 @@ pub fn sweep(
         if proc_facts::descends_from(root, pid, warden.pid) {
             continue;
         }
-        if kill(&f) {
-            out.push((ward, f.name.clone(), pid));
-        }
+        let killed = kill(&f);
+        out.push(((ward, f.name.clone(), pid), killed));
     }
     out
 }
@@ -138,8 +143,12 @@ pub fn sweep(
 pub const MAX_PASSES: usize = 16;
 pub const PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// [`sweep`] repeated until a pass kills nothing, at most `max_passes` times
-/// and while `budget` lasts. Returns everything killed, and whether the bound
+/// Passes in a row that must find nothing before the sweep is over: one can
+/// miss a process that was replaced between the listing and the read.
+const QUIET_PASSES: usize = 2;
+
+/// [`sweep`] repeated until [`QUIET_PASSES`] in a row find nothing, at most
+/// `max_passes` times and while `budget` lasts. Returns everything killed, and whether the bound
 /// stopped it with escapees still being found.
 pub fn sweep_until_quiet(
     root: &Path,
@@ -151,17 +160,21 @@ pub fn sweep_until_quiet(
 ) -> (Vec<Killed>, bool) {
     let start = std::time::Instant::now();
     let mut all = Vec::new();
+    let mut quiet = 0;
     for _ in 0..max_passes {
-        let killed = sweep(root, locked, warden, &mut kill);
-        if killed.is_empty() {
-            return (all, false);
-        }
-        all.extend(killed);
-        if start.elapsed() >= budget {
+        let found = sweep(root, locked, warden, &mut kill);
+        quiet = if found.is_empty() { quiet + 1 } else { 0 };
+        all.extend(
+            found
+                .into_iter()
+                .filter(|(_, killed)| *killed)
+                .map(|(k, _)| k),
+        );
+        if quiet >= QUIET_PASSES || start.elapsed() >= budget {
             break;
         }
     }
-    (all, true)
+    (all, quiet == 0)
 }
 
 /// Remembers which `(uid, name)` pairs have been logged, so a cron job that
@@ -231,11 +244,11 @@ mod tests {
             asked.push(f.pid);
             true
         });
-        let mut pids: Vec<u32> = killed.iter().map(|k| k.2).collect();
+        let mut pids: Vec<u32> = killed.iter().map(|(k, _)| k.2).collect();
         pids.sort();
         assert_eq!(pids, vec![31, 32]);
         assert_eq!(asked.len(), 2);
-        assert!(killed.iter().all(|k| k.0 == WARD));
+        assert!(killed.iter().all(|(k, done)| k.0 == WARD && *done));
     }
 
     #[test]
@@ -290,7 +303,7 @@ mod tests {
         p.add(69, 1, WARD, "/system.slice/x.service", "x");
         let mut pids: Vec<u32> = sweep(p.root(), &[WARD], &warden(), |_| true)
             .iter()
-            .map(|k| k.2)
+            .map(|(k, _)| k.2)
             .collect();
         pids.sort();
         assert_eq!(pids, vec![67, 68, 69]);
@@ -299,7 +312,10 @@ mod tests {
     #[test]
     fn a_failed_kill_is_not_reported() {
         let p = tree();
-        assert!(sweep(p.root(), &[WARD], &warden(), |_| false).is_empty());
+        let (killed, bounded) =
+            sweep_until_quiet(p.root(), &[WARD], &warden(), 3, PASS_BUDGET, |_| false);
+        assert!(killed.is_empty());
+        assert!(bounded, "what could not be killed is still there");
     }
 
     #[test]
@@ -368,6 +384,50 @@ mod tests {
             sweep_until_quiet(p.root(), &[WARD], &w, 4, PASS_BUDGET, chain(&p, 299));
         assert_eq!(killed.len(), 4);
         assert!(bounded);
+    }
+
+    /// The same chain when every kill comes too late: the process has already
+    /// been replaced. The sweep keeps going, and says it was outrun.
+    #[test]
+    fn a_process_gone_before_its_kill_still_counts_as_found() {
+        let p = FakeProc::new("outrun");
+        let replace = |last: u32| {
+            let p = &p;
+            move |f: &ProcFacts| {
+                std::fs::remove_dir_all(p.root().join(f.pid.to_string())).unwrap();
+                if f.pid < last {
+                    p.add(f.pid + 1, 1, WARD, "/system.slice/cron.service", "sh");
+                }
+                false
+            }
+        };
+        let run = |max, last| {
+            sweep_until_quiet(
+                p.root(),
+                &[WARD],
+                &warden(),
+                max,
+                PASS_BUDGET,
+                replace(last),
+            )
+        };
+        p.add(100, 1, WARD, "/system.slice/cron.service", "sh");
+        assert_eq!(run(4, 199), (vec![], true));
+        // Four generations on, it is still there to be found, then it ends.
+        assert!(p.root().join("104").exists());
+        assert_eq!(run(16, 106), (vec![], false));
+        assert!(!p.root().join("106").exists());
+    }
+
+    #[test]
+    fn the_newest_process_is_read_first() {
+        let p = FakeProc::new("newest");
+        for pid in [9, 100, 31] {
+            p.add(pid, 1, WARD, "/system.slice/cron.service", "sh");
+        }
+        let found = sweep(p.root(), &[WARD], &warden(), |_| true);
+        let pids: Vec<u32> = found.iter().map(|(k, _)| k.2).collect();
+        assert_eq!(pids, vec![100, 31, 9]);
     }
 
     #[test]
