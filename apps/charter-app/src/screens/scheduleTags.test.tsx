@@ -217,7 +217,8 @@ describe("the Daily schedule page on a child whose devices run other times", () 
       save.click();
     });
     expect(spies.savePolicy).toHaveBeenCalledTimes(1);
-    const payload = spies.savePolicy.mock.calls[0][2];
+    const sent = spies.savePolicy.mock.calls[0][2];
+    const payload = typeof sent === "function" ? sent(child().policies[0]) : sent;
     expect(payload.deviceOverrides.d1.schedule.weekly.mon).toContainEqual({ start: "09:00", end: "11:00", time: "learning" });
     expect(payload.deviceOverrides.d1.schedule.weekly.tue).toContainEqual({ start: "09:00", end: "11:00", time: "learning" });
   });

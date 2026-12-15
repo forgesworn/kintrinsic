@@ -21,7 +21,7 @@ import App from "../App";
 import RuleEditor, { AppRulePage, ChildRules } from "./RuleEditor";
 import { DeviceLimits, SECTION_TITLE, type SectionId } from "./Limits";
 import { CharterProvider, STORAGE_KEY, type CharterState } from "../store/store";
-import type { Child } from "../domain/types";
+import type { Child, Policy } from "../domain/types";
 
 const SAM: Child = {
   id: "c1",
@@ -64,6 +64,12 @@ describe("rule editors as pages", () => {
     });
   };
   const text = () => container.textContent ?? "";
+  // A rule page saves a compose: what it signs is worked out from the policy
+  // as it is when the save's turn in the queue comes.
+  const payloadAt = (latest: Policy, n = 0) => {
+    const p = spies.savePolicy.mock.calls[n][2];
+    return typeof p === "function" ? p(latest) : p;
+  };
   const byLabel = (label: string) =>
     container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
   const button = (label: string) => {
@@ -145,7 +151,8 @@ describe("rule editors as pages", () => {
       await click(button("Save"));
 
       expect(spies.savePolicy).toHaveBeenCalledTimes(1);
-      const [childId, policyId, payload] = spies.savePolicy.mock.calls[0];
+      const [childId, policyId] = spies.savePolicy.mock.calls[0];
+      const payload = payloadAt(SAM.policies[0]);
       expect([childId, policyId]).toEqual(["c1", "p1"]);
       expect(payload.schedule).toMatchObject({ paused: true });
       for (const k of ["budget", "web", "apps", "lifeline", "tethering", "listening", "alwaysAvailable", "learning", "buckets", "freeGroups"]) {
@@ -185,9 +192,52 @@ describe("rule editors as pages", () => {
       act(() => root.render(ui(later)));
       await click(byLabel("Filter websites")!);
       await click(button("Save"));
-      const payload = spies.savePolicy.mock.calls[0][2];
+      const payload = payloadAt(later);
       expect(payload.apps).toBeUndefined();
       expect(payload.deviceOverrides).toEqual({ d2: { apps: hold } });
+    });
+
+    // An app-open hold approved while the Apps page is open, or still in the
+    // queue when its Save is pressed, is kept: the save changes only what the
+    // guardian edited here.
+    describe("app rules edited while a hold is approved", () => {
+      const nowUnix = () => Math.floor(Date.now() / 1000);
+      const appsOpened = { enabled: true, posture: "blocklist" as const, blocked: ["com.example.old"], allowed: [] };
+      const withApps = (apps: Policy["apps"]): Policy => ({ ...SAM.policies[0], apps });
+      const ui = (policy: Policy) => (
+        <CharterProvider>
+          <DeviceLimits child={SAM} policy={policy} only="apps" onDone={() => {}} />
+        </CharterProvider>
+      );
+
+      it("signs the guardian's edit over the rules as they are at the save's turn", async () => {
+        const hold = { pkg: "com.example.game", state: "allowed" as const, untilUnix: nowUnix() + 3600 };
+        seed();
+        act(() => root.render(ui(withApps(appsOpened))));
+        await click(byLabel("Remove com.example.old")!);
+        await click(button("Save"));
+        expect(payloadAt(withApps({ ...appsOpened, holds: [hold] })).apps).toEqual({
+          enabled: true,
+          posture: "blocklist",
+          blocked: [],
+          allowed: [],
+          holds: [hold],
+        });
+        // Composed against the rules without one, it invents none.
+        expect(payloadAt(withApps(appsOpened)).apps.holds).toBeUndefined();
+      });
+
+      it("shows no unsaved change when a hold lands under an untouched page, and keeps it on save", async () => {
+        const hold = { pkg: "com.example.game", state: "allowed" as const, untilUnix: nowUnix() + 3600 };
+        const later = withApps({ ...appsOpened, holds: [hold] });
+        seed();
+        act(() => root.render(ui(withApps(appsOpened))));
+        act(() => root.render(ui(later)));
+        expect(button("Save").disabled).toBe(true);
+        await click(byLabel("Remove com.example.old")!);
+        await click(button("Save"));
+        expect(payloadAt(later).apps.holds).toEqual([hold]);
+      });
     });
 
     it("Save for websites calls savePolicy once with the web draft", async () => {
@@ -196,7 +246,7 @@ describe("rule editors as pages", () => {
       await click(button("Save"));
 
       expect(spies.savePolicy).toHaveBeenCalledTimes(1);
-      const payload = spies.savePolicy.mock.calls[0][2];
+      const payload = payloadAt(SAM.policies[0]);
       expect(payload.web).toMatchObject({ enabled: true });
       expect(payload.schedule).toBeUndefined();
       expect(payload.deviceOverrides).toEqual({});

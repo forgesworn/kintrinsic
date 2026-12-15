@@ -26,6 +26,7 @@ import {
   holdRowLabel,
   pruneHolds,
   putHold,
+  rebaseApps,
 } from "../domain/appHolds";
 import { AppHoldSheet, useNowUnix } from "../components/AppHoldSheet";
 import {
@@ -3068,6 +3069,9 @@ export function DeviceLimits({
   // times' on-request groups add (see `effectiveApps` below, which layers the
   // two together for dirty-check/save without either overwriting the other).
   const [draftApps, setDraftApps] = useState<AppsPolicy>(() => buildApps(policy.apps));
+  // The copy `draftApps` started from, moved on by each save from here: only
+  // what differs from it is the guardian's edit (see `rebaseApps`).
+  const [appsBase, setAppsBase] = useState<AppsPolicy>(() => buildApps(policy.apps));
   const [draftTethering, setDraftTethering] = useState<Tethering>(() =>
     buildTethering(policy.tethering),
   );
@@ -3133,18 +3137,14 @@ export function DeviceLimits({
   // per-device copies the guardian has not touched takes the LATEST ones
   // (an app-open hold approved meanwhile), never this page's old copy.
   const [openedOverrides] = useState<Record<string, PolicyOverride>>(() => policy.deviceOverrides ?? {});
-  const liveOverrides = useMemo(
+  const editedOverrideControls = useMemo(
     () =>
-      mergeOverrides(
-        policy.deviceOverrides,
-        draftOverrides,
-        SPLITTABLE_CONTROLS.filter(
-          (c) =>
-            JSON.stringify(pickOverrides(draftOverrides, [c])) !==
-            JSON.stringify(pickOverrides(openedOverrides, [c])),
-        ),
-      ) ?? {},
-    [policy.deviceOverrides, draftOverrides, openedOverrides],
+      SPLITTABLE_CONTROLS.filter(
+        (c) =>
+          JSON.stringify(pickOverrides(draftOverrides, [c])) !==
+          JSON.stringify(pickOverrides(openedOverrides, [c])),
+      ),
+    [draftOverrides, openedOverrides],
   );
   const canSplit = pairedDevices.length > 1;
   const splitIds = pairedDevices.map((d) => d.id);
@@ -3334,9 +3334,22 @@ export function DeviceLimits({
   // groups layered on top — the exact value a save signs for the `apps`
   // dimension. Computed fresh each render so removing a group correctly
   // lifts what named times added without touching a manual block.
+  //
+  // The manual layer is the guardian's edits laid over the latest app rules,
+  // so an app-open hold approved since the page opened is kept. A save
+  // composes it again from the rules as they are at its turn in the queue.
+  const appsOver = (latest: AppsPolicy | undefined) =>
+    applyAppsFragment(
+      rebaseApps(appsBase, draftApps, buildApps(latest), Math.floor(Date.now() / 1000)),
+      compiled.apps,
+    );
   const effectiveApps = useMemo(
-    () => applyAppsFragment(draftApps, compiled.apps),
-    [draftApps, compiled.apps],
+    () =>
+      applyAppsFragment(
+        rebaseApps(appsBase, draftApps, savedApps, Math.floor(Date.now() / 1000)),
+        compiled.apps,
+      ),
+    [appsBase, draftApps, savedApps, compiled.apps],
   );
   const appsDirty = JSON.stringify(effectiveApps) !== JSON.stringify(savedApps);
 
@@ -3346,10 +3359,15 @@ export function DeviceLimits({
   // fragment to every split override is additive and idempotent (see
   // `applyAppsFragment`'s doc), so composing it here is safe to do
   // unconditionally; only devices that already split "apps" are touched.
-  const effectiveOverrides = useMemo(() => {
+  //
+  // A control whose per-device copies the guardian has not touched here takes
+  // the latest ones (an app-open hold approved meanwhile), never the page's
+  // old copy; a save composes these again at its turn in the queue.
+  const overridesOver = (latest: Record<string, PolicyOverride> | undefined) => {
+    const live = mergeOverrides(latest, draftOverrides, editedOverrideControls) ?? {};
     let changed = false;
     const out: Record<string, PolicyOverride> = {};
-    for (const [deviceId, ov] of Object.entries(liveOverrides)) {
+    for (const [deviceId, ov] of Object.entries(live)) {
       if (ov.apps !== undefined) {
         const nextApps = applyAppsFragment(ov.apps, compiled.apps);
         out[deviceId] = { ...ov, apps: nextApps };
@@ -3358,8 +3376,9 @@ export function DeviceLimits({
         out[deviceId] = ov;
       }
     }
-    return changed ? out : liveOverrides;
-  }, [liveOverrides, compiled.apps]);
+    return changed ? out : live;
+  };
+  const effectiveOverrides = overridesOver(policy.deviceOverrides);
   const overridesDirty =
     JSON.stringify(effectiveOverrides) !== JSON.stringify(policy.deviceOverrides ?? {});
   const overrideDirty = (c: SplittableControl) =>
@@ -3561,11 +3580,16 @@ export function DeviceLimits({
       // each device's effective value is base + its override, so leaving the
       // dimension out would sign nothing and the parent's edit would silently
       // never reach the phone.
-      const delivery = await savePolicy(child.id, policy.id, {
+      // The app rules and per-device copies are composed when the save's turn
+      // in the queue comes, from the policy as it is then (an app-open hold
+      // approved meanwhile included), changing only what was edited here.
+      const signApps = appsDirty || overrideDirty("apps");
+      const appsEdit = draftApps;
+      const delivery = await savePolicy(child.id, policy.id, (latest) => ({
         schedule: scheduleDirty || overrideDirty("schedule") ? draftSchedule : undefined,
         budget: budgetDirty || overrideDirty("budget") ? draftBudget : undefined,
         web: webDirty || overrideDirty("web") ? draftWeb : undefined,
-        apps: appsDirty || overrideDirty("apps") ? effectiveApps : undefined,
+        apps: signApps ? appsOver(latest?.apps) : undefined,
         // Each of these three is gated on its OWN comparison (C1 fix) — a
         // family who only edits a free group must never have an empty
         // buckets clause ride along just because SOME named-times dimension
@@ -3577,7 +3601,7 @@ export function DeviceLimits({
         listening: listeningDirty ? draftListening : undefined,
         // Fragment-applied (I4a) — a device that splits "apps" gets the same
         // on-request pkgs the base does, not just whatever it had before.
-        deviceOverrides: effectiveOverrides,
+        deviceOverrides: overridesOver(latest?.deviceOverrides),
         tethering: tetheringDirty ? draftTethering : undefined,
         connections: connectionsDirty ? draftConnections : undefined,
         lifeline: lifelineDirty
@@ -3595,10 +3619,12 @@ export function DeviceLimits({
               ),
             }
           : undefined,
-      });
+      }));
       // Declined at the confirm sheet: nothing was signed or saved. Stay on the
       // page with every draft intact and the save bar still showing.
       if (delivery.outcome === "cancelled") return;
+      // What was saved is the copy later edits on this page are measured from.
+      if (mounted.current) setAppsBase(appsEdit);
       // The intent has become a signed clause: `policy.schedule` now exists, so
       // `scheduleAuthored` carries the toggle from here and the card can settle
       // (this is what lets Save grey out again).
