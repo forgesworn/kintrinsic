@@ -103,6 +103,7 @@ INTENDED_DENY=(/usr/bin/fusermount3 /usr/bin/fusermount /usr/bin/aa-exec)
 # is reported and the lock stays.
 SESSION_FIXED=(
     /etc/X11/Xsession /usr/bin/sh /usr/bin/bash                    # session starter, shells
+    /usr/sbin/lightdm-session /etc/gdm3/Xsession /etc/sddm/Xsession # the login screen's own starter
     /usr/bin/dbus-daemon /usr/bin/dbus-run-session /usr/bin/dbus-launch
     /usr/bin/cinnamon-session /usr/bin/cinnamon                    # Cinnamon (muffin is in-process)
     /usr/bin/mate-session /usr/bin/marco                           # MATE
@@ -113,6 +114,8 @@ SESSION_FIXED=(
 )
 # The system's session entries (the login screen's choices); root-owned.
 SESSION_ENTRY_DIRS=(/usr/share/xsessions /usr/share/wayland-sessions)
+# Where LightDM reads a configured session starter (`session-wrapper=`).
+LIGHTDM_CONF_DIRS=(/usr/share/lightdm/lightdm.conf.d /etc/xdg/lightdm/lightdm.conf.d /etc/lightdm/lightdm.conf.d /etc/lightdm)
 SYSTEM_AUTOSTART_DIR=/etc/xdg/autostart
 # Where a bare program name is looked up for the checks that decide whether
 # the lock is armed: system directories only, never a ward's PATH.
@@ -369,8 +372,24 @@ session_entry_progs() {
     return 0
 }
 
+# session_wrappers — the program each root-owned LightDM configuration file
+# names as its session starter, system-resolved.
+session_wrappers() {
+    local dir f prog
+    for dir in "${LIGHTDM_CONF_DIRS[@]}"; do
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] && trusted_path "$f" || continue
+            while read -r prog _; do
+                resolve_system_prog "$prog"
+            done < <(sed -n 's/^[[:space:]]*session-wrapper[[:space:]]*=[[:space:]]*//p' "$f")
+        done
+    done
+    return 0
+}
+
 # session_fixed_paths <ward user> — the programs this ward's desktop session
-# cannot start or show the lock without (SESSION_FIXED, the ward's shell and
+# cannot start or show the lock without (SESSION_FIXED, the ward's shell, the
+# login screen's configured session starter and
 # the session starters the system's session entries name), resolved only
 # from root-owned system paths. One path per line. Nothing a ward can write
 # changes this list.
@@ -381,6 +400,7 @@ session_fixed_paths() {
     done
     shell="$(getent passwd "$1" | awk -F: '{print $7}')"
     [ -n "$shell" ] && resolve_system_prog "$shell"
+    session_wrappers
     session_entry_progs "${SESSION_ENTRY_DIRS[@]}"
 }
 
