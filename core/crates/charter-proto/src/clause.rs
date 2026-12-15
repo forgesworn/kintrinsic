@@ -187,8 +187,10 @@ pub struct LifelineBody {
     pub issued_at: u64,
     /// Show the platform's own emergency number on the shade. The DEVICE
     /// resolves the region-correct digits (999/911/112/000 from SIM+network);
-    /// a digit string for it never crosses the wire. Absent = off, so
-    /// pre-v2 clauses stay byte-identical.
+    /// a digit string for it never crosses the wire. Absent = ON: the button
+    /// shows whenever the phone can call, and only an explicit `false` hides
+    /// it. Absent stays absent on the wire, so pre-v2 clauses are
+    /// byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_services: Option<bool>,
     /// Offer the ward a TORCH on the shade. A locked phone is still a light —

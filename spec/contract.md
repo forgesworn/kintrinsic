@@ -1911,7 +1911,10 @@ safety net must not depend on a guardian having configured anything — so the
 guardian app MUST send an explicit `enabled: false` to turn it off) — and the lifeline `numbers` cap grows **1..3 →
 1..5** plus an optional platform-sourced emergency entry
 (`emergencyServices?: boolean`; the device resolves the region-correct number
-itself, never a wire-carried digit string). Device-side acceptance of the
+itself, never a wire-carried digit string). **Absent = on**, like `breakGlass`:
+the emergency-services button shows whenever the phone can place a call,
+including with no lifeline clause at all or one that cannot be read, and only
+an explicit `emergencyServices: false` hides it. Device-side acceptance of the
 wider shapes MUST ship before MyCharter authors them (fail-closed validation
 would otherwise render no lifeline at all).
 
