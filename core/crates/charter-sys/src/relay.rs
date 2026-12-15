@@ -1257,12 +1257,26 @@ mod real {
                 .get(&key)
                 .cloned()
                 .unwrap_or_default();
-            let mut ws = self
-                .connect_one(url)
-                .await
-                .map_err(|e| RelayIoError::Unreachable(format!("{url}: {e}")))?;
-            let mut out = Vec::new();
             let mut progress = WindowProgress::new(filter);
+            // Whatever happens below, what this relay did not read of the
+            // window stays owed: an unreachable relay is asked for this
+            // stretch when it is back, whatever another relay said.
+            let owe = |progress: &WindowProgress| {
+                let (next, complete) = settle(&owed, filter, progress, unix_now());
+                self.gaps
+                    .lock()
+                    .expect("gaps lock")
+                    .insert(key.clone(), next);
+                complete
+            };
+            let mut ws = match self.connect_one(url).await {
+                Ok(ws) => ws,
+                Err(e) => {
+                    owe(&progress);
+                    return Err(RelayIoError::Unreachable(format!("{url}: {e}")));
+                }
+            };
+            let mut out = Vec::new();
             let result = tokio::time::timeout(
                 self.timeout,
                 read_window(
@@ -1277,6 +1291,7 @@ mod real {
             )
             .await;
             let _ = ws.close(None).await;
+            let complete = owe(&progress);
             match result {
                 Ok(Err(e)) => return Err(RelayIoError::Unreachable(format!("{url}: {e}"))),
                 Err(_) if out.is_empty() => {
@@ -1284,8 +1299,6 @@ mod real {
                 }
                 _ => {}
             }
-            let (next, complete) = settle(&owed, filter, &progress, unix_now());
-            self.gaps.lock().expect("gaps lock").insert(key, next);
             Ok(RelayWindow {
                 events: out,
                 complete,
@@ -2270,6 +2283,58 @@ mod real {
                     until: now - GAP_MAX_AGE_SECS + 10
                 }]
             );
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_relay_owes_the_window_and_is_asked_for_it_when_back() {
+            let now = unix_now();
+            let first = Filter {
+                since: Some(now - 3_600),
+                until: Some(now + 60),
+                ..Filter::default()
+            };
+            // Refused before any socket opens: no network involved.
+            let url = "ws://insecure.example".to_string();
+            let t = RealRelayTransport::with_timeout(Duration::from_millis(50));
+            assert!(t
+                .query_window(std::slice::from_ref(&url), first.clone())
+                .await
+                .is_err());
+            let owed = t.gaps.lock().unwrap().get(&gap_key(&url, &first)).cloned();
+            let owed = owed.expect("the unreachable relay keeps a gap");
+            assert_eq!(
+                owed.gaps,
+                vec![Gap {
+                    floor: now - 3_600,
+                    until: now + 60
+                }]
+            );
+            // Another relay read that window in full, so `since` moved on;
+            // back, this relay is still asked for the stretch it missed.
+            let (missed, _) = wrap_at(7, now - 1_800, SUB_ID);
+            let mut relay = FakeRelay::new(vec![missed.clone()], 500, true);
+            let later = Filter {
+                since: Some(now + 61),
+                until: Some(now + 120),
+                ..Filter::default()
+            };
+            let mut out = Vec::new();
+            let mut progress = WindowProgress::new(&later);
+            read_window(
+                &mut relay,
+                &later,
+                &owed,
+                &mut out,
+                &mut progress,
+                None,
+                "wss://r",
+            )
+            .await
+            .unwrap();
+            assert!(out.contains(&missed));
+            let (next, complete) = settle(&owed, &later, &progress, now);
+            assert!(complete);
+            assert_eq!(next.gaps, Vec::new());
         }
 
         #[test]

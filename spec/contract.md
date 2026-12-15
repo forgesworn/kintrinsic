@@ -1811,8 +1811,11 @@ stretches that relay still owes (gaps), and the span of every window it has
 asked of it. Each poll reads the newest events first (2 pages while the
 relay owes anything, all 8 otherwise), then, with the pages left, the
 relay's gaps and any part of this window it was never asked for, newest
-first. A relay owes a stretch until a read covers it: a dead or flooded
-relay keeps its gaps even after `since` has moved on. The gap list is
+first. A relay that cannot be reached, or times out before serving
+anything, owes the whole of that poll's window. A relay owes a stretch
+until a read covers it: a dead or flooded relay keeps its gaps even after
+`since` has moved on, and is asked for them when it answers again, within
+the same page and byte bounds. The gap list is
 bounded at 16 per relay by merging the two nearest gaps into one wider one
 (never by dropping one), and a gap is forgotten only once it is older than
 30 days, the deepest a poll looks back.
