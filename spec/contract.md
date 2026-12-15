@@ -2771,11 +2771,15 @@ the phone's allowance. So each device's STATUS also carries
 excluded), the guardian unions the other devices' into USAGE_SYNC
 `elsewhereChargeableMinutesToday`, and the device computes
 `pooledUsed = |ownChargeable ∪ elsewhereChargeable|` (floored at its own
-`usedTodaySecs`). `activeMinutesToday` / `elsewhereMinutesToday` stay for
-reporting and are never unioned for enforcement. The guardian sends
-`elsewhereChargeableMinutesToday` only when every other device with
-`usedTodaySecs > 0` reported `chargeableMinutesToday`; a view without it (an
-older guardian, or an older device in the pool) takes the scalar fallback.
+`usedTodaySecs`). The guardian sends `elsewhereChargeableMinutesToday` only
+when every other device with `usedTodaySecs > 0` reported
+`chargeableMinutesToday`. A view without it (an older guardian, or an older
+device in the pool) but with `elsewhereMinutesToday` takes
+`min(usedTodaySecs + spentElsewhereTodaySecs, |ownActive ∪ elsewhereActive|)`,
+floored at the device's own `usedTodaySecs`: the scalar sum counts minutes on
+two devices at once twice and the all-activity union counts learning, so each
+only over-counts and the smaller is used. A view with neither bitmap takes the
+scalar sum.
 
 **Device enforcement extension (pure, additive layer).** Budget enforcement moves
 from

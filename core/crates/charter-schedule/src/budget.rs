@@ -39,12 +39,15 @@ pub struct ConsolidatedUsage {
 /// - **Union path** (both sides have CHARGEABLE minute journals):
 ///   `|own ∪ elsewhere| * 60` — simultaneous use across devices counts once,
 ///   and learning (time-free) minutes on any device count not at all. The
-///   all-activity journal is never used here: it would charge learning.
+///   all-activity journal is not used on this path: it would charge learning.
+/// - **Older guardian** (no chargeable bitmap, all-activity bitmap present):
+///   `min(local + spentElsewhereTodaySecs, |own_all ∪ elsewhere_all| * 60)`.
+///   The scalar charges simultaneous minutes twice and the all-activity union
+///   charges learning; both over-count, so the smaller is the closer.
 /// - **Scalar fallback**: `local + spentElsewhereTodaySecs`, when the view
-///   has no chargeable bitmap (an older guardian). Also used when the local
-///   ledger has seconds but an empty journal (a snapshot from before the
-///   journal, restored mid-day) — the union would undercount the unjournaled
-///   local time.
+///   has no bitmap at all. Also used when the local ledger has seconds but an
+///   empty journal (a snapshot from before the journal, restored mid-day) —
+///   the union would undercount the unjournaled local time.
 ///
 /// Weekly is always scalar, gated on `week_key`. Absent/stale views only ever
 /// UNDER-count the pool — a flaky relay can never cause a wrongful early lock.
@@ -69,11 +72,28 @@ fn pooled_used(
 
     let today = if c.day_key == usage.current_day_key(now_unix) {
         let own = usage.chargeable_minutes_today(now_unix);
-        match &c.elsewhere_chargeable_minutes_today {
-            Some(elsewhere) if !own.is_empty() || local_today == 0 => {
+        let scalar = local_today.saturating_add(c.spent_elsewhere_today_secs);
+        match (
+            &c.elsewhere_chargeable_minutes_today,
+            &c.elsewhere_minutes_today,
+        ) {
+            (Some(elsewhere), _) if !own.is_empty() || local_today == 0 => {
                 (u64::from(own.union(elsewhere).count()) * 60).max(local_today)
             }
-            _ => local_today.saturating_add(c.spent_elsewhere_today_secs),
+            // An older guardian: the all-activity union counts shared minutes
+            // once but would charge learning, the scalar sum charges shared
+            // minutes twice. Each only ever over-counts, so take the smaller.
+            (None, Some(elsewhere)) => {
+                let all = usage.minutes_today(now_unix);
+                if !all.is_empty() || local_today == 0 {
+                    scalar
+                        .min(u64::from(all.union(elsewhere).count()) * 60)
+                        .max(local_today)
+                } else {
+                    scalar
+                }
+            }
+            _ => scalar,
         }
     } else {
         local_today
@@ -469,8 +489,8 @@ mod tests {
             quota_left_pooled(&u, &budget(Some(60), None), Some(&c), NOON + 600),
             QuotaStatus::Remaining(40 * 60)
         );
-        // An older guardian (no chargeable bitmap) falls back to scalars,
-        // never to the all-activity union.
+        // An older guardian (no chargeable bitmap): the smaller of the scalar
+        // sum (40m used) and the all-activity union (120m, learning included).
         let old = ConsolidatedUsage {
             elsewhere_chargeable_minutes_today: None,
             ..c
@@ -478,6 +498,26 @@ mod tests {
         assert_eq!(
             quota_left_pooled(&u, &budget(Some(60), None), Some(&old), NOON + 600),
             QuotaStatus::Remaining(40 * 60)
+        );
+    }
+
+    /// An older guardian sends only the all-activity bitmap: time on two
+    /// devices at once must still count once, not twice as the scalar would.
+    #[test]
+    fn an_older_guardian_view_counts_simultaneous_minutes_once() {
+        let mut u = UsageLedger::new(TZ, WeekStart::Mon, NOON);
+        u.credit(NOON + 2400, Activity::Active, 2400); // local 780..820
+        let c = ConsolidatedUsage {
+            day_key: u.current_day_key(NOON),
+            spent_elsewhere_today_secs: 30 * 60,
+            elsewhere_minutes_today: Some(minutes(800..830)),
+            elsewhere_chargeable_minutes_today: None,
+            ..ConsolidatedUsage::default()
+        };
+        // Union 780..830 = 50m against the scalar's 70m.
+        assert_eq!(
+            quota_left_pooled(&u, &budget(Some(60), None), Some(&c), NOON + 2400),
+            QuotaStatus::Remaining(10 * 60)
         );
     }
 
