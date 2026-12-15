@@ -323,6 +323,21 @@ _cron_state_dir() { printf '%s' "$SETUP_ROOT/var/lib/charter/cron-guard"; }
 _state_file() { printf '%s/%s.state' "$(_cron_state_dir)" "$1"; }
 _optout_file() { printf '%s/%s.optout' "$(_cron_state_dir)" "$1"; }
 
+# One run at a time: every mode that changes anything holds this lock from
+# before it reads the starting state, so two runs cannot undo each other.
+# Root-owned, under /run.
+SETUP_LOCK="$SETUP_ROOT/run/kintrinsic-setup.lock"
+
+# take_setup_lock [wait]: hold SETUP_LOCK until this run ends. Fails at once
+# if another run holds it; with `wait` (the package's own runs), waits.
+take_setup_lock() {
+    exec 9>>"$SETUP_LOCK" || return 1
+    flock -n 9 && return 0
+    [ "${1:-}" = wait ] || return 1
+    echo "charter-setup: waiting for another charter-setup run to finish..." >&2
+    flock 9
+}
+
 # say <message>: to stderr and the log, never fatal (the terminal may be gone).
 say() {
     { printf 'charter-setup: %s\n' "$*" >&2; } 2>/dev/null || true
@@ -578,6 +593,18 @@ cron_guard_undo_all() {
     return "$rc"
 }
 
+# record_starting_point: THIS run's starting point for MANAGED_USER, read
+# before its first change, so a rollback undoes only what this run changes:
+# the account's groups now (never the first run's backup), the length of the
+# cron record now, and whether charter-managed exists yet.
+record_starting_point() {
+    PRE_GROUPS="$(id -nG "$MANAGED_USER" 2>/dev/null || true)"
+    CRON_STATE_SKIP="$({ wc -l < "$(_state_file "$MANAGED_USER")"; } 2>/dev/null | tr -d ' ' || true)"
+    CRON_STATE_SKIP="${CRON_STATE_SKIP:-0}"
+    CREATED_MANAGED_GROUP=0
+    grep -q '^charter-managed:' <<< "$(_db group)" || CREATED_MANAGED_GROUP=1
+}
+
 # cron_note_for <user>: the guardian-facing note about jobs moved aside, from
 # CRON_REPORT; empty when there were none.
 cron_note_for() {
@@ -649,6 +676,10 @@ if [ -n "$CRON_MODE" ]; then
         echo "charter-setup: must be run as root." >&2
         exit 1
     fi
+    case "$CRON_MODE" in
+        apply-auto|undo-all) take_setup_lock wait || fail "could not take $SETUP_LOCK" ;;
+        *) take_setup_lock || fail "another charter-setup is running right now. Nothing was changed; run this again once it has finished." ;;
+    esac
     if [ "$CRON_MODE" = undo-all ]; then
         cron_guard_undo_all || {
             say "some cron/at restrictions could not be undone; saved jobs stay under /var/lib/charter/cron-guard/"
@@ -664,8 +695,9 @@ if [ -n "$CRON_MODE" ]; then
                 echo "charter-setup: '$MANAGED_USER' was released with --unmanage; leaving cron/at alone (run charter-setup --cron-guard $MANAGED_USER to guard again)."
                 exit 0
             fi
-            rm -f "$(_optout_file "$MANAGED_USER")"
             cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
+            # Guarded again: the release is over (only once that succeeded).
+            rm -f "$(_optout_file "$MANAGED_USER")"
             [ -z "$CRON_REPORT" ] || printf 'charter-setup: cron/at for %s:%s\n' "$MANAGED_USER" "$CRON_REPORT"
             ;;
         undo)
@@ -707,6 +739,8 @@ if [ -z "$MANAGED_USER" ]; then
     exit 2
 fi
 id "$MANAGED_USER" >/dev/null 2>&1 || fail "user '$MANAGED_USER' does not exist"
+take_setup_lock \
+    || fail "another Kintrinsic setup is running right now. Nothing was changed; run setup again once it has finished."
 
 # Brick guard: never lock down the machine's ONLY administrator. charter-setup
 # strips the chosen account out of the admin groups, so doing that to the sole
@@ -732,7 +766,7 @@ fi
 
 # Record the starting point and arm the rollback BEFORE the first change, so a
 # failure anywhere below puts the memberships (and the cron guard) back.
-PRE_GROUPS="$(id -nG "$MANAGED_USER" 2>/dev/null || true)"
+record_starting_point
 BACKUP_DIR=/var/lib/charter/setup-backup
 install -d -m 0755 /var/lib/charter
 install -d -m 0700 "$BACKUP_DIR"
@@ -741,10 +775,6 @@ if [ ! -f "$BACKUP_DIR/$MANAGED_USER.groups" ]; then
     printf '%s\n' "$PRE_GROUPS" > "$BACKUP_DIR/$MANAGED_USER.groups"
     chmod 0600 "$BACKUP_DIR/$MANAGED_USER.groups"
 fi
-getent group charter-managed >/dev/null || CREATED_MANAGED_GROUP=1
-# Rollback undoes only the cron steps recorded from here on.
-CRON_STATE_SKIP="$({ wc -l < "$(_state_file "$MANAGED_USER")"; } 2>/dev/null | tr -d ' ' || true)"
-CRON_STATE_SKIP="${CRON_STATE_SKIP:-0}"
 ROLLBACK_ARMED=1
 trap on_exit EXIT
 trap 'exit 130' INT TERM HUP
@@ -810,7 +840,6 @@ if [ -n "$root_equiv_warn" ]; then
 fi
 
 echo "==> cron/at guard for '$MANAGED_USER'"
-rm -f "$(_optout_file "$MANAGED_USER")"
 cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
 [ -z "$CRON_REPORT" ] || printf 'charter-setup:%s\n' "$CRON_REPORT"
 
@@ -913,8 +942,10 @@ fi
 echo "==> enabling units"
 systemctl daemon-reload
 systemctl enable --now charterd.service
-# Everything that can fail has now passed: keep the lockdown.
+# Everything that can fail has now passed: keep the lockdown, and end an
+# earlier release with --unmanage (a failed run keeps it).
 ROLLBACK_ARMED=0
+rm -f "$(_optout_file "$MANAGED_USER")"
 # noexec tmpfs mounts (the fstab mounts for $HOME/media are applied per-host —
 # see /usr/share/charter/mounts/noexec.fstab.example).
 if [ "${CHARTER_SKIP_NOEXEC:-0}" = 1 ]; then
@@ -950,6 +981,9 @@ elif [ -f /etc/fapolicyd/rules.d/72-kintrinsic-applock.rules ] && [ -x /usr/sbin
         echo "charter-setup: WARN the app lock does NOT cover \"$MANAGED_USER\" (see above); the guardian's app will show it as not armed. Fix the reason and run 'charter-applock refresh'."
     fi
 fi
+
+# Nothing below changes this setup's state; let a waiting run go ahead.
+exec 9>&-
 
 NOEXEC_NOTE=""
 CRON_NOTE="$(cron_note_for "$MANAGED_USER")"

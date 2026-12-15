@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests for charter-setup's usable-administrator check and cron/at guard.
 # No root, no real system files: everything runs against a fixture root
-# (CHARTER_SETUP_ROOT). Run: bash linux/packaging/setup/tests/admin-and-cron.sh
+# (CHARTER_SETUP_ROOT), and every command that would change accounts,
+# services or processes is a stub. It refuses to start if a real one would
+# be used. Run: bash linux/packaging/setup/tests/admin-and-cron.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +15,33 @@ export CHARTER_SETUP_TODAY=20000
 source "$HERE/../charter-setup"
 SETUP_ROOT="$WORK"; set +e   # sourcing turns on set -e
 
+# The commands that change the real system: functions here (re-made after
+# each `source`), and the first thing on PATH for the script run as a whole.
+# Each records its call and fails.
+CHANGERS="gpasswd groupdel groupadd usermod systemctl loginctl zenity sudo"
+STUB="$WORK/stub"
+mkdir -p "$STUB"
+for c in $CHANGERS; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/stub-calls"\nexit 1\n' "$c" "$WORK" > "$STUB/$c"
+    chmod 0755 "$STUB/$c"
+done
+stub_system() {
+    local c
+    for c in $CHANGERS; do
+        eval "$c() { echo \"$c \$*\" >> \"\$WORK/stub-calls\"; return 1; }"
+    done
+    _kill_pid() { echo "kill $*" >> "$WORK/stub-calls"; return 0; }
+}
+stub_system
+# Refuse to start if anything here could reach the real system.
+refuse() { echo "admin-and-cron: refusing to run: $*" >&2; exit 1; }
+[ "$SETUP_ROOT" = "$WORK" ] && [ "$(_cron_state_dir)" = "$WORK/var/lib/charter/cron-guard" ] \
+    && [ "$SETUP_LOCK" = "$WORK/run/kintrinsic-setup.lock" ] || refuse "the fixture root is not in use"
+for c in $CHANGERS _kill_pid; do
+    [ "$(type -t "$c")" = function ] || refuse "$c is not stubbed"
+    [ "$c" = _kill_pid ] || [ "$(PATH="$STUB:$PATH" type -P "$c")" = "$STUB/$c" ] || refuse "$c is not stubbed on PATH"
+done
+
 fails=0
 check() { # <description> <command...>
     local d="$1"; shift
@@ -22,7 +51,7 @@ admins() { usable_other_admins "$1" | tr '\n' ' ' | sed 's/ $//'; }
 is() { [ "$1" = "$2" ]; }
 has() { [[ "$1" == *"$2"* ]]; }
 
-mkdir -p "$WORK/etc"
+mkdir -p "$WORK/etc" "$WORK/run"
 cat > "$WORK/etc/passwd" <<'P'
 root:x:0:0:root:/root:/bin/bash
 kid:x:1001:1001::/srv/kid:/bin/bash
@@ -172,7 +201,7 @@ check "rollback disarms itself" is "$ROLLBACK_ARMED" "0"
 echo "kid" > "$GROUPS_NOW"
 rollback_setup
 check "a disarmed rollback changes nothing" is "$(cat "$GROUPS_NOW")" "kid"
-unset -f id gpasswd groupdel
+unset -f id; stub_system
 
 echo "== re-run rollback keeps what the earlier run did =="
 reset_fixture
@@ -191,11 +220,28 @@ cron_guard_undo "$ME"
 id() { if [ "$1" = -nG ]; then cat "$GROUPS_NOW"; else command id "$@"; fi; }
 gpasswd() { case "$1" in -a) printf '%s ' "$3" >> "$GROUPS_NOW" ;; -d) sed -i "s/\\b$3\\b//" "$GROUPS_NOW" ;; esac; }
 groupdel() { :; }
-echo "kid charter-managed" > "$GROUPS_NOW"            # a re-run: already managed, adm stripped by it
-PRE_GROUPS="kid charter-managed adm"; ROLLBACK_ARMED=1; CRON_STATE_SKIP=0; CREATED_MANAGED_GROUP=0
+# A re-run, its starting point read the way setup reads it: the first run
+# stripped sudo (its backup says so) and made charter-managed; adm was given
+# back by hand since, and this run strips it again before failing.
+mkdir -p "$WORK/var/lib/charter/setup-backup"
+echo "kid sudo adm" > "$WORK/var/lib/charter/setup-backup/kid.groups"
+printf 'sudo:x:27:dad\ncharter-managed:x:990:kid\n' > "$WORK/etc/group"
+printf 'added\tcron.deny\nadded\tat.deny\n' > "$(_state_file kid)"
+echo "kid charter-managed adm" > "$GROUPS_NOW"
+MANAGED_USER=kid; PRE_GROUPS=""; CRON_STATE_SKIP=""; CREATED_MANAGED_GROUP=1
+record_starting_point
+check "a re-run's starting point is the account now, and the record's length now" \
+    is "$PRE_GROUPS|$CRON_STATE_SKIP|$CREATED_MANAGED_GROUP" "kid charter-managed adm|2|0"
+gpasswd -d kid adm                                     # this run's change
+ROLLBACK_ARMED=1
 rollback_setup 2>/dev/null
 check "re-run rollback re-adds only what this run stripped" bash -c "grep -qw adm '$GROUPS_NOW' && ! grep -qw sudo '$GROUPS_NOW'"
 check "re-run rollback keeps the earlier charter-managed membership" bash -c "grep -qw charter-managed '$GROUPS_NOW'"
+check "re-run rollback keeps the earlier run's cron record" is "$(wc -l < "$(_state_file kid)" | tr -d ' ')" 2
+rm -f "$(_state_file kid)"
+printf 'sudo:x:27:dad\n' > "$WORK/etc/group"
+record_starting_point
+check "a first run notes that it makes charter-managed" is "$CREATED_MANAGED_GROUP" 1
 
 echo
 echo "== rollback after SIGHUP: stderr gone, set -e on =="
@@ -203,7 +249,7 @@ echo "kid charter-managed" > "$GROUPS_NOW"
 PRE_GROUPS="kid sudo adm"; ROLLBACK_ARMED=1; CREATED_MANAGED_GROUP=0; ENV_TMP=""
 ( set -e; on_exit ) 2>&-
 check "on_exit restores every group with stderr closed" bash -c "grep -qw sudo '$GROUPS_NOW' && grep -qw adm '$GROUPS_NOW'"
-unset -f id gpasswd groupdel
+unset -f id; stub_system
 
 echo
 echo "== record first, never overwrite, cope with a step recorded but not done =="
@@ -246,8 +292,7 @@ KILLED=""
 _kill_pid() { KILLED="$KILLED $1"; return 0; }
 cron_guard_apply "$ME"
 check "only the ward's own crontab and at processes were ended" is "$(echo $KILLED | tr ' ' '\n' | sort -u | tr '\n' ' ')" "101 104 "
-unset -f _kill_pid
-source "$HERE/../charter-setup"; set +e; SETUP_ROOT="$WORK"
+source "$HERE/../charter-setup"; set +e; SETUP_ROOT="$WORK"; stub_system
 rm -rf "$WORK/proc"
 # a job saved between the first and second look is still caught
 reset_fixture
@@ -289,20 +334,31 @@ printf 'User dad may run the following commands on h:\n    (ALL) ALL\n' > "$SUDO
 check "a group member sudo grants root is" is "$(verified_other_admins kid)" "dad"
 printf 'garbled\n' > "$SUDO_OUT"
 verified_other_admins kid >/dev/null; check "undetermined with no verified admin is refused (rc 2)" is "$?" 2
-unset -f sudo
+stub_system
 
 echo
 echo "== opt-out, upgrade and removal (the real script against the fixture) =="
 reset_fixture
 echo 'ID=debian' > "$WORK/etc/os-release"
 printf 'x\n' > "$WORK/var/spool/cron/crontabs/$ME"
-run_setup() { CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" >/dev/null 2>&1; }
+run_setup() {
+    [ ! -e "$WORK/proc" ] || refuse "a fixture /proc would have the script signal real pids"
+    env -u DISPLAY PATH="$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" >/dev/null 2>&1
+}
 run_setup --cron-guard-auto "$ME"
 check "the package guard applies to a managed ward" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
 run_setup --unmanage "$ME"
 check "--unmanage gives cron back" bash -c "[ ! -e '$WORK/etc/cron.deny' ] && grep -q x '$WORK/var/spool/cron/crontabs/$ME'"
 run_setup --cron-guard-auto "$ME"
 check "an upgrade does not guard a released ward again" bash -c "[ ! -e '$WORK/etc/cron.deny' ]"
+if [ "$(id -u)" != 0 ]; then
+    # A --cron-guard that fails (its record cannot be written) keeps the release.
+    st="$WORK/var/lib/charter/cron-guard/$ME.state"
+    : > "$st"; chmod 0444 "$st"
+    run_setup --cron-guard "$ME"; rc=$?
+    check "a failed --cron-guard keeps the release" bash -c "[ $rc -ne 0 ] && [ -e '$WORK/var/lib/charter/cron-guard/$ME.optout' ]"
+    chmod 0644 "$st"; rm -f "$st"
+fi
 run_setup --cron-guard "$ME"
 check "an explicit --cron-guard clears the opt-out and guards" bash -c "grep -qx '$ME' '$WORK/etc/cron.deny'"
 run_setup --undo-cron-all
@@ -311,6 +367,34 @@ run_setup --cron-guard "$ME"
 printf 'someone made a new one\n' > "$WORK/var/spool/cron/crontabs/$ME"
 run_setup --undo-cron-all; rc=$?
 check "a failed undo is reported and the saved job stays" bash -c "[ $rc -ne 0 ] && grep -q '^x' '$WORK/var/lib/charter/cron-guard/$ME/crontab'"
+
+echo
+echo "== one run at a time =="
+reset_fixture
+echo 'ID=debian' > "$WORK/etc/os-release"
+# Setup's first writes (install) fail too, should it ever get past the lock.
+mkdir -p "$WORK/stub-install"
+printf '#!/bin/sh\necho "install $*" >> "%s/stub-calls"\nexit 1\n' "$WORK" > "$WORK/stub-install/install"
+chmod 0755 "$WORK/stub-install/install"
+rm -f "$WORK/stub-calls"
+run_locked() { env -u DISPLAY PATH="$WORK/stub-install:$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" "$@" > "$WORK/out" 2>&1; }
+( exec 8>>"$WORK/run/kintrinsic-setup.lock"; flock 8; exec sleep 60 ) &
+holder=$!
+for _ in $(seq 1 50); do flock -n "$WORK/run/kintrinsic-setup.lock" true || break; sleep 0.1; done
+run_locked --cron-guard "$ME"; rc=$?
+check "--cron-guard while another run holds the lock says so and changes nothing" \
+    bash -c "[ $rc -ne 0 ] && [ ! -e '$WORK/etc/cron.deny' ] && grep -q 'another charter-setup is running' '$WORK/out'"
+run_locked "$ME"; rc=$?
+check "setup while another run holds the lock stops before reading or changing anything" \
+    bash -c "[ $rc -ne 0 ] && grep -q 'another Kintrinsic setup is running' '$WORK/out' && [ ! -e '$WORK/stub-calls' ]"
+env -u DISPLAY PATH="$STUB:$PATH" CHARTER_SETUP_ROOT="$WORK" bash "$HERE/../charter-setup" --cron-guard-auto "$ME" > "$WORK/out" 2>&1 &
+waiter=$!
+sleep 1
+check "the package's own run waits for the lock" bash -c "kill -0 $waiter && [ ! -e '$WORK/etc/cron.deny' ]"
+kill "$holder"; wait "$holder" 2>/dev/null
+wait "$waiter"; rc=$?
+check "and then does its work" bash -c "[ $rc -eq 0 ] && grep -qx '$ME' '$WORK/etc/cron.deny' && grep -q 'waiting for another' '$WORK/out'"
+run_setup --unmanage "$ME"
 
 echo
 echo "== the note about moved jobs =="

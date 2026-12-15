@@ -680,7 +680,8 @@ fn child_is_paired(user: &str) -> bool {
 
 /// Whether the guardian's own time rules govern this child now, as the
 /// daemon last published it (`guardianRulesInForce`). `None` when it has
-/// published nothing recent, or is too old to say.
+/// published nothing recent, is too old to say, or has enforcement paused
+/// (then neither the guardian's rules nor the local limits are in force).
 fn guardian_rules_in_force(user: &str) -> Option<bool> {
     let text = std::fs::read_to_string(format!("{STATE_DIR}/{user}.json")).ok()?;
     rules_in_force_from_state(&text, unix_now())
@@ -690,6 +691,9 @@ fn rules_in_force_from_state(text: &str, now: i64) -> Option<bool> {
     let v: Value = serde_json::from_str(text).ok()?;
     let at = v.get("at").and_then(|x| x.as_i64())?;
     if now.saturating_sub(at) > 120 {
+        return None;
+    }
+    if v.get("pausedByAdmin").and_then(|x| x.as_bool()) == Some(true) {
         return None;
     }
     v.get("guardianRulesInForce").and_then(|x| x.as_bool())
@@ -1127,5 +1131,17 @@ mod tests {
             "older daemon"
         );
         assert_eq!(rules_in_force_from_state("junk", 1060), None);
+        let paused =
+            |v: &str| format!(r#"{{"at":1000,"guardianRulesInForce":{v},"pausedByAdmin":true}}"#);
+        assert_eq!(
+            rules_in_force_from_state(&paused("true"), 1060),
+            None,
+            "paused: the guardian's rules are not in force"
+        );
+        assert_eq!(
+            rules_in_force_from_state(&paused("false"), 1060),
+            None,
+            "paused: nor are the local limits"
+        );
     }
 }

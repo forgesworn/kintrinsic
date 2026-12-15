@@ -948,12 +948,35 @@ fn stamp_status_journals(
     status.pairing_floor_refusals = (floor_refusals > 0).then_some(floor_refusals);
 }
 
-/// Retire the gifts applied this tick to a ward whose extension ledger has
-/// just been saved: from now on that ledger holds them, so the pending gift
-/// record need not. A gift whose retirement fails stays live and is applied
-/// again (the ledger's id makes that a no-op) and retired on a later save.
-fn retire_applied_gifts<S: SystemLayer>(sys: &S, applied: Option<Vec<(String, String)>>, now: u64) {
-    for (subject, id) in applied.unwrap_or_default() {
+/// The gifts this tick's saves let go: a `(subject, id)` only once every
+/// ward that applied it this tick (two accounts can share a guardian's
+/// subject) has had its extension ledger saved.
+fn gifts_to_retire(
+    applied: &std::collections::BTreeMap<u32, Vec<(String, String)>>,
+    saved: &std::collections::BTreeSet<u32>,
+) -> Vec<(String, String)> {
+    let mut out: std::collections::BTreeSet<(String, String)> = applied
+        .iter()
+        .filter(|(uid, _)| saved.contains(uid))
+        .flat_map(|(_, gifts)| gifts.iter().cloned())
+        .collect();
+    for (uid, gifts) in applied {
+        if !saved.contains(uid) {
+            for g in gifts {
+                out.remove(g);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Retire gifts whose wards' extension ledgers have all been saved (see
+/// [`gifts_to_retire`]): from now on those ledgers hold them, so the pending
+/// gift record need not. A gift whose retirement fails stays live and is
+/// applied again (the ledger's id makes that a no-op) and retired on a
+/// later save.
+fn retire_applied_gifts<S: SystemLayer>(sys: &S, applied: Vec<(String, String)>, now: u64) {
+    for (subject, id) in applied {
         if let Err(e) = charter_spine::gifts::retire_gift(sys.child_clauses(), &subject, &id, now) {
             eprintln!("charterd: could not retire applied gift {id} ({e}); it is retried");
         }
@@ -3223,7 +3246,8 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         //     gift filed for the child is applied, not just the slot's (two in
         //     one poll would otherwise lose the first); each is re-read every
         //     tick until it is retired, the ledger's id keeping it to one
-        //     application, and retired only once that ledger is saved (4).
+        //     application, and retired only once every ledger holding it is
+        //     saved (4).
         let mut applied_gifts: std::collections::BTreeMap<u32, Vec<(String, String)>> =
             std::collections::BTreeMap::new();
         for (user, cfg) in configs.iter() {
@@ -4148,13 +4172,15 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         if slow_tick || !ledgers_saved_this_run {
             ledgers_saved_this_run = true;
             let mono_secs = mono_origin.elapsed().as_secs();
+            let mut saved = std::collections::BTreeSet::new();
             for (uid, usage, ext) in multi.snapshots() {
                 save_child_usage(&mut usage_saves, uid, &usage, mono_secs);
                 multi.set_usage_unsaved(uid, usage_saves.is_unsaved(uid));
                 if save_child_extension(uid, &ext) {
-                    retire_applied_gifts(&sys, applied_gifts.remove(&uid), now as u64);
+                    saved.insert(uid);
                 }
             }
+            retire_applied_gifts(&sys, gifts_to_retire(&applied_gifts, &saved), now as u64);
         }
 
         if !slow_tick {
@@ -4880,9 +4906,26 @@ mod tests {
         let again = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
         assert_eq!(again, ["a", "b"]);
         assert_eq!(ledger(&multi), first);
-        super::retire_applied_gifts(&sys, Some(vec![(subject.clone(), "a".into())]), NOW as u64);
+        super::retire_applied_gifts(&sys, vec![(subject.clone(), "a".into())], NOW as u64);
         let left = super::apply_live_gifts(&sys, &mut multi, UID, &subject, NOW, None, None);
         assert_eq!(left, ["b"]);
+    }
+
+    /// Two accounts on one guardian's subject both hold a gift: it is
+    /// retired only once both their ledgers are saved.
+    #[test]
+    fn a_shared_gift_is_retired_only_once_every_ledger_holding_it_is_saved() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let g = |s: &str, id: &str| (s.to_string(), id.to_string());
+        let applied: BTreeMap<u32, Vec<(String, String)>> = BTreeMap::from([
+            (1001, vec![g("shared", "a"), g("own", "b")]),
+            (1002, vec![g("shared", "a")]),
+        ]);
+        let first_only = super::gifts_to_retire(&applied, &BTreeSet::from([1001]));
+        assert_eq!(first_only, vec![g("own", "b")]);
+        assert!(super::gifts_to_retire(&applied, &BTreeSet::from([1002])).is_empty());
+        let both = super::gifts_to_retire(&applied, &BTreeSet::from([1001, 1002]));
+        assert_eq!(both, vec![g("own", "b"), g("shared", "a")]);
     }
 
     /// STATUS carries the ward's chargeable minutes (the guardian pools them
