@@ -248,7 +248,8 @@ fn handle_command(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>
             let wake = msg.get("wake").and_then(|v| v.as_str()).unwrap_or("");
             let bedtime = msg.get("bedtime").and_then(|v| v.as_str()).unwrap_or("");
             let daily = msg.get("daily").and_then(|v| v.as_u64()).unwrap_or(0);
-            Some(run_limits(user, wake, bedtime, daily).map(|_| "Limits saved."))
+            let paired = child_is_paired(user);
+            Some(run_limits(user, wake, bedtime, daily).map(|_| limits_saved_message(paired)))
         }
         "pair" => {
             let link = msg.get("link").and_then(|v| v.as_str()).unwrap_or("");
@@ -665,6 +666,25 @@ fn run_relay_change(code: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Is this child bound to a guardian's phone (a `subject` in their limits file)?
+fn child_is_paired(user: &str) -> bool {
+    std::fs::read_to_string(format!("{LIMITS_DIR}/{user}.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v.get("subject").and_then(|s| s.as_str()).is_some())
+}
+
+/// What to tell the guardian after a save. For a child bound to a guardian,
+/// these device limits are the fallback: the guardian's own rules, once they
+/// have set any, are what is enforced, so "takes effect" would overpromise.
+fn limits_saved_message(paired: bool) -> &'static str {
+    if paired {
+        "Saved as this computer's fallback limits. Rules set from the guardian's phone take priority."
+    } else {
+        "Limits saved."
+    }
+}
+
 fn run_limits(user: &str, wake: &str, bedtime: &str, daily: u64) -> Result<(), String> {
     if user.is_empty() || wake.is_empty() || bedtime.is_empty() || daily == 0 {
         return Err("Some values are missing.".into());
@@ -1031,4 +1051,16 @@ fn qr_svg(code: &str) -> Option<String> {
     // inline <svg>…</svg>.
     let start = svg.find("<svg")?;
     Some(svg[start..].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::limits_saved_message;
+
+    #[test]
+    fn a_paired_childs_save_is_called_a_fallback() {
+        assert!(limits_saved_message(true).contains("fallback"));
+        assert!(limits_saved_message(true).contains("take priority"));
+        assert_eq!(limits_saved_message(false), "Limits saved.");
+    }
 }

@@ -120,7 +120,7 @@ fn sample() -> TimeLeftView {
 /// over the channel.
 fn spawn_daemon_thread(
     updates: async_channel::Sender<Update>,
-    asks: std::sync::mpsc::Receiver<TrayAsk>,
+    mut asks: tokio::sync::mpsc::UnboundedReceiver<TrayAsk>,
 ) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -143,38 +143,37 @@ fn spawn_daemon_thread(
             let mut events = client.subscribe();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(POLL_SECS));
             loop {
-                tokio::select! {
-                    _ = tick.tick() => {
+                match charter_tray::next_wake(&mut tick, events.recv(), &mut asks).await {
+                    charter_tray::Wake::Tick => {
                         latest = client.time_left().await.ok();
                     }
-                    ev = events.recv() => {
-                        // A lagged or closed stream falls back to the poll.
-                        if let Ok(ev) = ev {
-                            if let DaemonEvent::TimeLeftChanged { time_left } = &ev {
-                                latest = Some(time_left.clone());
-                            } else {
-                                latest = client.time_left().await.ok();
-                            }
-                            if let Some(n) = notice_for(&ev) {
-                                let _ = updates.send(Update::Notice(n)).await;
-                            }
+                    // A lagged or closed stream falls back to the poll.
+                    charter_tray::Wake::Event(Ok(ev)) => {
+                        if let DaemonEvent::TimeLeftChanged { time_left } = &ev {
+                            latest = Some(time_left.clone());
+                        } else {
+                            latest = client.time_left().await.ok();
+                        }
+                        if let Some(n) = notice_for(&ev) {
+                            let _ = updates.send(Update::Notice(n)).await;
                         }
                     }
-                }
-                // Relay anything clicked since the last turn.
-                while let Ok(ask) = asks.try_recv() {
-                    let (op, params) = submit_for(&ask, latest.as_ref());
-                    let n = match client.submit_request(op, params).await {
-                        Ok(_) => asked_notice_for(&ask),
-                        // The daemon's refusals are already parent-written plain
-                        // language ("ask your parent to finish pairing").
-                        Err(e) => charter_tray::Notice {
-                            summary: "Couldn't ask".into(),
-                            body: e.to_string(),
-                            urgent: false,
-                        },
-                    };
-                    let _ = updates.send(Update::Notice(n)).await;
+                    charter_tray::Wake::Event(Err(_)) => {}
+                    // A click is relayed the moment it happens, not at the next poll.
+                    charter_tray::Wake::Ask(ask) => {
+                        let (op, params) = submit_for(&ask, latest.as_ref());
+                        let n = match client.submit_request(op, params).await {
+                            Ok(_) => asked_notice_for(&ask),
+                            // The daemon's refusals are already parent-written
+                            // plain language ("ask your parent to finish pairing").
+                            Err(e) => charter_tray::Notice {
+                                summary: "Couldn't ask".into(),
+                                body: e.to_string(),
+                                urgent: false,
+                            },
+                        };
+                        let _ = updates.send(Update::Notice(n)).await;
+                    }
                 }
                 if updates
                     .send(Update::View(Box::new(latest.clone())))
@@ -212,7 +211,7 @@ fn main() {
 
     let preview = std::env::var_os("CHARTER_TRAY_SAMPLE").is_some();
     let (tx, rx) = async_channel::unbounded::<Update>();
-    let (ask_tx, ask_rx) = std::sync::mpsc::channel::<TrayAsk>();
+    let (ask_tx, ask_rx) = charter_tray::ask_channel();
     if !preview {
         spawn_daemon_thread(tx, ask_rx);
     }

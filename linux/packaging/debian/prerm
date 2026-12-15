@@ -6,6 +6,23 @@ case "$1" in
     remove|deconfigure)
         systemctl stop charterd.service || true
         systemctl disable charterd.service || true
+        # Give back every ward's cron/at (deny entries, moved-aside jobs) while
+        # charter-setup is still installed. Never blocks removal; if a step
+        # fails the saved jobs stay under /var/lib/charter/cron-guard, which
+        # a purge keeps (see postrm).
+        if [ "$1" = remove ] && [ -x /usr/sbin/charter-setup ]; then
+            /usr/sbin/charter-setup --undo-cron-all \
+                || echo "kintrinsic: warning: some cron/at jobs could not be restored; they are saved in /var/lib/charter/cron-guard/" >&2
+        fi
+        # Removing Kintrinsic must not leave the machine-wide Firefox / DNS
+        # restrictions it wrote behind either. Only on remove (an upgrade
+        # keeps them in force), only files still carrying Kintrinsic's own
+        # fingerprint (an administrator's replacement stays), and while the
+        # binary is still installed. The daemon is already stopped above, so it
+        # cannot write them again.
+        if [ "$1" = remove ] && [ -x /usr/sbin/charter-recovery ]; then
+            /usr/sbin/charter-recovery --retract-web-policy || true
+        fi
         # Removing Kintrinsic must not leave its app lock enforcing with no
         # charter-applock left to lift it. Only on remove — an upgrade keeps
         # an armed lock armed, and nothing here ever arms one.

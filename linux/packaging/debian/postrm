@@ -32,7 +32,17 @@ case "$1" in
         ;;
     purge)
         remove_apt_source
-        rm -rf /var/lib/charter || true
+        # Everything but any cron/at jobs still saved there (a failed undo at
+        # removal): those are the family's own, so they survive a purge.
+        if [ -d /var/lib/charter ]; then
+            find /var/lib/charter -mindepth 1 -maxdepth 1 ! -name cron-guard -exec rm -rf {} + || true
+            if find /var/lib/charter/cron-guard -mindepth 1 -type f ! -name '*.optout' 2>/dev/null | grep -q .; then
+                echo "kintrinsic: saved cron/at jobs were kept in /var/lib/charter/cron-guard/ (root-only)." >&2
+            else
+                rm -rf /var/lib/charter/cron-guard || true
+                rmdir /var/lib/charter 2>/dev/null || true
+            fi
+        fi
         systemctl daemon-reload || true
         ;;
 esac

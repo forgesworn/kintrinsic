@@ -11,8 +11,147 @@
 //! independent of the polkit file being correct. A managed-child pkexec caller is
 //! additionally refused by name (belt-and-suspenders audit).
 //!
+//! `--retract-web-policy` (root only; run by the package's prerm on removal)
+//! takes back the machine-wide browser and DNS restrictions charterd wrote, so
+//! uninstalling does not leave every account's Firefox restricted. It removes
+//! only files that still carry Kintrinsic's own fingerprint: an administrator's
+//! replacement is left alone.
+//!
 //! Real-gated (uses the live cgroup/VT ports); the mock build is a stub so the
 //! headless gate stays green.
+
+/// Retraction of the files charterd wrote for web content. The fingerprints
+/// mirror `charterd::web_content` (`firefox_policies_is_ours`,
+/// `dns_plan_is_ours`), which keeps them private; keep the two in step.
+#[cfg_attr(not(feature = "real"), allow(dead_code))]
+mod retract {
+    use std::path::{Path, PathBuf};
+
+    const MARKER_KEY: &str = "_kintrinsic";
+    const LEGACY_DNS_HEADER: &str =
+        "// kintrinsic-managed: charterd owns this file, do not edit it by hand";
+
+    pub struct Paths {
+        pub policies: PathBuf,
+        pub dns_plan: PathBuf,
+        pub marker: PathBuf,
+    }
+
+    impl Paths {
+        /// Same locations and overrides the daemon uses.
+        pub fn from_env() -> Self {
+            let var =
+                |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
+            Paths {
+                policies: var(
+                    "CHARTER_FIREFOX_POLICIES",
+                    "/etc/firefox/policies/policies.json",
+                ),
+                dns_plan: var("CHARTER_DNS_PLAN", "/var/lib/charter/dns/plan.json"),
+                marker: var("CHARTER_WEB_MARKER", "/var/lib/charter/web-policy.applied"),
+            }
+        }
+    }
+
+    pub fn policies_is_ours(content: &str) -> bool {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
+            return false;
+        };
+        let Some(policies) = doc.get("policies") else {
+            return false;
+        };
+        if policies
+            .get(MARKER_KEY)
+            .and_then(|k| k.get("managed"))
+            .and_then(|m| m.as_bool())
+            == Some(true)
+        {
+            return true;
+        }
+        let b = |k: &str| policies.get(k) == Some(&serde_json::Value::Bool(true));
+        let doh = |k: &str, v: bool| {
+            policies.get("DNSOverHTTPS").and_then(|d| d.get(k)) == Some(&serde_json::Value::Bool(v))
+        };
+        b("BlockAboutConfig")
+            && b("DisablePrivateBrowsing")
+            && b("DisableDeveloperTools")
+            && b("DisableSafeMode")
+            && b("DisableTelemetry")
+            && b("DisableFirefoxStudies")
+            && b("DisableEncryptedClientHello")
+            && doh("Enabled", false)
+            && doh("Locked", true)
+    }
+
+    pub fn dns_plan_is_ours(content: &str) -> bool {
+        if content.starts_with(LEGACY_DNS_HEADER) {
+            return true;
+        }
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
+            return false;
+        };
+        let Some(obj) = doc.as_object() else {
+            return false;
+        };
+        if obj
+            .get(MARKER_KEY)
+            .and_then(|k| k.get("managed"))
+            .and_then(|m| m.as_bool())
+            == Some(true)
+        {
+            return true;
+        }
+        [
+            "mode",
+            "allowDomains",
+            "blockDomains",
+            "blockCategories",
+            "allowExceptions",
+            "safeSearch",
+            "youtubeRestrict",
+            "rewrites",
+        ]
+        .iter()
+        .all(|k| obj.contains_key(*k))
+    }
+
+    /// What a retraction did, for the log line.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Outcome {
+        pub removed: Vec<PathBuf>,
+        pub left_alone: Vec<PathBuf>,
+        pub failed: Vec<PathBuf>,
+    }
+
+    /// Remove each of our two documents only if its CURRENT content is ours.
+    /// `unlock` drops the immutable flag first (the production writer sets it).
+    /// The durable marker goes only when nothing of ours is left behind.
+    pub fn run(paths: &Paths, unlock: &dyn Fn(&Path)) -> Outcome {
+        let mut out = Outcome::default();
+        for (path, is_ours) in [
+            (&paths.policies, policies_is_ours as fn(&str) -> bool),
+            (&paths.dns_plan, dns_plan_is_ours as fn(&str) -> bool),
+        ] {
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue; // missing or unreadable: nothing of ours to clear
+            };
+            if !is_ours(&content) {
+                out.left_alone.push(path.clone());
+                continue;
+            }
+            unlock(path);
+            match std::fs::remove_file(path) {
+                Ok(()) => out.removed.push(path.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => out.failed.push(path.clone()),
+            }
+        }
+        if out.failed.is_empty() {
+            let _ = std::fs::remove_file(&paths.marker);
+        }
+        out
+    }
+}
 
 #[cfg(feature = "real")]
 fn main() {
@@ -25,6 +164,26 @@ fn main() {
     }
 
     let thaw_only = std::env::args().any(|a| a == "--thaw-all");
+
+    if std::env::args().any(|a| a == "--retract-web-policy") {
+        let out = retract::run(&retract::Paths::from_env(), &|p| {
+            // The production writer makes the policy immutable; best effort.
+            let _ = Command::new("chattr").arg("-i").arg(p).status();
+        });
+        for p in &out.removed {
+            eprintln!("charter-recovery: removed {}", p.display());
+        }
+        for p in &out.left_alone {
+            eprintln!(
+                "charter-recovery: left {} alone (not written by Kintrinsic)",
+                p.display()
+            );
+        }
+        for p in &out.failed {
+            eprintln!("charter-recovery: could not remove {}", p.display());
+        }
+        std::process::exit(if out.failed.is_empty() { 0 } else { 1 });
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -163,4 +322,91 @@ fn notify(flag: &str, text: &str) {
 #[cfg(not(feature = "real"))]
 fn main() {
     eprintln!("charter-recovery: the recovery effects (thaw/VT/disable) bind on a provisioned host built with --features real; this is the mock skeleton.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retract::{self, Paths};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn fixture() -> (PathBuf, Paths) {
+        let dir = std::env::temp_dir().join(format!(
+            "charter-recovery-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            policies: dir.join("policies.json"),
+            dns_plan: dir.join("plan.json"),
+            marker: dir.join("web-policy.applied"),
+        };
+        (dir, paths)
+    }
+
+    const OURS: &str =
+        r#"{"policies":{"WebsiteFilter":{"Block":["<all_urls>"]},"_kintrinsic":{"managed":true}}}"#;
+
+    #[test]
+    fn restrictive_and_paused_policies_of_ours_are_removed() {
+        for body in [
+            OURS,
+            // A paused clause renders the all-blocking lock; same fingerprint.
+            r#"{"policies":{"BlockAboutConfig":true,"_kintrinsic":{"managed":true},"WebsiteFilter":{"Block":["<all_urls>"]}}}"#,
+            // Pre-marker releases: the static hardening block alone.
+            r#"{"policies":{"BlockAboutConfig":true,"DisablePrivateBrowsing":true,
+                "DisableDeveloperTools":true,"DisableSafeMode":true,"DisableTelemetry":true,
+                "DisableFirefoxStudies":true,"DisableEncryptedClientHello":true,
+                "DNSOverHTTPS":{"Enabled":false,"Locked":true}}}"#,
+        ] {
+            let (dir, paths) = fixture();
+            std::fs::write(&paths.policies, body).unwrap();
+            std::fs::write(&paths.marker, "1\n").unwrap();
+            let out = retract::run(&paths, &|_| {});
+            assert_eq!(out.removed, vec![paths.policies.clone()]);
+            assert!(!paths.policies.exists());
+            assert!(!paths.marker.exists(), "marker goes with the policy");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_administrator_replacement_is_kept() {
+        let (dir, paths) = fixture();
+        let theirs = r#"{"policies":{"DisableAppUpdate":true}}"#;
+        std::fs::write(&paths.policies, theirs).unwrap();
+        std::fs::write(&paths.dns_plan, "{\"unrelated\":1}").unwrap();
+        let out = retract::run(&paths, &|_| {});
+        assert!(out.removed.is_empty());
+        assert_eq!(out.left_alone.len(), 2);
+        assert_eq!(std::fs::read_to_string(&paths.policies).unwrap(), theirs);
+        assert!(paths.dns_plan.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_our_half_goes_when_the_other_is_foreign() {
+        let (dir, paths) = fixture();
+        std::fs::write(&paths.policies, r#"{"policies":{"DisableAppUpdate":true}}"#).unwrap();
+        std::fs::write(
+            &paths.dns_plan,
+            r#"{"mode":"locked","_kintrinsic":{"managed":true}}"#,
+        )
+        .unwrap();
+        let out = retract::run(&paths, &|_| {});
+        assert_eq!(out.removed, vec![paths.dns_plan.clone()]);
+        assert!(paths.policies.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_there_is_a_clean_no_op() {
+        let (dir, paths) = fixture();
+        let out = retract::run(&paths, &|_| {});
+        assert_eq!(out, retract::Outcome::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

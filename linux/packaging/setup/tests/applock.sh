@@ -32,6 +32,32 @@ expect_eq "$(grep -cx 'deny_log perm=execute uid=1002 : all' <<< "$rules")" 1 "d
 expect_eq "$(grep -c 'deny_log perm=execute all' <<< "$rules")" 0 "never a default-deny for everyone"
 expect_eq "$(tail -n1 <<< "$rules")" "allow perm=any all : all" "everyone else falls through to allow, last"
 expect_eq "$(grep -cx 'allow perm=any all : all' <<< "$rules")" 1 "the fall-through is emitted once"
+# The rendered file is stamped with the template's hash, and a changed
+# template (a later release) reads as stale; the same template does not.
+printf '%s\n' "$rules" > "$TMP/rendered.rules"
+if rules_template_stale "$TMP/rendered.rules" "$TEMPLATE"; then bad "freshly rendered rules read as stale"; else ok "freshly rendered rules are not stale"; fi
+cp "$TEMPLATE" "$TMP/changed.rules"
+printf '# a rule fix shipped in a later release\ndeny_log perm=execute uid=@WARD@ : dir=/opt\n' >> "$TMP/changed.rules"
+if rules_template_stale "$TMP/rendered.rules" "$TMP/changed.rules"; then ok "a changed template makes the rendered rules stale"; else bad "a changed template was not noticed"; fi
+printf '%s\n' "$(head -n2 <<< "$rules")" > "$TMP/unstamped.rules"
+if rules_template_stale "$TMP/unstamped.rules" "$TEMPLATE"; then ok "rules from before stamping read as stale"; else bad "unstamped rules read as current"; fi
+grep -q 'rules_template_stale "\$RULES_DST" "\$RULES_TEMPLATE"' "$HERE/../charter-applock" \
+    && grep -q 're-rendering for every ward' "$HERE/../charter-applock" \
+    && ok "refresh re-renders for every ward when the template changed" || bad "refresh does not act on a stale template"
+
+# refresh's re-check of the session's essential programs: refused ones are
+# reported (probe_exec and essential_paths stubbed; no root needed).
+essential_paths() { printf '%s\n' /usr/bin/ok-one /usr/bin/needed-but-refused /usr/bin/ok-two; }
+probe_exec() { [ "$3" = /usr/bin/needed-but-refused ] && echo denied || echo ok; }
+expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "/usr/bin/needed-but-refused" "an essential program the new rules refuse is reported"
+probe_exec() { echo ok; }
+expect_eq "$(essentials_refused 1001 1001 kid /tmp)" "" "nothing is reported when the session can still start"
+grep -q 'essentials_refused "\${W_UID\[\$i\]}"' "$HERE/../charter-applock" \
+    && grep -q 'refuse programs the session' "$HERE/../charter-applock" \
+    && ok "refresh disarms when the session's programs are refused" || bad "refresh does not re-check the session's programs"
+unset -f essential_paths probe_exec
+source "$HERE/../charter-applock"
+
 # Every ward's allow-list precedes that ward's default-deny (first match wins).
 allow_at="$(grep -n 'allow perm=execute uid=1001 : dir=/usr/' <<< "$rules" | cut -d: -f1)"
 deny_at="$(grep -n 'deny_log perm=execute uid=1001 : all' <<< "$rules" | cut -d: -f1)"

@@ -16,11 +16,22 @@ GUI=0
 MANAGED_USER=""
 ARM_APP_LOCK=0
 DISARM_APP_LOCK=0
+CRON_MODE=""
 BAD_ARG=""
 for arg in "$@"; do
     case "$arg" in
         --arm-app-lock) ARM_APP_LOCK=1 ;;
         --disarm-app-lock) DISARM_APP_LOCK=1 ;;
+        # `--cron-guard <user>` re-applies the cron/at restriction to an
+        # already-managed ward (the package's postinst runs it on upgrade);
+        # `--unmanage <user>` undoes it. Neither touches groups or limits.
+        --cron-guard) CRON_MODE=apply ;;
+        # The package's postinst: like --cron-guard, but a ward the
+        # administrator released with --unmanage stays released.
+        --cron-guard-auto) CRON_MODE=apply-auto ;;
+        --unmanage) CRON_MODE=undo ;;
+        # The package's prerm: undo every ward's record before removal.
+        --undo-cron-all) CRON_MODE=undo-all ;;
         -*) BAD_ARG="$arg" ;;
         *) MANAGED_USER="$arg" ;;
     esac
@@ -179,6 +190,445 @@ current_session_uid() {
     return 1
 }
 
+# --- test seams ---------------------------------------------------------------
+# CHARTER_SETUP_ROOT points the account/cron helpers below at a fixture tree
+# (etc/passwd, etc/group, etc/shadow, var/spool, ...). Unset in production.
+SETUP_ROOT="${CHARTER_SETUP_ROOT:-}"
+
+# _db <passwd|group|shadow>: the account database, from the fixture or NSS.
+_db() {
+    if [ -n "$SETUP_ROOT" ]; then
+        cat "$SETUP_ROOT/etc/$1" 2>/dev/null || true
+    else
+        getent "$1" 2>/dev/null || true
+    fi
+}
+
+# --- usable-administrator check (the brick guard) -----------------------------
+#
+# usable_other_admins <managed-user>
+# Prints, one per line, every account other than <managed-user> that could
+# really administer this machine: uid >= 1000 (or root), a real shell, a
+# password that is set, not locked and not expired, the account itself not
+# expired, a member of sudo/wheel/admin (primary or supplementary), and not
+# itself a managed ward. Being listed in a group is not enough: a disabled or
+# expired account listed there cannot sign in to run Recovery.
+# CHARTER_SETUP_TODAY (days since the epoch) is a test seam.
+usable_other_admins() {
+    local managed="$1" today="${CHARTER_SETUP_TODAY:-$(( $(date +%s) / 86400 ))}"
+    {
+        _db passwd | sed 's/^/P:/'
+        _db group | sed 's/^/G:/'
+        _db shadow | sed 's/^/S:/'
+    } | awk -F: -v managed="$managed" -v today="$today" '
+        $1 == "G" {
+            if ($2 == "sudo" || $2 == "wheel" || $2 == "admin") {
+                admgid[$4] = 1
+                n = split($5, m, ",")
+                for (i = 1; i <= n; i++) if (m[i] != "") member[m[i]] = 1
+            }
+            if ($2 == "charter-managed") {
+                wardgid = $4
+                n = split($5, m, ",")
+                for (i = 1; i <= n; i++) if (m[i] != "") ward[m[i]] = 1
+            }
+            next
+        }
+        $1 == "P" { known[$2] = 1; uid[$2] = $4; gid[$2] = $5; shell[$2] = $8; next }
+        $1 == "S" { hash[$2] = $3; lastchg[$2] = $4; maxd[$2] = $6; inact[$2] = $8; expire[$2] = $9; hasS[$2] = 1; next }
+        END {
+            for (n in known) {
+                if (n == managed || ward[n] || (wardgid != "" && gid[n] == wardgid)) continue
+                if (!(n in member) && !(gid[n] in admgid)) continue
+                if (!(uid[n] == 0 || (uid[n] ~ /^[0-9]+$/ && uid[n] + 0 >= 1000 && uid[n] + 0 < 65534))) continue
+                if (shell[n] ~ /(nologin|false|sync|shutdown|halt)$/) continue
+                if (!(n in hasS)) continue
+                h = hash[n]
+                if (h == "" || h == "x" || h ~ /^[!*]/) continue
+                if (expire[n] != "" && expire[n] + 0 <= today + 0) continue
+                if (maxd[n] != "" && maxd[n] + 0 < 99999 && lastchg[n] + 0 > 0 && inact[n] != "" && inact[n] + 0 >= 0 \
+                    && today + 0 > lastchg[n] + maxd[n] + inact[n]) continue
+                print n
+            }
+        }' | sort -u
+}
+
+# --- sudo really grants root (the brick guard's second half) --------------------
+#
+# sudo_grants_root <user>: 0 = sudo on THIS machine gives <user> general root,
+# 1 = it does not, 2 = cannot tell (no sudo, or output we do not recognise).
+# Membership of wheel or admin means nothing where sudoers grants that group
+# nothing, so a candidate administrator must pass this too.
+sudo_grants_root() {
+    command -v sudo >/dev/null 2>&1 || return 2
+    local out
+    out="$(LC_ALL=C sudo -n -l -U "$1" 2>/dev/null || true)"
+    if printf '%s\n' "$out" | grep -qE 'is not allowed to run sudo'; then
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qE 'may run the following commands' || return 2
+    # Only a blanket "(root|ALL[ : root|ALL]) [TAG: ...] ALL" counts.
+    if printf '%s\n' "$out" | grep -qE '^[[:space:]]+\((ALL|root)([[:space:]]*:[[:space:]]*(ALL|root))?\)[[:space:]]+(((NO)?PASSWD|(NO)?SETENV|(NO)?EXEC|LOG_INPUT|LOG_OUTPUT):[[:space:]]*)*ALL[[:space:]]*$'; then
+        return 0
+    fi
+    return 1
+}
+
+# verified_other_admins <managed-user>: the usable_other_admins that sudo
+# really lets become root. Returns 2 (and prints nothing) when none could be
+# verified and at least one could not be checked at all.
+verified_other_admins() {
+    local n rc undetermined=0 found=0
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        rc=0
+        sudo_grants_root "$n" || rc=$?
+        case "$rc" in
+            0) printf '%s\n' "$n"; found=1 ;;
+            2) undetermined=1 ;;
+        esac
+    done < <(usable_other_admins "$1")
+    if [ "$found" = 0 ] && [ "$undetermined" = 1 ]; then return 2; fi
+    return 0
+}
+
+# --- cron / at guard ----------------------------------------------------------
+#
+# A ward's cron or at jobs run in system.slice, outside the frozen user slice,
+# so they would keep running (and could fight the lock) after time is up. The
+# guard (1) denies the ward cron and at, (2) ends the ward's own crontab/at/
+# batch processes (a `crontab -e` opened before setup and saved after it
+# would otherwise install a job), and (3) moves any existing crontab or at
+# jobs aside, root-only, so nothing already scheduled still fires. It then
+# looks once more. Every step is recorded BEFORE it is done, and
+# `cron_guard_undo` reverses exactly what was recorded.
+#
+# Only the ward's own line is ever added to or removed from the allow/deny
+# files; other users' entries are never touched. Distro semantics (crontab(1),
+# at(1)): an existing .allow file wins (listed users only), else an existing
+# .deny file denies the listed users, else the site default applies. On Debian
+# and its derivatives that default is "all users may use crontab", so creating
+# a cron.deny that names only the ward changes nothing for anyone else; on
+# other distributions the default is not known, so no file is created. For at
+# the neither-file default is "root only", so the ward is already denied and
+# no file is created. crontab(1) documents the files as gating use of the
+# crontab command; cron(8) does not say the daemon re-checks them when a job
+# runs, so an already-installed job is treated as still live, hence moved aside.
+CRON_REPORT=""
+TAB=$'\t'
+UNDO_FAILED=0
+CRON_STATE_SKIP=0
+
+_cron_state_dir() { printf '%s' "$SETUP_ROOT/var/lib/charter/cron-guard"; }
+_state_file() { printf '%s/%s.state' "$(_cron_state_dir)" "$1"; }
+_optout_file() { printf '%s/%s.optout' "$(_cron_state_dir)" "$1"; }
+
+# say <message>: to stderr and the log, never fatal (the terminal may be gone).
+say() {
+    { printf 'charter-setup: %s\n' "$*" >&2; } 2>/dev/null || true
+    if command -v logger >/dev/null 2>&1; then
+        logger -t charter-setup -- "$*" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+# _name_listed <file> <user>: is <user> on a line of its own (whitespace ignored)?
+_name_listed() {
+    [ -f "$1" ] || return 1
+    awk -v u="$2" '{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "") } $0 == u { f = 1 } END { exit !f }' "$1"
+}
+
+# _name_add <file> <user>: append the name, keeping the file's owner and mode.
+_name_add() {
+    local f="$1" u="$2" tmp
+    tmp="$(mktemp "$f.charter.XXXXXX")" || return 1
+    cp -p "$f" "$tmp" 2>/dev/null || true
+    { cat "$f"; [ -z "$(tail -c1 "$f")" ] || echo; echo "$u"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$f"
+}
+
+# _name_remove <file> <user>: drop only lines naming exactly <user>.
+_name_remove() {
+    local f="$1" u="$2" tmp
+    tmp="$(mktemp "$f.charter.XXXXXX")" || return 1
+    cp -p "$f" "$tmp" 2>/dev/null || true
+    awk -v u="$u" '{ t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t); if (t != u) print $0 }' "$f" > "$tmp" \
+        || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$f"
+}
+
+# _state_note <user> <record>: remember one step, once. Fails if it cannot be
+# written; callers then stop BEFORE doing the step.
+_state_note() {
+    local sf
+    sf="$(_state_file "$1")"
+    if grep -qxF -- "$2" "$sf" 2>/dev/null; then return 0; fi
+    printf '%s\n' "$2" >> "$sf"
+}
+
+# _saved_path <dir> <base>: a path in <dir> that does not exist yet, so a saved
+# copy is never overwritten.
+_saved_path() {
+    local p="$1/$2" n=0
+    while [ -e "$p" ]; do n=$((n + 1)); p="$1/$2.$n"; done
+    printf '%s' "$p"
+}
+
+_is_debian_like() {
+    local osr="$SETUP_ROOT/etc/os-release"
+    [ -r "$osr" ] || return 1
+    grep -qiE '^(ID|ID_LIKE)=.*(debian|ubuntu)' "$osr"
+}
+
+# _kill_pid <pid>: end a process, politely then not. 0 once it is gone.
+_kill_pid() {
+    local n
+    kill -TERM "$1" 2>/dev/null || true
+    for n in 1 2 3 4 5; do
+        [ -d "/proc/$1" ] || return 0
+        sleep 0.2
+    done
+    kill -KILL "$1" 2>/dev/null || true
+    sleep 0.2
+    [ ! -d "/proc/$1" ]
+}
+
+# _end_ward_scheduler_procs <user>: end <user>'s own crontab, at and batch
+# processes. Matched by REAL uid and executable path, nobody else's.
+_end_ward_scheduler_procs() {
+    local uid pidd real exe pid n=0
+    uid="$(id -u "$1" 2>/dev/null)" || return 0
+    for pidd in "$SETUP_ROOT"/proc/[0-9]*; do
+        [ -d "$pidd" ] || continue
+        real="$(awk '/^Uid:/ { print $2; exit }' "$pidd/status" 2>/dev/null)" || continue
+        [ "$real" = "$uid" ] || continue
+        exe="$(readlink "$pidd/exe" 2>/dev/null)" || continue
+        exe="${exe% (deleted)}"
+        case "$exe" in
+            /usr/bin/crontab|/usr/bin/at|/usr/bin/batch|/bin/crontab|/bin/at|/bin/batch) ;;
+            *) continue ;;
+        esac
+        pid="${pidd##*/}"
+        if _kill_pid "$pid"; then
+            n=$((n + 1))
+        else
+            CRON_REPORT="$CRON_REPORT
+  - WARNING: could not end $1's running ${exe##*/} process (pid $pid)."
+        fi
+    done
+    if [ "$n" -gt 0 ]; then
+        CRON_REPORT="$CRON_REPORT
+  - ended $n running crontab/at process(es) belonging to $1 (an unsaved edit is lost)."
+    fi
+    return 0
+}
+
+# _cron_sweep <user> <aside>: end the ward's scheduler processes, then move any
+# crontab or at job aside. Each move is recorded first and never overwrites a
+# saved copy.
+_cron_sweep() {
+    local u="$1" aside="$2" spool saved f jobdir
+    _end_ward_scheduler_procs "$u"
+    for spool in "$SETUP_ROOT/var/spool/cron/crontabs/$u" "$SETUP_ROOT/var/spool/cron/$u"; do
+        [ -f "$spool" ] || continue
+        saved="$(_saved_path "$aside" crontab)"
+        _state_note "$u" "crontab${TAB}$spool${TAB}$saved" || return 1
+        mv -n "$spool" "$saved" || return 1
+        [ ! -e "$spool" ] || return 1
+        CRON_REPORT="$CRON_REPORT
+  - $u had a crontab; moved aside (root-only) to $saved ($(wc -l < "$saved") lines). Review it, then restore with: charter-setup --unmanage $u"
+    done
+    for jobdir in "$SETUP_ROOT/var/spool/cron/atjobs" "$SETUP_ROOT/var/spool/at"; do
+        [ -d "$jobdir" ] || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            saved="$(_saved_path "$aside" "at-$(basename "$f")")"
+            _state_note "$u" "at${TAB}$f${TAB}$saved" || return 1
+            mv -n "$f" "$saved" || return 1
+            [ ! -e "$f" ] || return 1
+            CRON_REPORT="$CRON_REPORT
+  - $u had an at job ($(basename "$f")); moved aside (root-only) to $saved."
+        done < <(find "$jobdir" -maxdepth 1 -type f -user "$u" ! -name '.*' 2>/dev/null)
+    done
+    return 0
+}
+
+# cron_guard_apply <user>
+cron_guard_apply() {
+    local u="$1" d aside kind allow deny sf
+    d="$(_cron_state_dir)"
+    aside="$d/$u"
+    sf="$(_state_file "$u")"
+    install -d -m 0700 "$d" "$aside" || return 1
+    : >> "$sf" || return 1
+    chmod 0600 "$sf"
+
+    for kind in cron at; do
+        allow="$SETUP_ROOT/etc/$kind.allow"
+        deny="$SETUP_ROOT/etc/$kind.deny"
+        if [ -f "$allow" ]; then
+            if _name_listed "$allow" "$u"; then
+                _state_note "$u" "removed${TAB}$kind.allow" || return 1
+                _name_remove "$allow" "$u" || return 1
+                CRON_REPORT="$CRON_REPORT
+  - $u removed from /etc/$kind.allow."
+            fi
+        elif [ -f "$deny" ]; then
+            if ! _name_listed "$deny" "$u"; then
+                _state_note "$u" "added${TAB}$kind.deny" || return 1
+                _name_add "$deny" "$u" || return 1
+                CRON_REPORT="$CRON_REPORT
+  - $u added to /etc/$kind.deny."
+            fi
+        elif [ "$kind" = cron ]; then
+            if _is_debian_like; then
+                _state_note "$u" "created${TAB}$kind.deny" || return 1
+                _state_note "$u" "added${TAB}$kind.deny" || return 1
+                printf '%s\n' "$u" > "$deny" || return 1
+                if getent group crontab >/dev/null 2>&1 && [ -z "$SETUP_ROOT" ]; then
+                    chgrp crontab "$deny" 2>/dev/null && chmod 0640 "$deny"
+                else
+                    chmod 0644 "$deny"
+                fi
+                CRON_REPORT="$CRON_REPORT
+  - created /etc/cron.deny naming only $u (everyone else is still allowed, the Debian default)."
+            else
+                CRON_REPORT="$CRON_REPORT
+  - WARNING: neither /etc/cron.allow nor /etc/cron.deny exists and this is not a Debian-family system, so the default is unknown; $u was NOT denied cron. Create /etc/cron.deny naming $u, or an allow-list, yourself."
+            fi
+        fi
+        # at, neither file: the default is root-only, so the ward is denied already.
+    done
+
+    # With the deny in place: end running crontab/at processes, move existing
+    # jobs aside, then look once more for anything that slipped in meanwhile.
+    _cron_sweep "$u" "$aside" || return 1
+    _cron_sweep "$u" "$aside" || return 1
+    return 0
+}
+
+# cron_guard_undo <user> [skip]: reverse what cron_guard_apply recorded, from
+# record number skip+1 on (a rollback leaves what an earlier run did). Sets
+# UNDO_FAILED=1 and says where saved jobs are if a step could not be undone.
+cron_guard_undo() {
+    local u="$1" skip="${2:-0}" d sf aside lines kind what saved deny tmp
+    d="$(_cron_state_dir)"
+    sf="$(_state_file "$u")"
+    aside="$d/$u"
+    UNDO_FAILED=0
+    [ -f "$sf" ] || return 0
+    lines="$(tail -n +$((skip + 1)) "$sf")"
+    if [ -n "$lines" ]; then
+        while IFS=$'\t' read -r kind what saved; do
+            case "$kind" in
+                added)
+                    deny="$SETUP_ROOT/etc/$what"
+                    if [ -f "$deny" ]; then
+                        _name_remove "$deny" "$u" || UNDO_FAILED=1
+                        if printf '%s\n' "$lines" | grep -qxF -- "created${TAB}$what" && [ -f "$deny" ] \
+                            && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$deny"; then
+                            rm -f "$deny"
+                        fi
+                    fi
+                    ;;
+                removed)
+                    deny="$SETUP_ROOT/etc/$what"
+                    if [ -f "$deny" ] && ! _name_listed "$deny" "$u"; then
+                        _name_add "$deny" "$u" || UNDO_FAILED=1
+                    fi
+                    ;;
+                crontab|at)
+                    case "$what" in "$SETUP_ROOT"/var/spool/*) ;; *) continue ;; esac
+                    [ -n "$saved" ] || continue
+                    # Recorded but never done, or already restored: nothing to do.
+                    [ -e "$saved" ] || continue
+                    if [ -e "$what" ]; then
+                        say "$u has a new $kind entry at $what; the saved one stays in $saved"
+                        UNDO_FAILED=1
+                    elif ! mv -n "$saved" "$what"; then
+                        say "could not put $saved back at $what"
+                        UNDO_FAILED=1
+                    fi
+                    ;;
+            esac
+        done <<< "$lines"
+    fi
+    if [ "$UNDO_FAILED" = 0 ]; then
+        if [ "$skip" -gt 0 ]; then
+            tmp="$sf.tmp.$$"
+            head -n "$skip" "$sf" > "$tmp" && mv -f "$tmp" "$sf"
+        else
+            rm -f "$sf"
+        fi
+        rmdir "$aside" 2>/dev/null || true
+    else
+        say "cron/at for $u was not fully restored; saved jobs are in $aside (record: $sf)"
+    fi
+    [ "$UNDO_FAILED" = 0 ]
+}
+
+# cron_guard_undo_all: undo every ward's record (package removal).
+cron_guard_undo_all() {
+    local sf u rc=0
+    for sf in "$(_cron_state_dir)"/*.state; do
+        [ -f "$sf" ] || continue
+        u="$(basename "$sf" .state)"
+        cron_guard_undo "$u" 0 || rc=1
+    done
+    return "$rc"
+}
+
+# cron_note_for <user>: the guardian-facing note about jobs moved aside, from
+# CRON_REPORT; empty when there were none.
+cron_note_for() {
+    if printf '%s' "$CRON_REPORT" | grep -qE 'had (a crontab|an at job)'; then
+        printf '\n\n%s had scheduled jobs (cron or at). They were moved aside, root-only, under /var/lib/charter/cron-guard/ — see the terminal output or run charter-setup --unmanage %s to put them back.' "$1" "$1"
+    fi
+}
+
+# --- setup rollback -----------------------------------------------------------
+# Everything setup changes before it is certain to succeed (group memberships,
+# the cron guard) is undone if it fails part-way, so a failed run cannot leave
+# the machine half locked down, or the only administrator without rights. It
+# undoes only what THIS run changed: PRE_GROUPS is this run's starting point,
+# and the cron record is cut back to CRON_STATE_SKIP lines.
+ROLLBACK_ARMED=0
+PRE_GROUPS=""
+CREATED_MANAGED_GROUP=0
+ENV_TMP=""
+
+rollback_setup() {
+    # May run from an EXIT trap after SIGHUP, with the terminal already gone:
+    # no step may abort the rest.
+    set +e
+    [ "$ROLLBACK_ARMED" = 1 ] || return 0
+    ROLLBACK_ARMED=0
+    say "setup did not finish; restoring \"$MANAGED_USER\"'s previous group memberships."
+    cron_guard_undo "$MANAGED_USER" "$CRON_STATE_SKIP" || true
+    local g
+    for g in $PRE_GROUPS; do
+        if ! id -nG "$MANAGED_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
+            gpasswd -a "$MANAGED_USER" "$g" >/dev/null 2>&1 \
+                || say "WARN could not re-add \"$MANAGED_USER\" to \"$g\"; run: gpasswd -a $MANAGED_USER $g"
+        fi
+    done
+    if ! printf '%s\n' $PRE_GROUPS | grep -qx charter-managed; then
+        gpasswd -d "$MANAGED_USER" charter-managed >/dev/null 2>&1 || true
+        if [ "$CREATED_MANAGED_GROUP" = 1 ]; then
+            groupdel charter-managed >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
+on_exit() {
+    set +e
+    trap '' HUP INT TERM PIPE
+    rollback_setup
+    [ -z "$ENV_TMP" ] || rm -f "$ENV_TMP"
+    return 0
+}
+
 # Let a test harness `source` this script to call the functions above
 # without running the rest of setup.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
@@ -191,6 +641,50 @@ fi
 # The app lock's single undo, needing no account name.
 if [ "$DISARM_APP_LOCK" = 1 ]; then
     exec /usr/sbin/charter-applock disarm
+fi
+
+# The cron/at guard on its own (package upgrade or removal, or undoing it).
+if [ -n "$CRON_MODE" ]; then
+    if [ "$(id -u)" != 0 ] && [ -z "$SETUP_ROOT" ]; then
+        echo "charter-setup: must be run as root." >&2
+        exit 1
+    fi
+    if [ "$CRON_MODE" = undo-all ]; then
+        cron_guard_undo_all || {
+            say "some cron/at restrictions could not be undone; saved jobs stay under /var/lib/charter/cron-guard/"
+            exit 1
+        }
+        exit 0
+    fi
+    [ -n "$MANAGED_USER" ] || { echo "usage: charter-setup --cron-guard|--unmanage <username>" >&2; exit 2; }
+    case "$CRON_MODE" in
+        apply|apply-auto)
+            id "$MANAGED_USER" >/dev/null 2>&1 || fail "user '$MANAGED_USER' does not exist"
+            if [ "$CRON_MODE" = apply-auto ] && [ -e "$(_optout_file "$MANAGED_USER")" ]; then
+                echo "charter-setup: '$MANAGED_USER' was released with --unmanage; leaving cron/at alone (run charter-setup --cron-guard $MANAGED_USER to guard again)."
+                exit 0
+            fi
+            rm -f "$(_optout_file "$MANAGED_USER")"
+            cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
+            [ -z "$CRON_REPORT" ] || printf 'charter-setup: cron/at for %s:%s\n' "$MANAGED_USER" "$CRON_REPORT"
+            ;;
+        undo)
+            rc=0
+            cron_guard_undo "$MANAGED_USER" 0 || rc=1
+            # Remember the release so a package upgrade does not guard them again.
+            install -d -m 0700 "$(_cron_state_dir)" && : > "$(_optout_file "$MANAGED_USER")"
+            echo "charter-setup: cron/at restrictions for '$MANAGED_USER' undone (group memberships and limits are unchanged)."
+            exit "$rc"
+            ;;
+    esac
+    exit 0
+fi
+
+# Changing group memberships and writing system files needs root; say so
+# before anything is touched.
+if [ "$(id -u)" != 0 ] && [ -z "$SETUP_ROOT" ]; then
+    echo "charter-setup: must be run as root (use the Kintrinsic Setup menu entry, or sudo)." >&2
+    exit 1
 fi
 
 # No user named + a desktop available -> graphical wizard.
@@ -223,12 +717,37 @@ target_is_admin=0
 if id -nG "$MANAGED_USER" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|wheel|admin'; then
     target_is_admin=1
 fi
-other_admins="$(getent group sudo wheel admin 2>/dev/null \
-    | awk -F: '{print $4}' | tr ',' '\n' | sort -u \
-    | grep -vx "$MANAGED_USER" | grep -cv '^$' || true)"
+# Another administrator must be able to sign in for real: group membership
+# alone is not enough (a disabled, expired, locked or shell-less account in
+# sudo still counts for nothing when the family needs Recovery).
+verified_rc=0
+verified_list="$(verified_other_admins "$MANAGED_USER")" || verified_rc=$?
+other_admins="$(printf '%s\n' "$verified_list" | grep -c . || true)"
 if [ "$target_is_admin" = 1 ] && [ "${other_admins:-0}" -eq 0 ]; then
-    fail "\"$MANAGED_USER\" is this computer's only administrator. Create a separate admin account for yourself first, then set up Kintrinsic for the child — otherwise stripping their admin rights would lock everyone out (Recovery needs an admin account)."
+    if [ "$verified_rc" = 2 ]; then
+        fail "could not confirm that another administrator exists: sudo on this computer would not say what the other admin accounts may do. Nothing was changed. Check that 'sudo -l -U <your account>' works as root, then run setup again."
+    fi
+    fail "\"$MANAGED_USER\" is this computer's only administrator who can sign in and use sudo. Create a separate admin account for yourself first (or re-enable one that is locked, expired, has no password or is not really granted sudo), then set up Kintrinsic for the child — otherwise stripping their admin rights would lock everyone out (Recovery needs an admin account). Nothing was changed."
 fi
+
+# Record the starting point and arm the rollback BEFORE the first change, so a
+# failure anywhere below puts the memberships (and the cron guard) back.
+PRE_GROUPS="$(id -nG "$MANAGED_USER" 2>/dev/null || true)"
+BACKUP_DIR=/var/lib/charter/setup-backup
+install -d -m 0755 /var/lib/charter
+install -d -m 0700 "$BACKUP_DIR"
+if [ ! -f "$BACKUP_DIR/$MANAGED_USER.groups" ]; then
+    # First run only: later runs would record the already-stripped state.
+    printf '%s\n' "$PRE_GROUPS" > "$BACKUP_DIR/$MANAGED_USER.groups"
+    chmod 0600 "$BACKUP_DIR/$MANAGED_USER.groups"
+fi
+getent group charter-managed >/dev/null || CREATED_MANAGED_GROUP=1
+# Rollback undoes only the cron steps recorded from here on.
+CRON_STATE_SKIP="$({ wc -l < "$(_state_file "$MANAGED_USER")"; } 2>/dev/null | tr -d ' ' || true)"
+CRON_STATE_SKIP="${CRON_STATE_SKIP:-0}"
+ROLLBACK_ARMED=1
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
 
 echo "==> account lockdown for '$MANAGED_USER'"
 # Dedicated group that the polkit rules key off.
@@ -290,6 +809,11 @@ if [ -n "$root_equiv_warn" ]; then
     echo "charter-setup: WARN \"$MANAGED_USER\" is still in root-equivalent group(s):${root_equiv_warn} — this can be used to gain root despite the lockdown. Remove manually if not needed."
 fi
 
+echo "==> cron/at guard for '$MANAGED_USER'"
+rm -f "$(_optout_file "$MANAGED_USER")"
+cron_guard_apply "$MANAGED_USER" || fail "could not restrict cron/at for '$MANAGED_USER'"
+[ -z "$CRON_REPORT" ] || printf 'charter-setup:%s\n' "$CRON_REPORT"
+
 echo "==> charter state dirs"
 install -d -m 0755 /var/lib/charter
 install -d -m 0700 /var/lib/charter/approved
@@ -316,7 +840,7 @@ ENV_TMP="$(mktemp /etc/charter/charterd.env.XXXXXX)"
 # fires) before the mv, don't leave a stray, possibly-secret-bearing temp
 # file sitting in /etc/charter. A successful `mv "$ENV_TMP" "$ENV_FILE"`
 # renames the file out from under this trap, so it's a harmless no-op then.
-trap 'rm -f "$ENV_TMP"' EXIT
+# (on_exit removes it, and rolls setup back if it failed.)
 if [ -f "$ENV_FILE" ]; then
     grep -vE '^(CHARTER_MANAGED_UID=|CHARTER_ENFORCE=)' "$ENV_FILE" > "$ENV_TMP" 2>/dev/null || true
     if [ -z "${CHARTER_ENFORCE:-}" ]; then
@@ -389,6 +913,8 @@ fi
 echo "==> enabling units"
 systemctl daemon-reload
 systemctl enable --now charterd.service
+# Everything that can fail has now passed: keep the lockdown.
+ROLLBACK_ARMED=0
 # noexec tmpfs mounts (the fstab mounts for $HOME/media are applied per-host —
 # see /usr/share/charter/mounts/noexec.fstab.example).
 if [ "${CHARTER_SKIP_NOEXEC:-0}" = 1 ]; then
@@ -426,6 +952,7 @@ elif [ -f /etc/fapolicyd/rules.d/72-kintrinsic-applock.rules ] && [ -x /usr/sbin
 fi
 
 NOEXEC_NOTE=""
+CRON_NOTE="$(cron_note_for "$MANAGED_USER")"
 if [ "${NOEXEC_PENDING:-0}" = 1 ]; then
     NOEXEC_NOTE="\n\nRestart this computer when convenient — one protection only switches on at the next start."
     echo "==> noexec /tmp + /dev/shm enabled; they take effect at the next boot."
@@ -469,7 +996,7 @@ fi
 
 if [ "$GUI" = 1 ]; then
     zenity --info --title="Kintrinsic Setup" \
-        --text="Kintrinsic is set up for \"$MANAGED_USER\".\n\nNow open the Kintrinsic app (\"The rules\") to set the daily limits.${NOEXEC_NOTE}" \
+        --text="Kintrinsic is set up for \"$MANAGED_USER\".\n\nNow open the Kintrinsic app (\"The rules\") to set the daily limits.${NOEXEC_NOTE}${CRON_NOTE}" \
         2>/dev/null || true
 else
     echo "==> guardian pairing is optional (device-only limits work without it)."

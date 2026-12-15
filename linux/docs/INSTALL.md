@@ -76,6 +76,29 @@ It's safe to re-run. It takes the child out of `sudo`/`wheel`/`admin`/`adm`/
 `/etc/charter/charterd.env` (so the lock screen can reach their session), and
 starts the `charterd` service.
 
+Before it changes anything, setup checks that **another administrator can
+really sign in** (an account in `sudo`/`wheel`/`admin` with a password that is
+set, not locked and not expired, and a real shell). A disabled or expired
+account that is merely listed in `sudo` does not count, nor does a member of
+`wheel`/`admin` that `sudo -l` shows no root rights on this computer; if sudo
+cannot say, setup stops. Nothing has been changed when it stops. If
+anything fails part-way, the child's previous groups are put back, and the
+starting groups are recorded in `/var/lib/charter/setup-backup/<child>.groups`.
+
+Setup also stops the child using **cron and `at`**, whose jobs run outside the
+frozen session: their name is added to `/etc/cron.deny` and `/etc/at.deny` (or
+removed from `/etc/cron.allow` / `/etc/at.allow` where those exist; other
+accounts' entries are never touched). Any crontab or `at` jobs they already
+had are moved aside, root-only, to `/var/lib/charter/cron-guard/<child>/` and
+reported, not deleted. The child's own running `crontab`/`at` processes are ended (so an edit
+opened before setup cannot be saved afterwards). Put it all back with `sudo charter-setup --unmanage
+kid` (this undoes only the cron/`at` step; group memberships are restored as
+described under Full undo below). Upgrading the package applies the same
+guard to children set up by an earlier release, except one you released with
+`--unmanage` (running `charter-setup` or `--cron-guard` again guards them).
+Removing the package undoes the cron/`at` step for every child; if that fails,
+the saved jobs stay in `/var/lib/charter/cron-guard/`, even after a purge.
+
 > ⚠ **rough edge:** the group change only takes effect on the child's
 > **next login**. If they're already logged in, Kintrinsic Setup offers to
 > end their session right there so the lockdown applies immediately —
@@ -227,7 +250,10 @@ itself within a minute of starting.
 
 Adding another child with `charter-setup` while the lock is armed extends it
 to them (`charter-applock refresh`). Until that has happened, the guardian's
-app shows the lock as **not armed**. While it is armed, USB sticks and other
+app shows the lock as **not armed**. The rules file records a hash of the rule
+template it was made from; when an update ships a changed template, the
+package re-renders the armed rules (with the same verify-or-disarm check) and
+`charter-applock status` says "armed with OLD rules" until it has. While it is armed, USB sticks and other
 removable drives mount **noexec** for every account on the computer, yours
 included.
 
@@ -351,6 +377,9 @@ undoing that means putting each one back, not just `sudo`.
 
 ```sh
 sudo systemctl disable --now charterd.service   # stop enforcing
+sudo charter-setup --unmanage kid               # give back cron / at
+# (the groups the child was in before setup are listed in
+#  /var/lib/charter/setup-backup/kid.groups)
 # Restore every group charter-setup strips (only add back the ones the
 # account actually had before setup — see the note above):
 sudo gpasswd -a kid sudo
@@ -365,6 +394,10 @@ sudo gpasswd -a kid shadow    # only if it was in shadow before setup
 sudo gpasswd -a kid libvirt   # only if it was in libvirt before setup
 sudo gpasswd -a kid kvm       # only if it was in kvm before setup
 sudo apt remove kintrinsic                       # remove Kintrinsic entirely
+# (removal also takes back the machine-wide Firefox / DNS restrictions
+#  Kintrinsic wrote, but only files that still carry its own marker; a
+#  policies.json you replaced yourself is left alone. To do it by hand:
+#  sudo charter-recovery --retract-web-policy, before removing the package.)
 ```
 
 ---
