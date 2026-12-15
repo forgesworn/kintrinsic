@@ -78,8 +78,8 @@ printf '[Desktop Entry]\nExec=env A=1 /usr/bin/from-stdin --x\n' | { expect_eq "
 # (trusted_path is told so); everything else is judged by the real check.
 eval "real_trusted_path() $(declare -f trusted_path | tail -n +2)"
 trusted_path() { case "$1" in "$TMP/sys"|"$TMP/sys/"*) return 0 ;; esac; real_trusted_path "$@"; }
-mkdir -p "$TMP/sys/bin" "$TMP/sys/xsessions" "$TMP/sys/autostart" "$TMP/wardhome/.local/bin"
-for prog in sh dbus-daemon desktop-session blueman-applet; do
+mkdir -p "$TMP/sys/lightdm" "$TMP/sys/bin" "$TMP/sys/xsessions" "$TMP/sys/autostart" "$TMP/wardhome/.local/bin"
+for prog in sh dbus-daemon desktop-session login-wrapper blueman-applet; do
     printf '#!/bin/sh\n' > "$TMP/sys/bin/$prog"; chmod 0755 "$TMP/sys/bin/$prog"
 done
 # The ward planted its own nm-applet (and a shadowing blueman-applet) where
@@ -87,11 +87,14 @@ done
 for prog in nm-applet blueman-applet; do
     printf '#!/bin/sh\n' > "$TMP/wardhome/.local/bin/$prog"; chmod 0755 "$TMP/wardhome/.local/bin/$prog"
 done
+printf '[Seat:*]\n#session-wrapper=/no\nsession-wrapper=%s --x\n' "$TMP/sys/bin/login-wrapper" > "$TMP/sys/lightdm/50.conf"
+printf '[Seat:*]\nsession-wrapper=%s\n' "$TMP/sys/bin/blueman-applet" > "$TMP/own/evil.conf"
 printf '[Desktop Entry]\nExec=desktop-session\n' > "$TMP/sys/xsessions/desk.desktop"
 printf '[Desktop Entry]\nExec=nm-applet\n' > "$TMP/sys/autostart/nm-applet.desktop"
 printf '[Desktop Entry]\nExec=blueman-applet\n' > "$TMP/sys/autostart/blueman.desktop"
 SESSION_FIXED=("$TMP/sys/bin/sh" "$TMP/sys/bin/dbus-daemon" "$TMP/sys/bin/absent")
 SESSION_ENTRY_DIRS=("$TMP/sys/xsessions")
+LIGHTDM_CONF_DIRS=("$TMP/sys/lightdm" "$TMP/own")
 SYSTEM_AUTOSTART_DIR="$TMP/sys/autostart"
 SYSTEM_BIN_DIRS=("$TMP/sys/bin")
 getent() { [ "$1 $2" = "passwd kid" ] && echo "kid:x:1001:1001::$TMP/wardhome:$TMP/sys/bin/sh"; }
@@ -103,7 +106,7 @@ probe_exec() {
     grep -qxF "$3" <<< "$denied_list" && echo denied || echo ok
 }
 fixed="$(session_fixed_paths kid)"
-expect_eq "$(sort -u <<< "$fixed")" "$(printf '%s\n' "$TMP/sys/bin/"{sh,dbus-daemon,desktop-session} | sort)" "the fixed programs, the shell and the session starter, from system paths only"
+expect_eq "$(sort -u <<< "$fixed")" "$(printf '%s\n' "$TMP/sys/bin/"{sh,dbus-daemon,desktop-session,login-wrapper} | sort)" "the fixed programs, the shell and the session starter, from system paths only"
 if grep -q "$TMP/wardhome" <<< "$fixed$(session_entry_progs "$SYSTEM_AUTOSTART_DIR")"; then bad "nothing in the ward's home is consulted"; else ok "nothing in the ward's home is consulted"; fi
 rm -f "$TMP/disarm-calls"
 ( refresh_session_check 1001 1001 kid ) 2>/dev/null; rc=$?
@@ -112,7 +115,7 @@ denied_list="$TMP/sys/bin/blueman-applet"
 err="$( ( refresh_session_check 1001 1001 kid ) 2>&1 >/dev/null)"; rc=$?
 expect_eq "$rc:$(cat "$TMP/disarm-calls" 2>/dev/null)" "0:" "a refused autostart program does not disarm the lock"
 if grep -q "autostart programs.*$TMP/sys/bin/blueman-applet" <<< "$err"; then ok "a refused autostart program is reported"; else bad "a refused autostart program is reported: $err"; fi
-for prog in sh dbus-daemon desktop-session; do
+for prog in sh dbus-daemon desktop-session login-wrapper; do
     rm -f "$TMP/disarm-calls"
     denied_list="$TMP/sys/bin/$prog"
     ( refresh_session_check 1001 1001 kid ) 2>/dev/null; rc=$?
@@ -129,6 +132,7 @@ else
 fi
 unset -f trusted_path real_trusted_path getent cmd_disarm probe_exec
 source "$HERE/../charter-applock"
+if printf '%s\n' "${SESSION_FIXED[@]}" | grep -qx /usr/sbin/lightdm-session; then ok "LightDM's own session starter is a fixed program"; else bad "LightDM's own session starter is a fixed program"; fi
 
 # Every ward's allow-list precedes that ward's default-deny (first match wins).
 allow_at="$(grep -n 'allow perm=execute uid=1001 : dir=/usr/' <<< "$rules" | cut -d: -f1)"

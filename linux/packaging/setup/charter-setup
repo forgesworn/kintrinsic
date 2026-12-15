@@ -12,6 +12,7 @@
 # --disarm-app-lock` (no username) undoes it; so does `charter-applock disarm`.
 set -euo pipefail
 
+ROLLBACK_ARMED=0
 GUI=0
 MANAGED_USER=""
 ARM_APP_LOCK=0
@@ -37,8 +38,17 @@ for arg in "$@"; do
     esac
 done
 
-# Show a graphical error in GUI mode, always log to stderr.
+# Show a graphical error in GUI mode, always log to stderr. The dialog may stay
+# up for hours, so this run's changes are undone and the setup lock let go
+# BEFORE it: a package upgrade may be waiting for that lock.
 fail() {
+    if [ "$ROLLBACK_ARMED" = 1 ]; then
+        trap '' HUP INT TERM PIPE
+        rollback_setup
+        trap 'exit 130' INT TERM HUP
+        trap - PIPE
+    fi
+    exec 9>&-
     [ "$GUI" = 1 ] && zenity --error --title="Kintrinsic Setup" --text="$1" 2>/dev/null || true
     echo "charter-setup: $1" >&2
     exit 1
@@ -327,15 +337,17 @@ _optout_file() { printf '%s/%s.optout' "$(_cron_state_dir)" "$1"; }
 # before it reads the starting state, so two runs cannot undo each other.
 # Root-owned, under /run.
 SETUP_LOCK="$SETUP_ROOT/run/kintrinsic-setup.lock"
+SETUP_LOCK_WAIT_SECS=120
 
 # take_setup_lock [wait]: hold SETUP_LOCK until this run ends. Fails at once
-# if another run holds it; with `wait` (the package's own runs), waits.
+# if another run holds it; with `wait` (the package's own runs), waits, but not
+# for ever: dpkg is held up meanwhile, and its scripts warn and carry on.
 take_setup_lock() {
     exec 9>>"$SETUP_LOCK" || return 1
     flock -n 9 && return 0
     [ "${1:-}" = wait ] || return 1
     echo "charter-setup: waiting for another charter-setup run to finish..." >&2
-    flock 9
+    flock -w "$SETUP_LOCK_WAIT_SECS" 9
 }
 
 # say <message>: to stderr and the log, never fatal (the terminal may be gone).
@@ -677,7 +689,7 @@ if [ -n "$CRON_MODE" ]; then
         exit 1
     fi
     case "$CRON_MODE" in
-        apply-auto|undo-all) take_setup_lock wait || fail "could not take $SETUP_LOCK" ;;
+        apply-auto|undo-all) take_setup_lock wait || fail "another charter-setup still holds $SETUP_LOCK; nothing was changed." ;;
         *) take_setup_lock || fail "another charter-setup is running right now. Nothing was changed; run this again once it has finished." ;;
     esac
     if [ "$CRON_MODE" = undo-all ]; then
@@ -968,7 +980,7 @@ fi
 APPLOCK_FAILED=0
 if [ "$ARM_APP_LOCK" = 1 ]; then
     echo "==> app lock (fapolicyd)"
-    if ! /usr/sbin/charter-applock arm; then
+    if ! /usr/sbin/charter-applock arm 9>&-; then
         APPLOCK_FAILED=1
         echo "charter-setup: WARN the app lock was NOT armed (see above). Everything else is set up; fix the reason and run 'charter-applock arm'."
     fi
@@ -976,7 +988,7 @@ elif [ -f /etc/fapolicyd/rules.d/72-kintrinsic-applock.rules ] && [ -x /usr/sbin
     # Already armed for other wards: a new ward must not be the one account
     # the lock misses. `refresh` is a no-op for an account already covered.
     echo "==> app lock is armed: extending it to \"$MANAGED_USER\""
-    if ! /usr/sbin/charter-applock refresh; then
+    if ! /usr/sbin/charter-applock refresh 9>&-; then
         APPLOCK_FAILED=1
         echo "charter-setup: WARN the app lock does NOT cover \"$MANAGED_USER\" (see above); the guardian's app will show it as not armed. Fix the reason and run 'charter-applock refresh'."
     fi

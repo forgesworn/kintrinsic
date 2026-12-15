@@ -395,6 +395,22 @@ kill "$holder"; wait "$holder" 2>/dev/null
 wait "$waiter"; rc=$?
 check "and then does its work" bash -c "[ $rc -eq 0 ] && grep -qx '$ME' '$WORK/etc/cron.deny' && grep -q 'waiting for another' '$WORK/out'"
 run_setup --unmanage "$ME"
+# A failed setup's dialog may stay up for hours: by then the changes are
+# undone and the lock is free, for setup and for anything it started.
+lock_free() { flock -n "$SETUP_LOCK" true && echo free || echo held; }
+: > "$WORK/order"
+( GUI=1; ROLLBACK_ARMED=1
+  rollback_setup() { ROLLBACK_ARMED=0; echo "rollback $(lock_free)" >> "$WORK/order"; }
+  zenity() { echo "dialog $(lock_free)" >> "$WORK/order"; }
+  take_setup_lock && fail "broken" ) 2>/dev/null; rc=$?
+check "a failure is undone under the lock, then the lock goes, then the dialog shows" \
+    is "$rc $(tr '\n' ';' < "$WORK/order")" "1 rollback held;dialog free;"
+( exec 8>>"$SETUP_LOCK"; flock 8; exec sleep 60 ) &
+holder=$!
+for _ in $(seq 1 50); do [ "$(lock_free)" = held ] && break; sleep 0.1; done
+( SETUP_LOCK_WAIT_SECS=1; take_setup_lock wait ) 2>/dev/null; rc=$?
+check "the package's wait for the lock ends" is "$rc" 1
+kill "$holder"; wait "$holder" 2>/dev/null
 
 echo
 echo "== the note about moved jobs =="
