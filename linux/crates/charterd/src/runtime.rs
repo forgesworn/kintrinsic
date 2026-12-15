@@ -2609,6 +2609,7 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
     let mut last_suspended = sys.clock().suspended_secs();
     // The wall clock against CLOCK_BOOTTIME, for spotting a stepped clock.
     let mut clock_guard = crate::clock_anchor::ClockGuard::load(crate::clock_anchor::ANCHOR_PATH);
+    reassert_approved_store().await;
     // Tell systemd we are up before the first tick, so `WatchdogSec` starts
     // counting from a daemon that is actually looping.
     crate::watchdog::ping();
@@ -2644,6 +2645,14 @@ async fn run_enforcement(config: DaemonConfig) -> Result<(), String> {
         // or the local link (S7). Checked every fast tick, so it is acted on
         // within one tick whichever way it came.
         if link_control.released() {
+            let n = crate::enactors::exec_allow::withdraw_all(
+                &RealApprovedExecStore::default(),
+                &RealTrustDb,
+            )
+            .await;
+            if n > 0 {
+                eprintln!("charterd: withdrew {n} approved program(s) on release");
+            }
             restart_after_release(poller.as_ref(), ward_link.as_deref());
             return Ok(());
         }
@@ -4420,6 +4429,24 @@ fn link_state_dir(key_path: &str) -> std::path::PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/charter"))
+}
+
+/// At start: approvals made before an upgrade get the store's current modes,
+/// and any shared entry from before per-ward storage is named in the journal
+/// (it keeps working for every ward until withdrawn).
+async fn reassert_approved_store() {
+    use charter_sys::effects::ApprovedExecStore as _;
+    match RealApprovedExecStore::default().reassert().await {
+        Ok(shared) if !shared.is_empty() => eprintln!(
+            "charterd: {} approved program(s) from before per-child approvals stay \
+             available to every child, as it is not recorded whose they were ({}); \
+             `charterd --withdraw-approved <sha256>` withdraws one",
+            shared.len(),
+            shared.join(", ")
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("charterd: could not re-assert the approved store's modes: {e}"),
+    }
 }
 
 /// The guardian pressed Disconnect and the release authenticated (S7), on the
