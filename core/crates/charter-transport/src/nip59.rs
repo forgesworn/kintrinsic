@@ -44,7 +44,9 @@ pub const POLL_RESYNC_GAP_SECS: u64 = 60 * 60;
 pub fn poll_since(now: u64, last_ok_poll: Option<u64>) -> u64 {
     let resync = match last_ok_poll {
         None => true,
-        Some(t) => now.saturating_sub(t) > POLL_RESYNC_GAP_SECS,
+        // A stamp ahead of the clock was made while the clock was wrong, and
+        // says nothing about what has been read since.
+        Some(t) => t > now || now - t > POLL_RESYNC_GAP_SECS,
     };
     let back = if resync {
         CLAUSE_WRAP_MAX_AGE_SECS
@@ -444,5 +446,10 @@ mod tests {
             now - CLAUSE_WRAP_MAX_AGE_SECS
         );
         assert_eq!(poll_since(10, None), 0);
+        // A stamp from a clock that ran fast is no stamp at all.
+        assert_eq!(
+            poll_since(now, Some(now + 5 * 86_400)),
+            now - CLAUSE_WRAP_MAX_AGE_SECS
+        );
     }
 }
