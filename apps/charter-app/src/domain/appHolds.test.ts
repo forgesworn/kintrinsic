@@ -11,6 +11,7 @@ import {
   pruneHolds,
   putHold,
   rebaseApps,
+  holdsReplaced,
   standingState,
   untilBedtime,
 } from "./appHolds";
@@ -365,5 +366,33 @@ describe("rebaseApps", () => {
       enabled: false,
       posture: "allowlist",
     });
+  });
+});
+
+describe("an edit to the held app itself", () => {
+  const base: AppsPolicy = { enabled: true, posture: "blocklist", blocked: ["a.one"], allowed: [] };
+  const hold = { pkg: VANADIUM, state: "allowed" as const, untilUnix: NOW + 600 };
+
+  it("wins over a hold set on it meanwhile, which is reported as replaced", () => {
+    const draft = { ...base, blocked: ["a.one", VANADIUM] };
+    const latest = { ...base, holds: [hold] };
+    const out = rebaseApps(base, draft, latest, NOW);
+    expect(out.blocked).toEqual(["a.one", VANADIUM]);
+    expect(out.holds).toEqual([]);
+    expect(holdsReplaced(base, latest, out, NOW)).toEqual([hold]);
+  });
+
+  it("is not counted for an app whose lists named times keeps", () => {
+    const managed = { ...base, blocked: ["a.one", VANADIUM], askFirst: [VANADIUM] };
+    const draft = { ...base, askFirst: [VANADIUM] };
+    const latest = { ...managed, holds: [hold] };
+    const out = rebaseApps(managed, draft, latest, NOW, new Set([VANADIUM]));
+    expect(out.holds).toEqual([hold]);
+    expect(holdsReplaced(managed, latest, out, NOW)).toEqual([]);
+  });
+
+  it("reports nothing for a hold the page already had", () => {
+    const seen = { ...base, holds: [hold] };
+    expect(holdsReplaced(seen, seen, { ...base, holds: [] }, NOW)).toEqual([]);
   });
 });

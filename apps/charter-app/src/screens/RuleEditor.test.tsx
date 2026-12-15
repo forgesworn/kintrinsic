@@ -238,6 +238,89 @@ describe("rule editors as pages", () => {
         await click(button("Save"));
         expect(payloadAt(later).apps.holds).toEqual([hold]);
       });
+
+      // One device's own app rules, edited here, composed over that device's
+      // latest rules at the save's turn.
+      describe("on one device's own rules", () => {
+        const TWO: Child = {
+          ...SAM,
+          devices: [
+            ...SAM.devices,
+            { id: "d2", label: "Sam's phone", platform: "android", pairing: "paired", devicePubkey: "b".repeat(64) },
+          ],
+        };
+        const phoneOpened = { enabled: true, posture: "blocklist" as const, blocked: ["com.example.mine"], allowed: [] };
+        const at = (apps: Policy["apps"], overrides?: Policy["deviceOverrides"]): Policy => ({
+          ...SAM.policies[0],
+          apps,
+          ...(overrides ? { deviceOverrides: overrides } : {}),
+        });
+        const page = (policy: Policy) => (
+          <CharterProvider>
+            <DeviceLimits child={TWO} policy={policy} only="apps" onDone={onDone} />
+          </CharterProvider>
+        );
+        const onDone = vi.fn();
+        const holdOn = (pkg: string) => ({ pkg, state: "allowed" as const, untilUnix: nowUnix() + 3600 });
+        const removeLast = async (label: string) => {
+          const all = container.querySelectorAll<HTMLButtonElement>(`[aria-label="${label}"]`);
+          await click(all[all.length - 1]);
+        };
+
+        it("keeps a hold that landed in the device's own copy", async () => {
+          const hold = holdOn("com.example.game");
+          seed([TWO]);
+          act(() => root.render(page(at(appsOpened, { d2: { apps: phoneOpened } }))));
+          await click(byLabel("Remove com.example.mine")!);
+          await click(button("Save"));
+          const later = at(appsOpened, { d2: { apps: { ...phoneOpened, holds: [hold] } } });
+          expect(payloadAt(later).deviceOverrides.d2.apps).toEqual({ ...phoneOpened, blocked: [], holds: [hold] });
+        });
+
+        it("keeps a hold when the device had no copy when the page opened but has one now", async () => {
+          const hold = holdOn("com.example.game");
+          seed([TWO]);
+          act(() => root.render(page(at(appsOpened))));
+          await click(byLabel("Set separately for each device")!);
+          await removeLast("Remove com.example.old");
+          await click(button("Save"));
+          const later = at(appsOpened, { d2: { apps: { ...appsOpened, holds: [hold] } } });
+          const sent = payloadAt(later).deviceOverrides;
+          expect(sent.d2.apps).toEqual({ ...appsOpened, blocked: [], holds: [hold] });
+          expect(sent.d1.apps).toEqual(appsOpened);
+        });
+
+        it("keeps a hold when the device had a copy when the page opened and now reads the shared rules", async () => {
+          const hold = holdOn("com.example.game");
+          seed([TWO]);
+          act(() => root.render(page(at(appsOpened, { d2: { apps: phoneOpened } }))));
+          await click(byLabel("Remove com.example.mine")!);
+          await click(button("Save"));
+          // Its latest rules are the shared ones it reads now; the edit (taking
+          // com.example.mine off) is laid over those.
+          const later = at({ ...appsOpened, holds: [hold] });
+          expect(payloadAt(later).deviceOverrides.d2.apps).toEqual({ ...appsOpened, holds: [hold] });
+        });
+
+        it("lets the guardian's edit to the held app win, and says so", async () => {
+          const hold = holdOn("com.example.mine");
+          const later = at(appsOpened, { d2: { apps: { ...phoneOpened, holds: [hold] } } });
+          spies.savePolicy.mockImplementation(async (_c: string, _p: string, next: unknown) => {
+            if (typeof next === "function") next(later);
+            return { outcome: "sent" };
+          });
+          onDone.mockReset();
+          seed([TWO]);
+          act(() => root.render(page(at(appsOpened, { d2: { apps: phoneOpened } }))));
+          await click(byLabel("Remove com.example.mine")!);
+          await click(button("Save"));
+          expect(payloadAt(later).deviceOverrides.d2.apps.holds).toEqual([]);
+          expect(text()).toContain(
+            "Your changes replaced what was set while you were editing: com.example.mine on Sam's phone, allowed until",
+          );
+          expect(onDone).not.toHaveBeenCalled();
+        });
+      });
     });
 
     it("Save for websites calls savePolicy once with the web draft", async () => {
