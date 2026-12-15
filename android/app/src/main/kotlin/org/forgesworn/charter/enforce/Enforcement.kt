@@ -469,6 +469,10 @@ interface UsageSource {
      *  picture-in-picture and split screen show more than one. Read after
      *  [foregroundPackage], from the same events. */
     fun visiblePackages(): List<String> = emptyList()
+
+    /** Forget the visible set; the next read rebuilds it from a long look
+     *  back, so an app already open is still seen. */
+    fun resetVisible() {}
 }
 
 /**
@@ -500,6 +504,8 @@ internal class VisibleActivities {
         }
     }
 
+    fun clear() = state.clear()
+
     /** The visible packages, the latest resumed first. */
     fun packages(): List<String> =
         state.values.reversed().sortedByDescending { it.second == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED }
@@ -510,6 +516,77 @@ internal class VisibleActivities {
         const val ACTIVITY_DESTROYED = 24
     }
 }
+
+/**
+ * Feeds [VisibleActivities] from repeated usage-event queries. The platform
+ * stores an event after stamping it, so one stamped just before a query can
+ * land after it: each read goes back [OVERLAP_MS] over the last, and an event
+ * already fed (same stamp, type, package and class) is not fed twice. Not
+ * thread-safe: one reader.
+ */
+internal class VisibleUsageReader {
+    data class Row(val timeStamp: Long, val type: Int, val pkg: String, val cls: String?)
+
+    private val visible = VisibleActivities()
+
+    /** Where the last read ended (ms); 0 before the first, or after a reset. */
+    private var queriedTo = 0L
+
+    /** Rows fed whose stamp the next read may cover again. */
+    private val seen = HashSet<Row>()
+
+    /**
+     * Read the events up to [now] through [query] (from, to) and feed the new
+     * ones. Returns the latest package resumed in the last [LOOKBACK_MS], if
+     * any. A query that throws resets the set and rethrows.
+     */
+    fun read(now: Long, query: (Long, Long) -> List<Row>): String? {
+        val from = if (queriedTo == 0L) now - VISIBLE_LOOKBACK_MS else minOf(queriedTo - OVERLAP_MS, now - LOOKBACK_MS)
+        val rows = try {
+            query(from, now)
+        } catch (t: Throwable) {
+            reset()
+            throw t
+        }
+        var latest: String? = null
+        for (r in rows) {
+            if (seen.add(r)) visible.feed(r.type, r.pkg, r.cls)
+            if (r.type == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED && r.timeStamp >= now - LOOKBACK_MS) {
+                latest = r.pkg
+            }
+        }
+        seen.removeAll { it.timeStamp < now - OVERLAP_MS }
+        queriedTo = now
+        return latest
+    }
+
+    fun packages(): List<String> = visible.packages()
+
+    fun reset() {
+        visible.clear()
+        seen.clear()
+        queriedTo = 0L
+    }
+
+    companion object {
+        /** How far back the latest resume is looked for. */
+        const val LOOKBACK_MS = 10_000L
+
+        /** How far each read goes back over the last. */
+        const val OVERLAP_MS = 10_000L
+
+        /** The first look back for visible activities, and after a reset. */
+        const val VISIBLE_LOOKBACK_MS = 6 * 60 * 60_000L
+    }
+}
+
+/**
+ * Whether the visible set should be dropped this tick: usage access is off
+ * or the screen is off. [wasOk] is whether the last tick wanted none; the
+ * set is dropped once on the way in, not on every tick of a dark screen.
+ */
+internal fun visibleResetWanted(usageAccess: Boolean, screenOn: Boolean, wasOk: Boolean): Boolean =
+    wasOk && !(usageAccess && screenOn)
 
 /**
  * The packages Kintrinsic must NEVER suspend — suspending them would break the
@@ -1194,41 +1271,39 @@ class UsageStatsSource(private val context: Context) : UsageSource {
 
     @Volatile private var lastForeground: String? = null
 
-    /** The visible activities, fed from every event read since the first query. */
-    private val visible = VisibleActivities()
-    /** Where the last query ended (ms), so the next reads only what is new. */
-    private var queriedTo = 0L
+    /** The visible activities, fed from every event read since the last reset. */
+    private val visible = VisibleUsageReader()
 
     override fun visiblePackages(): List<String> = synchronized(visible) { visible.packages() }
 
+    override fun resetVisible() = synchronized(visible) { visible.reset() }
+
     override fun foregroundPackage(): String? {
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE)
-            as? android.app.usage.UsageStatsManager ?: return lastForeground
+            as? android.app.usage.UsageStatsManager
+        if (usm == null) {
+            resetVisible()
+            return lastForeground
+        }
         return try {
-            val now = System.currentTimeMillis()
-            // The latest resume still comes from the short lookback; the
-            // visible set is fed incrementally, from a longer first look.
-            val from = if (queriedTo == 0L) now - VISIBLE_LOOKBACK_MS else minOf(queriedTo, now - LOOKBACK_MS)
-            val events = usm.queryEvents(from, now)
-            val ev = android.app.usage.UsageEvents.Event()
-            var latestPkg: String? = null
-            synchronized(visible) {
-                while (events.hasNextEvent()) {
-                    events.getNextEvent(ev)
-                    if (ev.timeStamp > queriedTo) visible.feed(ev.eventType, ev.packageName, ev.className)
-                    if (ev.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED &&
-                        ev.timeStamp >= now - LOOKBACK_MS
-                    ) {
-                        latestPkg = ev.packageName
+            val latestPkg = synchronized(visible) {
+                visible.read(System.currentTimeMillis()) { from, to ->
+                    val events = usm.queryEvents(from, to) ?: throw IllegalStateException("no usage events")
+                    val ev = android.app.usage.UsageEvents.Event()
+                    val rows = ArrayList<VisibleUsageReader.Row>()
+                    while (events.hasNextEvent()) {
+                        events.getNextEvent(ev)
+                        rows += VisibleUsageReader.Row(ev.timeStamp, ev.eventType, ev.packageName, ev.className)
                     }
+                    rows
                 }
-                queriedTo = now
             }
             // A successful query with a fresh resume updates our memory; an empty
             // window keeps the last-known (the app may have resumed before the
             // lookback and is still foreground). A read FAILURE (below) also
             // preserves it — so a transient UsageStats failure never looks like
-            // "idle" and silently stops budget accrual (I22 — fail closed).
+            // "idle" and silently stops budget accrual (I22 — fail closed). The
+            // visible set is dropped then, and rebuilt by the next good read.
             if (latestPkg != null) lastForeground = latestPkg
             lastForeground
         } catch (t: Throwable) {
@@ -1244,8 +1319,5 @@ class UsageStatsSource(private val context: Context) : UsageSource {
 
     private companion object {
         const val TAG = "UsageStatsSource"
-        const val LOOKBACK_MS = 10_000L
-        /** The first look back for visible activities after a start. */
-        const val VISIBLE_LOOKBACK_MS = 6 * 60 * 60_000L
     }
 }

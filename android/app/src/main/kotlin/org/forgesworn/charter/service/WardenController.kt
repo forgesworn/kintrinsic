@@ -12,6 +12,7 @@ import org.forgesworn.charter.enforce.blockedUnder
 import org.forgesworn.charter.enforce.holdNotices
 import org.forgesworn.charter.enforce.memoryOf
 import org.forgesworn.charter.enforce.ruleNotices
+import org.forgesworn.charter.enforce.visibleResetWanted
 import org.forgesworn.charter.enforce.DnsFilterOps
 import org.forgesworn.charter.enforce.DpmApkInstallOps
 import org.forgesworn.charter.enforce.DpmAppGateOps
@@ -84,6 +85,8 @@ class WardenController(
     /** The usage-access app-op at the last check, null before the first; kept
      *  only to log when it changes. Never a latch: it is read every tick. */
     private var usageAccessHeld: Boolean? = null
+    /** Whether usage access and the screen were both on at the last tick. */
+    private var visibleWasOk = true
     /** The per-app inputs last read successfully, so a read error keeps them
      *  rather than lifting every block for the tick (F1). */
     private val appGateMemory = org.forgesworn.charter.enforce.AppGateMemory()
@@ -500,6 +503,11 @@ class WardenController(
         // time credits zero in the core (FrozenByCharter). A null foreground
         // (idle or read failure) credits nothing (I22 — never let an
         // unreadable UsageStats stall the lock or fail open the budget).
+        // The visible set is dropped while usage access or the screen is off,
+        // and rebuilt from a long look back once both are on again.
+        val screenOn = usage.screenInteractive()
+        if (visibleResetWanted(usageAccess, screenOn, visibleWasOk)) usage.resetVisible()
+        visibleWasOk = usageAccess && screenOn
         val fg = usage.foregroundPackage()
         // Picture-in-picture and split screen: the other visible apps, whose
         // groups are charged too. Reported every tick, so it never goes stale.

@@ -2,6 +2,8 @@ package org.forgesworn.charter.enforce
 
 import android.app.usage.UsageEvents.Event
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Picture-in-picture and split screen show more than the latest resumed app:
@@ -30,5 +32,83 @@ class VisibleActivitiesTest {
         v.feed(Event.ACTIVITY_PAUSED, "com.game", "Main")
         v.feed(Event.ACTIVITY_STOPPED, "com.game", "Main")
         assertEquals(listOf("com.notes"), v.packages())
+    }
+
+    // --- reading events: late-stored ones, failures and resets ---
+
+    private fun row(ts: Long, type: Int, pkg: String, cls: String = "Main") = VisibleUsageReader.Row(ts, type, pkg, cls)
+
+    /** A usage store whose rows can be added after the stamps they carry. */
+    private class Store {
+        val rows = mutableListOf<VisibleUsageReader.Row>()
+        val froms = mutableListOf<Long>()
+        var fail = false
+        val query: (Long, Long) -> List<VisibleUsageReader.Row> = { from, to ->
+            froms += from
+            if (fail) throw IllegalStateException("read failed")
+            rows.filter { it.timeStamp in from..to }.sortedBy { it.timeStamp }
+        }
+    }
+
+    @Test
+    fun `an event stored after a read that its stamp falls before is still fed`() {
+        val store = Store()
+        val reader = VisibleUsageReader()
+        store.rows += row(50_000, Event.ACTIVITY_RESUMED, "com.video")
+        store.rows += row(60_000, Event.ACTIVITY_PAUSED, "com.video")
+        store.rows += row(61_000, Event.ACTIVITY_RESUMED, "com.notes")
+        assertEquals("com.notes", reader.read(70_000, store.query))
+        assertEquals(listOf("com.notes", "com.video"), reader.packages())
+        // The video closes at 99 s, but the event lands only after the read at 100 s.
+        assertEquals(null, reader.read(100_000, store.query))
+        store.rows += row(99_000, Event.ACTIVITY_STOPPED, "com.video")
+        reader.read(105_000, store.query)
+        assertEquals(listOf("com.notes"), reader.packages())
+        // Read again over the same stretch: nothing fed twice changes the set.
+        reader.read(106_000, store.query)
+        assertEquals(listOf("com.notes"), reader.packages())
+    }
+
+    @Test
+    fun `a failed read drops the set and the next rebuilds it from the long look back`() {
+        val store = Store()
+        val reader = VisibleUsageReader()
+        val start = VisibleUsageReader.VISIBLE_LOOKBACK_MS
+        store.rows += row(start + 1_000, Event.ACTIVITY_RESUMED, "com.video")
+        store.rows += row(start + 2_000, Event.ACTIVITY_PAUSED, "com.video")
+        store.rows += row(start + 3_000, Event.ACTIVITY_RESUMED, "com.notes")
+        reader.read(start + 5_000, store.query)
+        assertEquals(listOf("com.notes", "com.video"), reader.packages())
+        store.fail = true
+        assertTrue(runCatching { reader.read(start + 20_000, store.query) }.isFailure)
+        assertEquals(emptyList<String>(), reader.packages())
+        store.fail = false
+        reader.read(start + 40_000, store.query)
+        assertEquals(40_000L, store.froms.last())
+        assertEquals(listOf("com.notes", "com.video"), reader.packages())
+    }
+
+    @Test
+    fun `a reset forgets the set and the next read looks back hours`() {
+        val store = Store()
+        val reader = VisibleUsageReader()
+        val start = VisibleUsageReader.VISIBLE_LOOKBACK_MS
+        store.rows += row(start + 1_000, Event.ACTIVITY_RESUMED, "com.game")
+        reader.read(start + 5_000, store.query)
+        reader.read(start + 30_000, store.query)
+        assertEquals(start + 5_000 - VisibleUsageReader.OVERLAP_MS, store.froms.last())
+        reader.reset()
+        assertEquals(emptyList<String>(), reader.packages())
+        reader.read(start + 60_000, store.query)
+        assertEquals(60_000L, store.froms.last())
+        assertEquals(listOf("com.game"), reader.packages())
+    }
+
+    @Test
+    fun `the set is dropped once when usage access or the screen goes off`() {
+        assertFalse(visibleResetWanted(usageAccess = true, screenOn = true, wasOk = true))
+        assertTrue(visibleResetWanted(usageAccess = true, screenOn = false, wasOk = true))
+        assertTrue(visibleResetWanted(usageAccess = false, screenOn = true, wasOk = true))
+        assertFalse(visibleResetWanted(usageAccess = false, screenOn = false, wasOk = false))
     }
 }
