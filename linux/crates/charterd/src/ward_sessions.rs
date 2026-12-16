@@ -2,12 +2,12 @@
 //!
 //! While no lock holds the input, VT switching stays on so an administrator
 //! can always reach a text console. That must not give the ward a way round
-//! the lock: every locked tick, each local login session of a locked ward
-//! that is not a desktop on one of the machine's X servers (where the lock is
-//! drawn) is ended, and the display is brought back to the lock if it was
-//! showing one. Remote (ssh) sessions are left to the slice freeze; another
-//! user's sessions, the desktop sessions and the ward's user manager (not a
-//! login session) are never touched.
+//! the lock: every locked tick, each local text login of a locked ward is
+//! ended, and the display is brought back to the lock if one of them was the
+//! session in front. Graphical sessions are never ended (they hold the ward's
+//! unsaved work, and the slice freeze covers them); remote (ssh) sessions are
+//! left to the freeze too; another user's sessions and the ward's user
+//! manager (not a login session) are never touched.
 //!
 //! The pure choice is here and unit-tested; `loginctl` and the console
 //! switch are driven from the runtime.
@@ -26,11 +26,13 @@ pub struct SessionFacts {
     pub tty: String,
     pub vtnr: u32,
     pub scope: String,
+    /// logind's `State`: `active` only for the session in front on its seat.
+    pub state: String,
 }
 
 /// The `show-session` properties [`parse_show_session`] reads.
 pub const PROPERTIES: &[&str] = &[
-    "Id", "User", "Remote", "Class", "Type", "Seat", "TTY", "VTNr", "Scope",
+    "Id", "User", "Remote", "Class", "Type", "Seat", "TTY", "VTNr", "Scope", "State",
 ];
 
 /// Parse `loginctl show-session <ids…> -p …` output: one `Key=Value` block
@@ -62,34 +64,25 @@ pub fn parse_show_session(out: &str) -> Vec<SessionFacts> {
             "TTY" => s.tty = v.to_string(),
             "VTNr" => s.vtnr = v.parse().unwrap_or(0),
             "Scope" => s.scope = v.to_string(),
+            "State" => s.state = v.to_string(),
             _ => {}
         }
     }
     all
 }
 
-fn graphical(kind: &str) -> bool {
-    matches!(kind, "x11" | "wayland" | "mir")
-}
-
 /// The sessions of `ward` to end: their own, local (a seat or a terminal),
 /// not remote, a login (class `user…`, so never a greeter or the user
-/// manager), and not a graphical session on a VT a trusted X server runs
-/// (frozen, and the lock follows whichever of those is in front). With no X
-/// server known, every graphical session is spared rather than risk ending
-/// the one the lock is drawn on.
-pub fn sessions_to_end<'a>(
-    sessions: &'a [SessionFacts],
-    ward: u32,
-    x_vts: &[u32],
-) -> Vec<&'a SessionFacts> {
+/// manager), and a text login (type `tty` or `unspecified`). Every graphical
+/// session is spared, whatever X server or seat it is on.
+pub fn sessions_to_end(sessions: &[SessionFacts], ward: u32) -> Vec<&SessionFacts> {
     sessions
         .iter()
         .filter(|s| s.uid == Some(ward))
         .filter(|s| !s.remote)
         .filter(|s| s.class.starts_with("user"))
         .filter(|s| !s.seat.is_empty() || !s.tty.is_empty() || s.vtnr > 0)
-        .filter(|s| !(graphical(&s.kind) && (x_vts.is_empty() || x_vts.contains(&s.vtnr))))
+        .filter(|s| matches!(s.kind.as_str(), "tty" | "unspecified"))
         .collect()
 }
 
@@ -134,16 +127,18 @@ pub fn end_session(cgroup_root: &Path, uid: u32, s: &SessionFacts) -> std::io::R
 }
 
 /// Where to send the display after ending sessions: back to the lock's VT
-/// (else the first X server's) only when the console in front was one of
-/// the ended sessions. Someone else's console is left alone.
+/// (else the first X server's) only when one of the ended sessions was the
+/// active one on the console in front. A lingering ("closing") session that
+/// shares a VT with someone else's live login is ended without moving the
+/// display: that console is theirs.
 pub fn bring_back_to(
     foreground: Option<u32>,
-    ended_vts: &[u32],
+    ended: &[SessionFacts],
     display_vt: Option<u32>,
     xorg_vts: &[u32],
 ) -> Option<u32> {
     let fg = foreground?;
-    if !ended_vts.contains(&fg) {
+    if !ended.iter().any(|s| s.state == "active" && s.vtnr == fg) {
         return None;
     }
     display_vt
@@ -171,16 +166,19 @@ mod tests {
             tty: tty.into(),
             vtnr: vt,
             scope: format!("session-{id}.scope"),
+            state: "active".into(),
         }
     }
 
     #[test]
     fn show_session_blocks_are_parsed() {
-        let out = "Id=c2\nUser=1002\nRemote=no\nClass=user\nType=x11\nSeat=seat0\nTTY=\nVTNr=7\nScope=session-c2.scope\n\nId=11\nUser=1002\nRemote=no\nClass=user\nType=tty\nSeat=seat0\nTTY=tty3\nVTNr=3\nScope=session-11.scope\n";
+        let out = "Id=c2\nUser=1002\nRemote=no\nClass=user\nType=x11\nSeat=seat0\nTTY=\nVTNr=7\nScope=session-c2.scope\nState=active\n\nId=11\nUser=1002\nRemote=no\nClass=user\nType=tty\nSeat=seat0\nTTY=tty3\nVTNr=3\nScope=session-11.scope\nState=closing\n";
         let all = parse_show_session(out);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0], s("c2", 1002, "x11", "seat0", "", 7));
-        assert_eq!(all[1], s("11", 1002, "tty", "seat0", "tty3", 3));
+        let mut closing = s("11", 1002, "tty", "seat0", "tty3", 3);
+        closing.state = "closing".into();
+        assert_eq!(all[1], closing);
         assert!(parse_show_session("").is_empty());
     }
 
@@ -190,7 +188,7 @@ mod tests {
             s("c2", 1002, "x11", "seat0", "", 7),
             s("11", 1002, "tty", "seat0", "tty3", 3),
         ];
-        let end = sessions_to_end(&all, 1002, &[7]);
+        let end = sessions_to_end(&all, 1002);
         assert_eq!(end.len(), 1);
         assert_eq!(end[0].id, "11");
     }
@@ -209,22 +207,26 @@ mod tests {
             greeter,
             manager,
         ];
-        assert!(sessions_to_end(&all, 1002, &[7]).is_empty());
+        assert!(sessions_to_end(&all, 1002).is_empty());
     }
 
     #[test]
-    fn graphical_logins_on_an_x_server_are_spared_and_others_ended() {
+    fn every_graphical_session_is_spared_and_only_text_logins_ended() {
         let all = vec![
             s("c2", 1002, "x11", "seat0", "", 7),
             s("c5", 1002, "x11", "seat0", "", 8),
-            s("c6", 1002, "x11", "seat0", "", 9),
+            // Another seat, or no VT at all (multi-seat, Wayland).
+            s("c6", 1002, "wayland", "seat1", "", 0),
+            s("c7", 1002, "mir", "seat0", "", 9),
+            s("c8", 1002, "web", "seat0", "", 0),
             s("11", 1002, "tty", "seat0", "tty3", 3),
+            s("12", 1002, "unspecified", "seat0", "tty4", 4),
         ];
-        let ids = |v: Vec<&SessionFacts>| v.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
-        // vt9 has no trusted X server behind it.
-        assert_eq!(ids(sessions_to_end(&all, 1002, &[7, 8])), vec!["c6", "11"]);
-        // No X server known at all: only the text login goes.
-        assert_eq!(ids(sessions_to_end(&all, 1002, &[])), vec!["11"]);
+        let ids: Vec<String> = sessions_to_end(&all, 1002)
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["11", "12"]);
     }
 
     #[test]
@@ -266,13 +268,31 @@ mod tests {
 
     #[test]
     fn the_display_comes_back_only_from_an_ended_console() {
-        assert_eq!(bring_back_to(Some(3), &[3], Some(7), &[7]), Some(7));
-        assert_eq!(bring_back_to(Some(3), &[3], None, &[8, 7]), Some(8));
+        let tty3 = [s("11", 1002, "tty", "seat0", "tty3", 3)];
+        assert_eq!(bring_back_to(Some(3), &tty3, Some(7), &[7]), Some(7));
+        assert_eq!(bring_back_to(Some(3), &tty3, None, &[8, 7]), Some(8));
         // Someone else's console in front: left there.
-        assert_eq!(bring_back_to(Some(4), &[3], Some(7), &[7]), None);
-        assert_eq!(bring_back_to(None, &[3], Some(7), &[7]), None);
-        assert_eq!(bring_back_to(Some(3), &[3], None, &[]), None);
+        assert_eq!(bring_back_to(Some(4), &tty3, Some(7), &[7]), None);
+        assert_eq!(bring_back_to(None, &tty3, Some(7), &[7]), None);
+        assert_eq!(bring_back_to(Some(3), &tty3, None, &[]), None);
+        assert_eq!(bring_back_to(Some(3), &[], Some(7), &[7]), None);
         assert_eq!(vt_of_tty("tty3\n"), Some(3));
+    }
+
+    #[test]
+    fn a_lingering_session_on_an_administrators_console_does_not_move_it() {
+        // The ward logged out of tty3 leaving a process behind ("closing");
+        // an administrator then logged in there. Ending the leftover must
+        // not pull the administrator onto the lock.
+        let mut lingering = s("123", 1002, "tty", "seat0", "tty3", 3);
+        for state in ["closing", "online", ""] {
+            lingering.state = state.into();
+            assert_eq!(
+                bring_back_to(Some(3), std::slice::from_ref(&lingering), Some(7), &[7]),
+                None,
+                "{state}"
+            );
+        }
         assert_eq!(vt_of_tty("ttyS0"), None);
     }
 }
