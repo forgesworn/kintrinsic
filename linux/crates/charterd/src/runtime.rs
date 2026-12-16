@@ -1259,8 +1259,18 @@ struct LockState {
     escape_log: crate::escape_sweep::LogOnce,
     /// Each ward's lock state as the audio hold last saw it.
     audio: crate::audio_hold::AudioEdges,
-    /// Set by the running lock once it holds the keyboard and pointer.
+    /// Set by the running lock once it holds the keyboard and pointer,
+    /// cleared when it reports losing them.
     holding: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the running lock reports it could not break another
+    /// client's grab: only then may the slice be thawed to free the input.
+    break_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// The display and VT the last lock was drawn on (kept after it goes,
+    /// for the console sweep and the stranded-VT heal).
+    display: Option<String>,
+    vt: Option<u32>,
+    /// Console-sweep problems already named in the journal.
+    sweep_log: crate::escape_sweep::LogOnce,
     /// When a lock that cannot take the input may next be helped.
     rescue: GrabRescue,
     /// Wards whose slice this daemon has frozen (as last applied).
@@ -1279,23 +1289,38 @@ fn charge_while_frozen(
     }
 }
 
-/// The line `charter-lock` writes to stdout once it holds the input.
+/// The lines `charter-lock` writes to stdout: it holds the input; it lost
+/// it (and is taking it back); breaking another client's grab failed.
 const LOCK_HOLDING_LINE: &str = "holding-input";
+const LOCK_LOST_LINE: &str = "lost-input";
+const LOCK_BREAK_FAILED_LINE: &str = "break-failed";
 
 /// How long a freshly spawned lock gets to take the input before the freeze.
-const LOCK_HOLD_WAIT: Duration = Duration::from_secs(2);
+/// The lock breaks another client's grab after 1 s, so this is enough; with
+/// the sound suspend's 1.5 s it keeps everything the ward could stall before
+/// the freeze to about 3 s.
+const LOCK_HOLD_WAIT: Duration = Duration::from_millis(1500);
 
 /// How long a rescue thaws the slice for the lock to take the input.
 const RESCUE_THAW: Duration = Duration::from_millis(500);
 
-/// Read the lock's reports until it exits; flag when it holds input.
-fn watch_lock_reports(out: std::process::ChildStdout, holding: &std::sync::atomic::AtomicBool) {
+/// Read the lock's reports until it exits, keeping the holding and
+/// break-failed flags current.
+fn watch_lock_reports(
+    out: std::process::ChildStdout,
+    holding: &std::sync::atomic::AtomicBool,
+    break_failed: &std::sync::atomic::AtomicBool,
+) {
     use std::io::BufRead as _;
+    use std::sync::atomic::Ordering::SeqCst;
     for line in std::io::BufReader::new(out).lines() {
-        match line {
-            Ok(l) if l.trim() == LOCK_HOLDING_LINE => {
-                holding.store(true, std::sync::atomic::Ordering::SeqCst);
+        match line.as_deref().map(str::trim) {
+            Ok(LOCK_HOLDING_LINE) => {
+                break_failed.store(false, SeqCst);
+                holding.store(true, SeqCst);
             }
+            Ok(LOCK_LOST_LINE) => holding.store(false, SeqCst),
+            Ok(LOCK_BREAK_FAILED_LINE) => break_failed.store(true, SeqCst),
             Ok(_) => {}
             Err(_) => break,
         }
@@ -1349,18 +1374,20 @@ impl GrabRescue {
 enum HoldStep {
     /// It holds input: VT switching may go off.
     LockVt,
-    /// It is up but cannot take input: thaw briefly so it can.
+    /// It is up, cannot take input and could not break the other grab:
+    /// thaw briefly so the grabbing app can let go.
     Rescue,
     /// Leave VT switching on and wait.
     Wait,
 }
 
-/// VT switching is disabled only once a lock reports it holds input; a lock
-/// that is up without it is rescued when the back-off allows.
-fn hold_step(alive: bool, holding: bool, rescue_due: bool) -> HoldStep {
-    match (alive, holding, rescue_due) {
-        (true, true, _) => HoldStep::LockVt,
-        (true, false, true) => HoldStep::Rescue,
+/// VT switching is disabled only once a lock reports it holds input. A thaw
+/// is the last resort: only for a lock that has reported that breaking the
+/// other grab failed, and when the back-off allows.
+fn hold_step(alive: bool, holding: bool, break_failed: bool, rescue_due: bool) -> HoldStep {
+    match (alive, holding, break_failed, rescue_due) {
+        (true, true, _, _) => HoldStep::LockVt,
+        (true, false, true, true) => HoldStep::Rescue,
         _ => HoldStep::Wait,
     }
 }
@@ -1385,6 +1412,7 @@ impl LockState {
     /// Kill + reap the running lock, if any; reports whether one was up.
     fn kill(&mut self) -> bool {
         self.holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.break_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match self.proc.take() {
             Some((_, mut old)) => {
                 let _ = old.kill();
@@ -1483,6 +1511,139 @@ fn vt_from_xorg_args(args: &[String]) -> Option<u32> {
     args.iter().find_map(|a| a.strip_prefix("vt")?.parse().ok())
 }
 
+/// Whether the console in front is stranded: no live X on it, and it is the
+/// VT the lock was on (any VT when that is unknown, as before).
+fn is_stranded(foreground: Option<u32>, lock_vt: Option<u32>, xorg_vts: &[u32]) -> bool {
+    if foreground.is_some_and(|n| xorg_vts.contains(&n)) {
+        return false;
+    }
+    match lock_vt {
+        Some(vt) => foreground == Some(vt),
+        None => true,
+    }
+}
+
+/// The VT of the trusted X server serving `display`.
+fn xorg_vt_for_display(display: &str) -> Option<u32> {
+    xorg_processes()
+        .iter()
+        .find(|args| args.iter().any(|a| a == display))
+        .and_then(|args| vt_from_xorg_args(args))
+}
+
+/// `loginctl` with a hard 2 s timeout (a wedged logind must never stall the
+/// tick); `Err` names what went wrong.
+fn loginctl_out(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("timeout")
+        .arg("2")
+        .arg("loginctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("loginctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "loginctl {}: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A ward's logind sessions. A ward who is not logged in at all has none.
+fn ward_sessions(uid: u32) -> Result<Vec<crate::ward_sessions::SessionFacts>, String> {
+    let uid_s = uid.to_string();
+    let ids = match loginctl_out(&["show-user", &uid_s, "--property=Sessions", "--value"]) {
+        Ok(ids) => ids,
+        Err(e) if e.contains("not logged in") || e.contains("No such") => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["show-session"];
+    args.extend(ids);
+    let props: Vec<String> = crate::ward_sessions::PROPERTIES
+        .iter()
+        .map(|p| format!("--property={p}"))
+        .collect();
+    args.extend(props.iter().map(String::as_str));
+    loginctl_out(&args).map(|out| crate::ward_sessions::parse_show_session(&out))
+}
+
+/// End every local login session of a locked ward other than the one the
+/// lock is drawn on, then bring the display back to the lock if it was
+/// showing one of them. Errors are logged and the next tick tries again;
+/// none of them ever unlocks anything.
+async fn end_ward_consoles(sys: &RealSystem, wards: &[u32], lock: &mut LockState) {
+    if wards.is_empty() {
+        return;
+    }
+    let wards = wards.to_vec();
+    let display_vt = lock.vt;
+    let (ended, problems, foreground, xorg_vts) = tokio::task::spawn_blocking(move || {
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let mut ended = Vec::new();
+        let mut problems = Vec::new();
+        let xorg_vts: Vec<u32> = xorg_processes()
+            .iter()
+            .filter_map(|a| vt_from_xorg_args(a))
+            .collect();
+        for uid in wards {
+            let sessions = match ward_sessions(uid) {
+                Ok(s) => s,
+                Err(e) => {
+                    problems.push((uid, format!("listing sessions: {e}")));
+                    continue;
+                }
+            };
+            for s in crate::ward_sessions::sessions_to_end(&sessions, uid, &xorg_vts) {
+                match crate::ward_sessions::end_session(root, uid, s) {
+                    Ok(()) => ended.push((uid, s.clone())),
+                    Err(e) => problems.push((uid, format!("ending session {}: {e}", s.id))),
+                }
+            }
+        }
+        let foreground = std::fs::read_to_string("/sys/class/tty/tty0/active")
+            .ok()
+            .and_then(|t| crate::ward_sessions::vt_of_tty(&t));
+        (ended, problems, foreground, xorg_vts)
+    })
+    .await
+    .unwrap_or_default();
+    for (uid, what) in problems {
+        if lock.sweep_log.first(uid, &what) {
+            eprintln!("charterd: console sweep for locked uid {uid}: {what}; retrying each tick");
+        }
+    }
+    for (uid, s) in &ended {
+        let place = if s.tty.is_empty() {
+            format!("vt{}", s.vtnr)
+        } else {
+            s.tty.clone()
+        };
+        eprintln!(
+            "charterd: ended login session {} ({place}) of locked uid {uid}",
+            s.id
+        );
+    }
+    let ended_vts: Vec<u32> = ended
+        .iter()
+        .map(|(_, s)| s.vtnr)
+        .filter(|v| *v > 0)
+        .collect();
+    if let Some(vt) =
+        crate::ward_sessions::bring_back_to(foreground, &ended_vts, display_vt, &xorg_vts)
+    {
+        eprintln!("charterd: bringing the display back to the lock on vt{vt}");
+        // VT_ACTIVATE is refused while switching is locked; the hold step
+        // that follows locks it again if the lock holds the input.
+        let _ = sys.vt().set_vt_switching(true).await;
+        let _ = sys.vt().activate_vt(vt).await;
+    }
+}
+
 /// Un-strand the console after the lock comes down.
 ///
 /// When the locked child logs out via the panel, their X server dies and
@@ -1491,7 +1652,10 @@ fn vt_from_xorg_args(args: &[String]) -> Option<u32> {
 /// glass parked on the dead session's black VT. Once switching is re-enabled,
 /// detect that state (foreground VT has no live Xorg) and switch to a VT that
 /// does.
-async fn heal_stranded_vt(sys: &RealSystem) -> VtHeal {
+///
+/// Only the lock's own VT counts as stranded: a text console someone switched
+/// to on purpose (an administrator logging in) is left where it is.
+async fn heal_stranded_vt(sys: &RealSystem, lock_vt: Option<u32>) -> VtHeal {
     // The kernel console read (/sys) and the live-Xorg VT scan (/proc) are both
     // synchronous — run them together on the blocking pool so this heal check
     // never occupies the async worker.
@@ -1517,11 +1681,7 @@ async fn heal_stranded_vt(sys: &RealSystem) -> VtHeal {
     if vts.is_empty() {
         return VtHeal::NoTarget; // greeter X not up yet
     }
-    if active
-        .strip_prefix("tty")
-        .and_then(|n| n.parse::<u32>().ok())
-        .is_some_and(|n| vts.contains(&n))
-    {
+    if !is_stranded(crate::ward_sessions::vt_of_tty(&active), lock_vt, &vts) {
         return VtHeal::Healthy;
     }
     let target = vts[0];
@@ -1833,14 +1993,22 @@ async fn ensure_lock(ctx: &LockSpawnCtx<'_>, d: &ChildDecision, lock: &mut LockS
         cmd.stdout(std::process::Stdio::piped());
         if let Ok(mut child) = cmd.spawn() {
             let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let break_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             if let Some(out) = child.stdout.take() {
-                let flag = Arc::clone(&holding);
-                std::thread::spawn(move || watch_lock_reports(out, &flag));
+                let (h, b) = (Arc::clone(&holding), Arc::clone(&break_failed));
+                std::thread::spawn(move || watch_lock_reports(out, &h, &b));
             }
             lock.proc = Some((d.uid, child));
             lock.proc_stood_down = stood_down;
             lock.proc_ask = ask_env;
             lock.holding = holding;
+            lock.break_failed = break_failed;
+            let for_vt = display.clone();
+            lock.vt = tokio::task::spawn_blocking(move || xorg_vt_for_display(&for_vt))
+                .await
+                .ok()
+                .flatten();
+            lock.display = Some(display);
             return true;
         }
     }
@@ -1967,6 +2135,11 @@ async fn apply_child_decisions(
         return;
     }
 
+    // A locked ward's login on another console is ended every tick, before
+    // VT switching is settled below, so a way out for the administrator is
+    // never a way round the lock for the ward.
+    end_ward_consoles(sys, &locked_wards, lock).await;
+
     match active_locked {
         Some(d) => {
             let alive = lock
@@ -1974,7 +2147,13 @@ async fn apply_child_decisions(
                 .as_mut()
                 .is_some_and(|(_, c)| matches!(c.try_wait(), Ok(None)));
             let holding = lock.holding.load(std::sync::atomic::Ordering::SeqCst);
-            match hold_step(alive, holding, lock.rescue.due(std::time::Instant::now())) {
+            let break_failed = lock.break_failed.load(std::sync::atomic::Ordering::SeqCst);
+            match hold_step(
+                alive,
+                holding,
+                break_failed,
+                lock.rescue.due(std::time::Instant::now()),
+            ) {
                 HoldStep::LockVt => {
                     lock.rescue.reset();
                     let _ = sys.vt().set_vt_switching(false).await;
@@ -1985,7 +2164,8 @@ async fn apply_child_decisions(
                     let _ = sys.vt().set_vt_switching(!held).await;
                 }
                 // No lock holding input: VT switching stays on, so a console
-                // is always a way out of a screen nobody can use.
+                // is always a way out of a screen nobody can use (the ward's
+                // own logins there are ended above).
                 HoldStep::Wait => {
                     let _ = sys.vt().set_vt_switching(true).await;
                 }
@@ -2005,7 +2185,7 @@ async fn apply_child_decisions(
             // the whole display with it.
             let _ = sys.vt().set_vt_switching(true).await;
             if lock.vt_heal_pending {
-                match heal_stranded_vt(sys).await {
+                match heal_stranded_vt(sys, lock.vt).await {
                     VtHeal::NoTarget => {
                         lock.vt_heal_misses = lock.vt_heal_misses.saturating_add(1);
                         // Say it ONCE. The silent retry is why a black screen
@@ -5306,12 +5486,36 @@ mod tests {
     #[test]
     fn vt_switching_goes_off_only_once_the_lock_holds_input() {
         use super::{hold_step, HoldStep};
-        assert_eq!(hold_step(true, true, false), HoldStep::LockVt);
-        assert_eq!(hold_step(true, false, false), HoldStep::Wait);
-        assert_eq!(hold_step(true, false, true), HoldStep::Rescue);
+        assert_eq!(hold_step(true, true, false, false), HoldStep::LockVt);
+        assert_eq!(hold_step(true, true, true, true), HoldStep::LockVt);
+        assert_eq!(hold_step(true, false, false, false), HoldStep::Wait);
         // No lock up: nothing to rescue, and VT switching stays on.
-        assert_eq!(hold_step(false, false, true), HoldStep::Wait);
-        assert_eq!(hold_step(false, true, true), HoldStep::Wait);
+        assert_eq!(hold_step(false, false, true, true), HoldStep::Wait);
+        assert_eq!(hold_step(false, true, true, true), HoldStep::Wait);
+    }
+
+    #[test]
+    fn a_thaw_only_follows_a_reported_failure_to_break_the_grab() {
+        use super::{hold_step, HoldStep};
+        // Not holding, but the lock is still breaking the grab: no thaw.
+        assert_eq!(hold_step(true, false, false, true), HoldStep::Wait);
+        // Breaking failed: thaw when the back-off allows.
+        assert_eq!(hold_step(true, false, true, true), HoldStep::Rescue);
+        assert_eq!(hold_step(true, false, true, false), HoldStep::Wait);
+    }
+
+    #[test]
+    fn only_the_locks_own_dead_vt_counts_as_stranded() {
+        use super::is_stranded;
+        // The lock's VT lost its X: stranded.
+        assert!(is_stranded(Some(7), Some(7), &[8]));
+        // A text console someone switched to: left alone.
+        assert!(!is_stranded(Some(3), Some(7), &[7]));
+        assert!(!is_stranded(Some(3), Some(7), &[8]));
+        // A live X in front: fine.
+        assert!(!is_stranded(Some(8), Some(7), &[8]));
+        // Lock VT unknown: any VT without X, as before.
+        assert!(is_stranded(Some(3), None, &[7]));
     }
 
     #[test]
@@ -5335,16 +5539,40 @@ mod tests {
 
     #[test]
     fn the_holding_report_sets_the_flag() {
+        let (holding, failed) = lock_reports("echo starting; echo holding-input");
+        assert!(holding);
+        assert!(!failed);
+    }
+
+    fn lock_reports(script: &str) -> (bool, bool) {
         use super::{watch_lock_reports, Command};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "echo starting; echo holding-input"])
+            .args(["-c", script])
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let flag = std::sync::atomic::AtomicBool::new(false);
-        watch_lock_reports(child.stdout.take().unwrap(), &flag);
+        let (holding, failed) = (AtomicBool::new(false), AtomicBool::new(false));
+        watch_lock_reports(child.stdout.take().unwrap(), &holding, &failed);
         let _ = child.wait();
-        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        (holding.load(SeqCst), failed.load(SeqCst))
+    }
+
+    #[test]
+    fn lost_and_break_failed_reports_are_followed() {
+        assert_eq!(
+            lock_reports("echo holding-input; echo lost-input"),
+            (false, false)
+        );
+        assert_eq!(
+            lock_reports("echo holding-input; echo lost-input; echo break-failed"),
+            (false, true)
+        );
+        // Taking the input again clears an earlier failure.
+        assert_eq!(
+            lock_reports("echo break-failed; echo holding-input"),
+            (true, false)
+        );
     }
 
     #[test]

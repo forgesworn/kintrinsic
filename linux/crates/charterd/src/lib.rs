@@ -52,6 +52,7 @@ pub mod term_watch;
 pub mod times_routing;
 pub mod usage_save_guard;
 pub mod version;
+pub mod ward_sessions;
 pub mod watchdog;
 pub mod web_content;
 
