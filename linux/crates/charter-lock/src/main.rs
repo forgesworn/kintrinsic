@@ -795,16 +795,28 @@ fn overlay_window(conn: &RustConnection, root: Window) -> Option<Window> {
     )
 }
 
+/// How one attempt to take the input went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seize {
+    Held,
+    /// Another client holds a grab (AlreadyGrabbed or Frozen).
+    Taken,
+    /// The lock window is not viewable (someone unmapped it): map it again.
+    NotViewable,
+}
+
 /// Try once to grab the keyboard AND pointer for the lock window, verifying
 /// each reply's `GrabStatus` (not just that the request was sent). A partial
 /// grab (one of the two) is released, so we never sit holding half the input.
-/// `Ok(false)` while another client holds a grab. Asking again while we hold
-/// it is harmless (same client), which is how the grab is re-asserted. Once
-/// held, the keyboard focus moves to `focus`, an input-only child of the
-/// lock: a grab broken from the keyboard then sends the next keys to the lock
-/// rather than to the desktop, and (focus and grab window differing) the
-/// server tells the lock at once with an Ungrab-mode focus event.
-fn try_seize(conn: &RustConnection, win: Window, focus: Window) -> Result<bool, Box<dyn Error>> {
+/// Asking again while we hold it is harmless (same client), which is how the
+/// grab is re-asserted. Once held, the keyboard focus moves to `focus`, an
+/// input-only child of the lock: a grab broken from the keyboard then sends
+/// the next keys to the lock rather than to the desktop, and (focus and grab
+/// window differing) the server tells the lock at once with an Ungrab-mode
+/// focus event. Its revert-to is None, so a lock that is killed leaves the
+/// focus at None, which the window manager repairs; an ended lock gives it
+/// back itself (see `TERM`).
+fn try_seize(conn: &RustConnection, win: Window, focus: Window) -> Result<Seize, Box<dyn Error>> {
     use x11rb::protocol::xproto::{GrabStatus, InputFocus};
     let kb = conn
         .grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
@@ -822,9 +834,9 @@ fn try_seize(conn: &RustConnection, win: Window, focus: Window) -> Result<bool, 
         )?
         .reply()?;
     if kb.status == GrabStatus::SUCCESS && ptr.status == GrabStatus::SUCCESS {
-        conn.set_input_focus(InputFocus::POINTER_ROOT, focus, CURRENT_TIME)?;
+        conn.set_input_focus(InputFocus::NONE, focus, CURRENT_TIME)?;
         conn.flush()?;
-        return Ok(true);
+        return Ok(Seize::Held);
     }
     if kb.status == GrabStatus::SUCCESS {
         conn.ungrab_keyboard(CURRENT_TIME)?;
@@ -833,15 +845,70 @@ fn try_seize(conn: &RustConnection, win: Window, focus: Window) -> Result<bool, 
         conn.ungrab_pointer(CURRENT_TIME)?;
     }
     conn.flush()?;
-    Ok(false)
+    if kb.status == GrabStatus::NOT_VIEWABLE || ptr.status == GrabStatus::NOT_VIEWABLE {
+        Ok(Seize::NotViewable)
+    } else {
+        Ok(Seize::Taken)
+    }
+}
+
+/// Map and raise the lock window (and its focus child) again, back at the
+/// top-left corner and full size, after another client moved it.
+fn show_again(
+    conn: &RustConnection,
+    (win, focus): (Window, Window),
+    (w, h): (u16, u16),
+) -> Result<(), Box<dyn Error>> {
+    use x11rb::protocol::xproto::ConfigureWindowAux;
+    let full = ConfigureWindowAux::new()
+        .x(0)
+        .y(0)
+        .width(u32::from(w))
+        .height(u32::from(h));
+    conn.configure_window(win, &full.stack_mode(StackMode::ABOVE))?;
+    conn.configure_window(focus, &full)?;
+    conn.map_window(focus)?;
+    conn.map_window(win)?;
+    conn.flush()?;
+    Ok(())
+}
+
+/// What another client did to one of the lock's windows that must be
+/// undone: put it back under `parent` and/or show it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Undo {
+    Nothing,
+    Reparent,
+    Show,
+}
+
+/// The repair for a structure event on a lock window: `parent` is where it
+/// belongs, `(x, y, w, h)` where it should be.
+fn undo_for(
+    event: &Event,
+    (win, focus, root): (Window, Window, Window),
+    dims: (u16, u16),
+) -> (Window, Undo) {
+    let home = |w: Window| if w == focus { win } else { root };
+    let ours = |w: Window| w == win || w == focus;
+    match event {
+        Event::UnmapNotify(e) if ours(e.window) => (e.window, Undo::Show),
+        Event::ReparentNotify(e) if ours(e.window) && e.parent != home(e.window) => {
+            (e.window, Undo::Reparent)
+        }
+        Event::ConfigureNotify(e)
+            if ours(e.window) && (e.x, e.y, e.width, e.height) != (0, 0, dims.0, dims.1) =>
+        {
+            (e.window, Undo::Show)
+        }
+        _ => (x11rb::NONE, Undo::Nothing),
+    }
 }
 
 /// The lines charterd reads on stdout: the input is held; it was lost (and
-/// is being taken back); breaking another client's grab did not work, so a
-/// brief thaw is the only way left.
+/// is being taken back).
 const HOLDING_LINE: &str = "holding-input";
 const LOST_LINE: &str = "lost-input";
-const BREAK_FAILED_LINE: &str = "break-failed";
 
 /// How often a held grab is asked for again, so one broken from the keyboard
 /// (a binding the ward set up beforehand) is noticed and taken back.
@@ -849,10 +916,9 @@ const REASSERT_EVERY: Duration = Duration::from_secs(1);
 /// How long another client may hold the input before its grab is broken.
 const BREAK_AFTER: Duration = Duration::from_secs(1);
 /// The gap after a break that did not get the input; doubles per failure.
+/// Breaking is retried for as long as the lock is up.
 const BREAK_GAP: Duration = Duration::from_secs(1);
 const BREAK_GAP_MAX: Duration = Duration::from_secs(30);
-/// Failed breaks before charterd is told breaking does not work here.
-const BREAKS_BEFORE_REPORT: u32 = 3;
 
 /// What to do about the input this turn of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,7 +929,7 @@ enum Attempt {
     Reassert,
     /// Not held: ask for it.
     Seize,
-    /// Not held for too long: break the other grab, then ask.
+    /// Another client has held it too long: break its grab, then ask.
     Break,
 }
 
@@ -871,15 +937,16 @@ enum Attempt {
 #[derive(Default)]
 struct GrabState {
     held: bool,
-    /// When the current spell of not holding began.
-    failing_since: Option<Instant>,
-    /// Break at the next turn without waiting (the grab was just lost).
+    /// When another client was first seen holding the input this spell.
+    taken_since: Option<Instant>,
+    /// Break at the next turn without waiting (the grab was just lost to
+    /// another client).
     break_now: bool,
     last_assert: Option<Instant>,
     next_break: Option<Instant>,
     failed_breaks: u32,
-    /// The "another client holds the input" line is logged once per spell.
-    logged: bool,
+    /// The refusal last named in the journal, so each is logged once a spell.
+    logged: Option<Seize>,
 }
 
 impl GrabState {
@@ -891,7 +958,7 @@ impl GrabState {
             };
         }
         let waited = self
-            .failing_since
+            .taken_since
             .is_some_and(|t| now.duration_since(t) >= BREAK_AFTER);
         let gap_over = self.next_break.is_none_or(|t| now >= t);
         if (self.break_now || waited) && gap_over {
@@ -901,12 +968,14 @@ impl GrabState {
         }
     }
 
-    /// Record how `attempt` went; returns the line to report, if any.
-    fn note(&mut self, attempt: Attempt, ok: bool, now: Instant) -> Option<&'static str> {
+    /// Record how `attempt` went; returns the line to report, if any. Only
+    /// a refusal because another client holds the input leads to a break;
+    /// a lock window that is not viewable is shown again and asked for anew.
+    fn note(&mut self, attempt: Attempt, got: Seize, now: Instant) -> Option<&'static str> {
         if attempt == Attempt::Idle {
             return None;
         }
-        if ok {
+        if got == Seize::Held {
             self.last_assert = Some(now);
             if self.held {
                 return None;
@@ -918,56 +987,60 @@ impl GrabState {
             };
             return Some(HOLDING_LINE);
         }
-        match attempt {
-            Attempt::Reassert => {
-                self.held = false;
-                self.failing_since = Some(now);
-                self.break_now = true;
-                self.logged = false;
-                Some(LOST_LINE)
-            }
-            Attempt::Break => self.break_failed(now),
-            _ => {
-                self.failing_since.get_or_insert(now);
-                None
+        let taken = got == Seize::Taken;
+        let line = if self.held {
+            self.held = false;
+            self.logged = None;
+            // Lost while the ward is frozen: no second of waiting.
+            self.break_now = taken;
+            Some(LOST_LINE)
+        } else {
+            None
+        };
+        if attempt == Attempt::Break {
+            self.break_now = false;
+            if taken {
+                self.break_failed(now);
             }
         }
+        if taken {
+            self.taken_since.get_or_insert(now);
+        } else {
+            // Shown again first; another client's grab is timed afresh.
+            self.taken_since = None;
+        }
+        line
     }
 
     /// The server reported the held grab deactivated (an Ungrab action from
-    /// the keyboard): ask for it again at once, and break only if that is
-    /// refused for a second.
-    fn lost(&mut self, now: Instant) -> Option<&'static str> {
+    /// the keyboard): ask for it again at once, and break only if another
+    /// client refuses it for a second.
+    fn lost(&mut self) -> Option<&'static str> {
         if !self.held {
             return None;
         }
         self.held = false;
-        self.failing_since = Some(now);
-        self.logged = false;
+        self.taken_since = None;
+        self.logged = None;
         Some(LOST_LINE)
     }
 
-    /// A break that did not get the input, or could not be tried at all.
-    fn break_failed(&mut self, now: Instant) -> Option<&'static str> {
+    /// A break that did not get the input, or could not be tried at all:
+    /// try again after a gap that doubles up to [`BREAK_GAP_MAX`], for ever.
+    fn break_failed(&mut self, now: Instant) -> Duration {
         self.break_now = false;
-        self.failing_since.get_or_insert(now);
-        self.failed_breaks += 1;
+        self.taken_since.get_or_insert(now);
+        self.failed_breaks = self.failed_breaks.saturating_add(1);
         let gap = BREAK_GAP
             .saturating_mul(1 << (self.failed_breaks - 1).min(5))
             .min(BREAK_GAP_MAX);
         self.next_break = Some(now + gap);
-        (self.failed_breaks == BREAKS_BEFORE_REPORT).then_some(BREAK_FAILED_LINE)
+        gap
     }
 
-    /// Breaking cannot work on this display at all: say so at once.
-    fn break_unavailable(&mut self, now: Instant) -> Option<&'static str> {
-        self.failed_breaks = self.failed_breaks.max(BREAKS_BEFORE_REPORT - 1);
-        self.break_failed(now)
-    }
-
-    /// Whether this failure starts a spell worth one log line.
-    fn first_failure(&mut self) -> bool {
-        !std::mem::replace(&mut self.logged, true)
+    /// Whether this refusal starts a spell worth one log line.
+    fn first_refusal(&mut self, got: Seize) -> bool {
+        got != Seize::Held && self.logged.replace(got) != Some(got)
     }
 }
 
@@ -975,34 +1048,26 @@ impl GrabState {
 /// journal (stderr).
 fn seize_step(
     conn: &RustConnection,
-    (win, focus): (Window, Window),
+    wins: (Window, Window),
+    dims: (u16, u16),
     display: &str,
     grab: &mut GrabState,
 ) -> Result<(), Box<dyn Error>> {
+    let (win, focus) = wins;
     let now = Instant::now();
     let attempt = grab.plan(now);
-    let line = match attempt {
-        Attempt::Idle => None,
-        Attempt::Reassert | Attempt::Seize => {
-            let ok = try_seize(conn, win, focus)?;
-            if !ok && grab.first_failure() {
-                eprintln!(
-                    "charter-lock: another client holds the input; painted, and taking it over"
-                );
-            }
-            grab.note(attempt, ok, now)
-        }
+    let got = match attempt {
+        Attempt::Idle => return Ok(()),
+        Attempt::Reassert | Attempt::Seize => try_seize(conn, win, focus)?,
         Attempt::Break => {
             match grab_break::break_then_seize(conn, display, || try_seize(conn, win, focus)) {
-                Ok(ok) => {
-                    eprintln!(
-                        "charter-lock: broke another client's grab: {}",
-                        if ok { "input taken" } else { "still refused" }
-                    );
-                    grab.note(attempt, ok, now)
+                Ok(Seize::Held) => {
+                    eprintln!("charter-lock: broke another client's grab; input taken");
+                    Seize::Held
                 }
+                Ok(got) => got,
                 // A dead connection ends the lock as before; anything else
-                // means breaking is not possible here.
+                // is retried after the back-off.
                 Err(e)
                     if conn
                         .get_input_focus()
@@ -1013,31 +1078,61 @@ fn seize_step(
                     return Err(e)
                 }
                 Err(e) => {
-                    eprintln!("charter-lock: could not break the other grab: {e}");
-                    grab.break_unavailable(now)
+                    let gap = grab.break_failed(now);
+                    eprintln!(
+                        "charter-lock: could not break the other grab ({e}); trying again in {}s",
+                        gap.as_secs()
+                    );
+                    return Ok(());
                 }
             }
         }
     };
+    let line = grab.note(attempt, got, now);
+    let first = grab.first_refusal(got);
+    match got {
+        Seize::Held => {}
+        Seize::NotViewable => {
+            if first {
+                eprintln!("charter-lock: the lock window is not viewable; mapping it again");
+            }
+            show_again(conn, wins, dims)?;
+        }
+        Seize::Taken if attempt == Attempt::Break => eprintln!(
+            "charter-lock: breaking another client's grab did not free the input; trying again in {}s",
+            grab.next_break
+                .map_or(0, |t| t.saturating_duration_since(now).as_secs())
+        ),
+        Seize::Taken if first => {
+            eprintln!("charter-lock: another client holds the input; painted, and taking it over")
+        }
+        Seize::Taken => {}
+    }
     if let Some(line) = line {
         report(line);
     }
     Ok(())
 }
 
+/// Set by SIGTERM, charterd's request to end the lock at an unlock: the
+/// lock gives the keyboard focus back first (SIGKILL follows if it lingers).
+static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    TERM.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Tell charterd (stdout) and the journal (stderr).
 fn report(line: &str) {
-    {
-        use std::io::Write as _;
-        match line {
-            HOLDING_LINE => eprintln!("charter-lock: holding keyboard and pointer"),
-            LOST_LINE => eprintln!("charter-lock: lost the input; taking it back"),
-            _ => eprintln!("charter-lock: breaking the grab did not work; asking for a thaw"),
-        }
-        let mut out = std::io::stdout();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+    use std::io::Write as _;
+    if line == HOLDING_LINE {
+        eprintln!("charter-lock: holding keyboard and pointer");
+    } else {
+        eprintln!("charter-lock: lost the input; taking it back");
     }
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
@@ -1046,6 +1141,16 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
     // A lock killed while it had a key bound for breaking grabs leaves it
     // bound; put it back before anything else.
     grab_break::clear_leftover(&conn, &display);
+    // Whoever had the keyboard focus gets it back when the lock is ended
+    // (the window manager is frozen and would not know to give it back).
+    let before = conn.get_input_focus()?.reply().ok();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_term as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
     let screen: &Screen = &conn.setup().roots[screen_num];
     let (root, w, h) = (screen.root, screen.width_in_pixels, screen.height_in_pixels);
 
@@ -1068,7 +1173,10 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                 EventMask::EXPOSURE
                     | EventMask::KEY_PRESS
                     | EventMask::BUTTON_PRESS
-                    | EventMask::FOCUS_CHANGE,
+                    | EventMask::FOCUS_CHANGE
+                    // Any client may unmap, move or reparent another's
+                    // window: see undo_for.
+                    | EventMask::STRUCTURE_NOTIFY,
             ),
     )?;
     // The keyboard focus while the grab is held (see try_seize). Input-only
@@ -1086,7 +1194,7 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
         0,
         WindowClass::INPUT_ONLY,
         0,
-        &CreateWindowAux::new().event_mask(EventMask::FOCUS_CHANGE),
+        &CreateWindowAux::new().event_mask(EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY),
     )?;
     conn.map_window(focus)?;
     // Screen-change events (hotplug/resize) so the lock can follow the root
@@ -1227,7 +1335,7 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
     // is held.
     let mut grab = GrabState::default();
     for _ in 0..10 {
-        seize_step(&conn, (win, focus), &display, &mut grab)?;
+        seize_step(&conn, (win, focus), dims.get(), &display, &mut grab)?;
         if grab.held {
             break;
         }
@@ -1250,7 +1358,17 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
     let mut last_tick = std::time::Instant::now();
     // The outcome of an ask still being sent.
     let mut ask_pending: Option<std::sync::mpsc::Receiver<bool>> = None;
+    let mut last_undo_log: Option<Instant> = None;
     loop {
+        if TERM.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(f) = &before {
+                conn.set_input_focus(f.revert_to, f.focus, CURRENT_TIME)?;
+                // A round trip, so it is done before the connection closes.
+                conn.get_input_focus()?.reply()?;
+            }
+            eprintln!("charter-lock: ended; focus given back");
+            return Ok(());
+        }
         // One Ungrab sends several focus events (both lock windows); they
         // arrive together, so one batch is one loss.
         let mut ungrab_seen = false;
@@ -1504,9 +1622,28 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                     if ev.mode == x11rb::protocol::xproto::NotifyMode::UNGRAB && !ungrab_seen =>
                 {
                     ungrab_seen = true;
-                    if let Some(line) = grab.lost(Instant::now()) {
+                    if let Some(line) = grab.lost() {
                         report(line);
-                        seize_step(&conn, (win, focus), &display, &mut grab)?;
+                        seize_step(&conn, (win, focus), dims.get(), &display, &mut grab)?;
+                    }
+                }
+                // Another client unmapped, moved or reparented a lock
+                // window: put it back at once.
+                Event::UnmapNotify(_) | Event::ReparentNotify(_) | Event::ConfigureNotify(_) => {
+                    match undo_for(&event, (win, focus, root), dims.get()) {
+                        (_, Undo::Nothing) => {}
+                        (w, undo) => {
+                            // Once a second at most: a client may do this in a loop.
+                            if last_undo_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                                eprintln!("charter-lock: another client changed the lock window; putting it back");
+                                last_undo_log = Some(Instant::now());
+                            }
+                            if undo == Undo::Reparent {
+                                let parent = if w == focus { win } else { root };
+                                conn.reparent_window(w, parent, 0, 0)?;
+                            }
+                            show_again(&conn, (win, focus), dims.get())?;
+                        }
                     }
                 }
                 Event::Error(e) => eprintln!(
@@ -1516,7 +1653,7 @@ fn run_lock(text: &LockText) -> Result<(), Box<dyn Error>> {
                 _ => {}
             }
         }
-        seize_step(&conn, (win, focus), &display, &mut grab)?;
+        seize_step(&conn, (win, focus), dims.get(), &display, &mut grab)?;
         let settled = match ask_pending.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(ok)) => Some(ok),
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(false),
@@ -1605,19 +1742,26 @@ mod tests {
         assert!(perform(Action::NextAskTime, None, None, 15, false).is_none());
     }
 
+    use super::Seize::{Held, NotViewable, Taken};
+
     #[test]
-    fn the_grab_is_reported_once_and_a_failure_logged_once() {
+    fn the_grab_is_reported_once_and_each_refusal_logged_once() {
         let t0 = Instant::now();
         let mut g = GrabState::default();
         assert_eq!(g.plan(t0), Attempt::Seize);
-        assert!(g.first_failure());
-        assert_eq!(g.note(Attempt::Seize, false, t0), None);
-        assert!(!g.first_failure());
-        assert_eq!(g.note(Attempt::Seize, true, t0), Some(HOLDING_LINE));
-        assert_eq!(g.note(Attempt::Reassert, true, t0), None);
+        assert_eq!(g.note(Attempt::Seize, Taken, t0), None);
+        assert!(g.first_refusal(Taken));
+        assert!(!g.first_refusal(Taken));
+        // A different reason is named once too.
+        assert!(g.first_refusal(NotViewable));
+        assert!(!g.first_refusal(NotViewable));
+        assert!(!g.first_refusal(Held));
+        assert_eq!(g.note(Attempt::Seize, Held, t0), Some(HOLDING_LINE));
+        assert_eq!(g.note(Attempt::Reassert, Held, t0), None);
+        // A new spell logs again.
+        assert!(g.first_refusal(Taken));
         assert_eq!(HOLDING_LINE, "holding-input");
         assert_eq!(LOST_LINE, "lost-input");
-        assert_eq!(BREAK_FAILED_LINE, "break-failed");
     }
 
     #[test]
@@ -1625,12 +1769,31 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut g = GrabState::default();
-        assert_eq!(g.note(Attempt::Seize, false, t0), None);
+        assert_eq!(g.note(Attempt::Seize, Taken, t0), None);
         assert_eq!(g.plan(ms(500)), Attempt::Seize);
-        assert_eq!(g.note(Attempt::Seize, false, ms(500)), None);
+        assert_eq!(g.note(Attempt::Seize, Taken, ms(500)), None);
         assert_eq!(g.plan(ms(1000)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, true, ms(1000)), Some(HOLDING_LINE));
+        assert_eq!(g.note(Attempt::Break, Held, ms(1000)), Some(HOLDING_LINE));
         assert_eq!(g.plan(ms(1500)), Attempt::Idle);
+    }
+
+    #[test]
+    fn a_window_that_is_not_viewable_is_never_a_reason_to_break() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut g = GrabState::default();
+        for n in 0..5 {
+            assert_eq!(g.plan(s(n)), Attempt::Seize);
+            assert_eq!(g.note(Attempt::Seize, NotViewable, s(n)), None);
+        }
+        // Shown again, then refused by another client: broken a second later.
+        assert_eq!(g.note(Attempt::Seize, Taken, s(5)), None);
+        assert_eq!(g.plan(s(6)), Attempt::Break);
+        // The break found the window unmapped again: no failed break counted.
+        assert_eq!(g.note(Attempt::Break, NotViewable, s(6)), None);
+        assert_eq!(g.failed_breaks, 0);
+        assert_eq!(g.next_break, None);
+        assert_eq!(g.plan(s(6)), Attempt::Seize);
     }
 
     #[test]
@@ -1638,16 +1801,23 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut g = GrabState::default();
-        assert_eq!(g.note(Attempt::Seize, true, t0), Some(HOLDING_LINE));
+        assert_eq!(g.note(Attempt::Seize, Held, t0), Some(HOLDING_LINE));
         assert_eq!(g.plan(ms(900)), Attempt::Idle);
         assert_eq!(g.plan(ms(1000)), Attempt::Reassert);
-        assert_eq!(g.note(Attempt::Reassert, true, ms(1000)), None);
+        assert_eq!(g.note(Attempt::Reassert, Held, ms(1000)), None);
         assert_eq!(g.plan(ms(1500)), Attempt::Idle);
         assert_eq!(g.plan(ms(2000)), Attempt::Reassert);
-        assert_eq!(g.note(Attempt::Reassert, false, ms(2000)), Some(LOST_LINE));
+        assert_eq!(g.note(Attempt::Reassert, Taken, ms(2000)), Some(LOST_LINE));
         // Lost while the ward is frozen: no second of waiting.
         assert_eq!(g.plan(ms(2000)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, true, ms(2000)), Some(HOLDING_LINE));
+        assert_eq!(g.note(Attempt::Break, Held, ms(2000)), Some(HOLDING_LINE));
+        // Lost because the window was unmapped: shown again, asked again.
+        assert_eq!(g.plan(ms(3000)), Attempt::Reassert);
+        assert_eq!(
+            g.note(Attempt::Reassert, NotViewable, ms(3000)),
+            Some(LOST_LINE)
+        );
+        assert_eq!(g.plan(ms(3000)), Attempt::Seize);
     }
 
     #[test]
@@ -1655,52 +1825,106 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut g = GrabState::default();
-        assert_eq!(g.lost(t0), None); // not held: nothing to lose
-        g.note(Attempt::Seize, true, t0);
-        assert_eq!(g.lost(ms(300)), Some(LOST_LINE));
-        assert_eq!(g.lost(ms(300)), None);
+        assert_eq!(g.lost(), None); // not held: nothing to lose
+        g.note(Attempt::Seize, Held, t0);
+        assert_eq!(g.lost(), Some(LOST_LINE));
+        assert_eq!(g.lost(), None);
         assert_eq!(g.plan(ms(300)), Attempt::Seize);
         // Someone else took it meanwhile: broken after a second.
-        assert_eq!(g.note(Attempt::Seize, false, ms(300)), None);
+        assert_eq!(g.note(Attempt::Seize, Taken, ms(300)), None);
         assert_eq!(g.plan(ms(1200)), Attempt::Seize);
         assert_eq!(g.plan(ms(1300)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, true, ms(1300)), Some(HOLDING_LINE));
+        assert_eq!(g.note(Attempt::Break, Held, ms(1300)), Some(HOLDING_LINE));
     }
 
     #[test]
-    fn failed_breaks_back_off_and_are_reported_once() {
+    fn failed_breaks_back_off_to_thirty_seconds_and_go_on_for_ever() {
         let t0 = Instant::now();
         let s = |n| t0 + Duration::from_secs(n);
         let mut g = GrabState::default();
-        g.note(Attempt::Seize, false, t0);
+        g.note(Attempt::Seize, Taken, t0);
         assert_eq!(g.plan(s(1)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, false, s(1)), None);
+        assert_eq!(g.note(Attempt::Break, Taken, s(1)), None);
         assert_eq!(g.plan(s(1)), Attempt::Seize);
         assert_eq!(g.plan(s(2)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, false, s(2)), None);
+        assert_eq!(g.note(Attempt::Break, Taken, s(2)), None);
         assert_eq!(g.plan(s(3)), Attempt::Seize);
         assert_eq!(g.plan(s(4)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, false, s(4)), Some(BREAK_FAILED_LINE));
+        // A break that could not be tried at all backs off the same way.
+        assert_eq!(g.break_failed(s(4)), Duration::from_secs(4));
         assert_eq!(g.plan(s(7)), Attempt::Seize);
         assert_eq!(g.plan(s(8)), Attempt::Break);
-        assert_eq!(g.note(Attempt::Break, false, s(8)), None);
-        // Capped at 30 s apart.
-        for n in 0..10 {
-            g.note(Attempt::Break, false, s(100 + n));
+        // Capped at 30 s apart, and never given up.
+        for n in 0..1000 {
+            g.note(Attempt::Break, Taken, s(100 + n));
         }
-        assert_eq!(g.plan(s(109 + 29)), Attempt::Seize);
-        assert_eq!(g.plan(s(109 + 30)), Attempt::Break);
-        // Taken in the end (a thaw let the other client go): all reset.
-        assert_eq!(g.note(Attempt::Seize, true, s(200)), Some(HOLDING_LINE));
+        assert_eq!(g.plan(s(1099 + 29)), Attempt::Seize);
+        assert_eq!(g.plan(s(1099 + 30)), Attempt::Break);
+        // Taken in the end: all reset.
+        assert_eq!(g.note(Attempt::Seize, Held, s(2000)), Some(HOLDING_LINE));
         assert_eq!(g.failed_breaks, 0);
     }
 
     #[test]
-    fn a_display_where_breaking_cannot_work_is_reported_at_once() {
-        let t0 = Instant::now();
-        let mut g = GrabState::default();
-        g.note(Attempt::Seize, false, t0);
-        assert_eq!(g.break_unavailable(t0), Some(BREAK_FAILED_LINE));
+    fn a_moved_unmapped_or_reparented_lock_window_is_put_back() {
+        use x11rb::protocol::xproto::{
+            ConfigureNotifyEvent, ReparentNotifyEvent, UnmapNotifyEvent,
+        };
+        let (win, focus, root, other) = (10, 11, 1, 99);
+        let ids = (win, focus, root);
+        let dims = (1280, 800);
+        let unmap = |w| {
+            Event::UnmapNotify(UnmapNotifyEvent {
+                window: w,
+                event: w,
+                ..Default::default()
+            })
+        };
+        assert_eq!(undo_for(&unmap(win), ids, dims), (win, Undo::Show));
+        assert_eq!(undo_for(&unmap(focus), ids, dims), (focus, Undo::Show));
+        assert_eq!(undo_for(&unmap(other), ids, dims).1, Undo::Nothing);
+        let reparent = |w, parent| {
+            Event::ReparentNotify(ReparentNotifyEvent {
+                window: w,
+                event: w,
+                parent,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            undo_for(&reparent(win, other), ids, dims),
+            (win, Undo::Reparent)
+        );
+        assert_eq!(
+            undo_for(&reparent(focus, root), ids, dims),
+            (focus, Undo::Reparent)
+        );
+        // Back where they belong: nothing more to do.
+        assert_eq!(undo_for(&reparent(win, root), ids, dims).1, Undo::Nothing);
+        assert_eq!(undo_for(&reparent(focus, win), ids, dims).1, Undo::Nothing);
+        let configure = |w, x, y, width, height| {
+            Event::ConfigureNotify(ConfigureNotifyEvent {
+                window: w,
+                event: w,
+                x,
+                y,
+                width,
+                height,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            undo_for(&configure(win, 0, 0, 1280, 800), ids, dims).1,
+            Undo::Nothing
+        );
+        assert_eq!(
+            undo_for(&configure(win, 5, 0, 1280, 800), ids, dims),
+            (win, Undo::Show)
+        );
+        assert_eq!(
+            undo_for(&configure(focus, 0, 0, 10, 10), ids, dims),
+            (focus, Undo::Show)
+        );
     }
 
     #[test]

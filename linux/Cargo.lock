@@ -327,6 +327,7 @@ name = "charter-lock"
 version = "0.8.4"
 dependencies = [
  "ab_glyph",
+ "libc",
  "x11rb",
 ]
 

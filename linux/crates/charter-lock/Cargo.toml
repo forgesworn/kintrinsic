@@ -26,3 +26,5 @@ x11rb = { version = "0.13", default-features = false, features = ["composite", "
 # bitmap `fixed` on modern servers). The DejaVu faces are vendored in assets/
 # (Bitstream Vera license — embedding permitted; see assets/DEJAVU-LICENSE).
 ab_glyph = "0.2"
+# SIGTERM from charterd at an unlock: give the keyboard focus back first.
+libc = "0.2"
