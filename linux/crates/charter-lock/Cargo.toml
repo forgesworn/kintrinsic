@@ -19,8 +19,12 @@ path = "src/main.rs"
 # "randr" pulls in RandR screen-change events (04-B8): a hotplugged monitor or
 # a resolution change otherwise leaves the lock window its original size,
 # with the new screen area showing the live desktop with no panel at all.
-x11rb = { version = "0.13", default-features = false, features = ["composite", "randr"] }
+# "xkb" and "xtest" break another client's grab through the X server's own
+# Ungrab action (see src/grab_break.rs); same crate, no new dependency.
+x11rb = { version = "0.13", default-features = false, features = ["composite", "randr", "xkb", "xtest"] }
 # Pure-Rust TTF rasterizer for the panel's text (X core fonts render as tiny
 # bitmap `fixed` on modern servers). The DejaVu faces are vendored in assets/
 # (Bitstream Vera license — embedding permitted; see assets/DEJAVU-LICENSE).
 ab_glyph = "0.2"
+# SIGTERM from charterd at an unlock: give the keyboard focus back first.
+libc = "0.2"
