@@ -1,6 +1,6 @@
 {
   "name": "@forgesworn/charter",
-  "version": "0.84.0",
+  "version": "0.85.0",
   "description": "Consumer SDK for Charter — parent-led, libre game account management on Nostr. Pairing storage, NIP-46 bunker rehydrate, and clause evaluator for Charter Phase 1α.",
   "type": "module",
   "main": "./dist/index.js",
