@@ -30,7 +30,7 @@ async-trait = "0.1"
 # CLOCK_BOOTTIME for the monotonic clock (counts across doze/suspend).
 libc = "0.2"
 # OS RNG for NIP-59 wrap keys (bionic getrandom(2) on Android).
-getrandom = "0.2"
+getrandom = "0.3"
 # Wipe the machine secret on drop (S12) — a compiler-fence'd memset the
 # optimiser is not allowed to elide, unlike a hand-rolled loop over a buffer
 # nothing reads afterwards.
