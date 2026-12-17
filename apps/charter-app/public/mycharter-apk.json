@@ -1,10 +1,10 @@
 {
-  "versionName": "0.2.6",
-  "versionCode": 29,
-  "url": "https://nostr.download/674bb9a4c8404ce7592379da0b2615fe88477b36659c5eb5b217aabd5f9bcef2.apk",
-  "urls": ["https://github.com/forgesworn/kintrinsic/releases/download/guardian-v0.2.6/kintrinsic-0.2.6.apk", "https://nostr.download/674bb9a4c8404ce7592379da0b2615fe88477b36659c5eb5b217aabd5f9bcef2.apk"],
-  "apkSha256": "674bb9a4c8404ce7592379da0b2615fe88477b36659c5eb5b217aabd5f9bcef2",
+  "versionName": "0.2.7",
+  "versionCode": 30,
+  "url": "https://nostr.download/1b9a9aa2f2352a4fea635c038d31830355f1690d215cca7f3db5dae10a8b4daf.apk",
+  "urls": ["https://github.com/forgesworn/kintrinsic/releases/download/guardian-v0.2.7/kintrinsic-0.2.7.apk", "https://nostr.download/1b9a9aa2f2352a4fea635c038d31830355f1690d215cca7f3db5dae10a8b4daf.apk"],
+  "apkSha256": "1b9a9aa2f2352a4fea635c038d31830355f1690d215cca7f3db5dae10a8b4daf",
   "certSha256": "4a783a3e2c087906bf29d4d5002b546705fa50f9d8344ec5dad088e4740cfcdc",
-  "sizeBytes": 13050927,
-  "builtAt": "2026-12-07T13:30:12Z"
+  "sizeBytes": 13095983,
+  "builtAt": "2026-12-17T14:25:47Z"
 }

@@ -4,33 +4,33 @@ Hash: SHA512
 Architectures: amd64
 Codename: stable
 Components: main
-Date: Fri, 06 Nov 2026 14:07:26 +0000
+Date: Thu, 17 Dec 2026 15:38:23 +0000
 Description: Kintrinsic Linux warden (charterd) — official releases
 Label: Kintrinsic
 Origin: Kintrinsic
 Suite: stable
 MD5Sum:
- 893f1c840008c511f3d6524a3fb95575             1305 main/binary-amd64/Packages
+ 3b678b05598ddd635cde328edeaa11cd             1305 main/binary-amd64/Packages
  8f32e7709347f529e458075eb07f0ce6               89 main/binary-amd64/Release
 SHA256:
- ce0c6b0ad4b135886d3bdbce81fc66b5f37e633f7469edfc21ecab002c1183b5             1305 main/binary-amd64/Packages
+ 2eaa746acc320029274694c4ae7eaf3fa4b9d89aaae70819633be5eaee83190b             1305 main/binary-amd64/Packages
  cdfdafd1b2049d40c735389f8ab6c7718c9ae2f7e3dc2f119e5192f6a2d1452e               89 main/binary-amd64/Release
 SHA512:
- c856e97f149b1da51714899ad1ee236a887dbfdc0fbb9150bb0b1dce1810801395a7de1b68ba66e8bf31543548d0808873e7dfee115c1b6d8047c0b9ce7bf957             1305 main/binary-amd64/Packages
+ d5ee0590e70e91cc0ab637ad68864883d39947b1eefd077d7c0f173e1675fa9e9e56f09b69b98e55971049291e182c485bfb7ba572f413ebe52fb148efa06e93             1305 main/binary-amd64/Packages
  c5a890de50b9cfdfe420bf40742d514a654d250355a56cfbe77470352f3f2ebd0845f45bd88799c8cf8f07d3c278749bfcfeac3b328d7357cb13ccfdb4f9a89b               89 main/binary-amd64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEE842ZYwlQjENL1KL2hTX2WG5QToAFAmrt3x4ACgkQhTX2WG5Q
-ToA1Cw/8CMftMRVaF93Mv8930qQRURB5YqwaekhiZB+Y9Z5+PB6Zg7b4lk6Z/187
-XfzTshTwMqDtOHJy45TFlxS8BdXRvYyVBzAO39gPdQLkAKI94vkft/jKm7xVTamj
-us1jxPZ7tRzQfKkYiJM7JKsQhIAkPeSI3HDVKziQ2d0a51wwrpr2XcPxnXpBr58D
-PnVA5QNE9cmtuMdCHudGGcfhxknJulfiQu+z/yJuNNTFIFm8UedzyVCEPQ6s8IFy
-3el266/zIGPnRAM+2QahEK2DNMsSW6UHQs/1OO6Pvjl2q066FanvjvnjzuKBkTkp
-VllVinTWsKf1hzEoQmw3G5DWZi0dlZmQM/b14J9Pzq06fuh2qBgrkL4+aX2WjX6h
-wr192pC+IWmYVfAkpfmZSZuDgYD85uptPjTvbMa5yxbZqjAK8Z+aQCtmuuuoHO8B
-xTCFzcdrINr/p1ChykuW0CWIaLNs4dwaDzHkP1LOzPP5kfjVMVYO9fmLMVhA/T5L
-s3LmP6QbpJhiV8Xe/2eoV0q2NSKKitLjaW939c8DbWxbIyfkAndJVLsftPBG12N1
-arKWSPKgFb8FbhN8/nZWVgv/p/cq9khixTdk62p0lpyB553AkjAcF8/yROWRB3tc
-tsBW26voKk8W/LpSjpvRFphqwoYK6L/3V4Bdi6NOLbVQ8V7bUys=
-=zoBA
+iQIzBAEBCgAdFiEE842ZYwlQjENL1KL2hTX2WG5QToAFAmskAe8ACgkQhTX2WG5Q
+ToBEKw/8CmzjfIf9bX88AqRu6+ZyDWAuVzQyiQdnlkV6UAyjVOFQcRM5B8roWld6
+pW5HMj8yWUAC4+s/rRcWI8F40UuYQWm4kgMzih/f5OeUtH2LGJNkGmbF5W8vjJ+k
+1zt78L1VtNIVt8QzCGJZ1WaevuuUbueVj0Mhh4qPEs+togU1u5jFH7VM8yP4XisF
+TjJGbvsV0v3IXf5kJypTlwavV6rYuwk5qCrhFeGEAxfXSN+lCijNkVQAZIMVtr1W
+02ZmfPgEYIQI21CO7bL5dJzfHy1F9pF+S9mYIdZW7LEFH7VSwCrVRREMM1AK1IkJ
+2RFn071pHIIZJK3v+NZ/ffVyhrMaZFykzubnT5U9CkzAFCnoyA7jnqEgfOyntrDb
+Lr07s1BPC8S9KsqPbtN2EwAdLN4Nvmthv3+A/kFEx1FeG/5oo4iGcs4p9czRUlu8
+YTmKpyLEW1Ar2Io9Nb8HTzsRN3KPY2OEiaEzmiUzkB798gMQGPRnTbtte/b/obD1
+7kQWtCoK/DSPCdKOFLdEmoB8EIFRiGJbkTA7yjKMsXMr5kiqOhiVPcNjYHtXBqb6
+nnHyFXDNA7bN/KF6bFpOJcA4J59GNiTSOssFo3WK0HKp2vnGbvWxRdC+r1OIXlxB
+LmpsRHHx/Mmetul5+u9zvYxhGRY3s56fmtMo+5wGlHCkzBzV6jo=
+=PNH9
 -----END PGP SIGNATURE-----

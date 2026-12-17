@@ -1,10 +1,10 @@
 {
   "pool": [
     {
-      "filename": "pool/main/k/kintrinsic/kintrinsic_0.8.3_amd64.deb",
-      "url": "https://github.com/forgesworn/kintrinsic/releases/download/linux-v0.8.3/kintrinsic_0.8.3_amd64.deb",
-      "sha256": "a12fdbd8a46d0c895d8c02443b1416092033df5f503005a788637510b6fe8891",
-      "sizeBytes": 13237484
+      "filename": "pool/main/k/kintrinsic/kintrinsic_0.8.4_amd64.deb",
+      "url": "https://github.com/forgesworn/kintrinsic/releases/download/linux-v0.8.4/kintrinsic_0.8.4_amd64.deb",
+      "sha256": "3fcf2ad9bb24c89963181a7e2d8f820e0c4ff0bd3f443bb3ae73240a2ebb14f2",
+      "sizeBytes": 13837304
     }
   ]
 }

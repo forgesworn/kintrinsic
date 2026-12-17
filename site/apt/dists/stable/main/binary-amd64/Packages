@@ -1,19 +1,19 @@
 Package: kintrinsic
-Version: 0.8.3
+Version: 0.8.4
 Architecture: amd64
 Maintainer: Forgesworn
-Installed-Size: 54857
+Installed-Size: 56851
 Depends: systemd, dbus, policykit-1, zenity, qrencode, libwebkit2gtk-4.1-0, x11-utils, fapolicyd, util-linux
 Recommends: flatpak
 Suggests: chromium | chromium-browser | google-chrome-stable
 Conflicts: charter
 Replaces: charter
 Provides: charter
-Filename: pool/main/k/kintrinsic/kintrinsic_0.8.3_amd64.deb
-Size: 13237484
-MD5sum: 3d9cd15068244af45cec46be3fa0c241
-SHA1: c66fcf20bc7242e0753f828106d7614c70200d7a
-SHA256: a12fdbd8a46d0c895d8c02443b1416092033df5f503005a788637510b6fe8891
+Filename: pool/main/k/kintrinsic/kintrinsic_0.8.4_amd64.deb
+Size: 13837304
+MD5sum: f4e48b0a0c0754afd4c383f4180ee44b
+SHA1: e69144c2af07d8e0ad244574eecaa86f4d495371
+SHA256: 3fcf2ad9bb24c89963181a7e2d8f820e0c4ff0bd3f443bb3ae73240a2ebb14f2
 Section: admin
 Priority: optional
 Homepage: https://kintrinsic.app

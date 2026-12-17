@@ -1,10 +1,10 @@
 {
-  "versionName": "0.8.1",
-  "versionCode": 57,
-  "url": "https://nostr.download/04f72047b5ff029b4634dc4a13dfcc6eb484b8d69cd569e8cd5178654e9d951b.apk",
-  "urls": ["https://github.com/forgesworn/kintrinsic/releases/download/ward-v0.8.1/kintrinsic-ward-0.8.1.apk", "https://nostr.download/04f72047b5ff029b4634dc4a13dfcc6eb484b8d69cd569e8cd5178654e9d951b.apk"],
-  "apkSha256": "04f72047b5ff029b4634dc4a13dfcc6eb484b8d69cd569e8cd5178654e9d951b",
+  "versionName": "0.8.2",
+  "versionCode": 58,
+  "url": "https://nostr.download/c7371c6b38ab8a0c04b3143c14470e3793abac1393031a1fdcb03e6ea694178d.apk",
+  "urls": ["https://github.com/forgesworn/kintrinsic/releases/download/ward-v0.8.2/kintrinsic-ward-0.8.2.apk", "https://nostr.download/c7371c6b38ab8a0c04b3143c14470e3793abac1393031a1fdcb03e6ea694178d.apk"],
+  "apkSha256": "c7371c6b38ab8a0c04b3143c14470e3793abac1393031a1fdcb03e6ea694178d",
   "certSha256": "4a783a3e2c087906bf29d4d5002b546705fa50f9d8344ec5dad088e4740cfcdc",
-  "sizeBytes": 30746623,
-  "builtAt": "2026-11-16T08:14:12Z"
+  "sizeBytes": 31713279,
+  "builtAt": "2026-12-17T14:26:45Z"
 }

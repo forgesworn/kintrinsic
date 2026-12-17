@@ -1,20 +1,20 @@
 {
   "android": {
-    "version": "0.2.6",
-    "url": "https://github.com/forgesworn/kintrinsic/releases/download/guardian-v0.2.6/kintrinsic-0.2.6.apk",
-    "sha256": "674bb9a4c8404ce7592379da0b2615fe88477b36659c5eb5b217aabd5f9bcef2",
-    "mirror": "https://nostr.download/674bb9a4c8404ce7592379da0b2615fe88477b36659c5eb5b217aabd5f9bcef2.apk"
+    "version": "0.2.7",
+    "url": "https://github.com/forgesworn/kintrinsic/releases/download/guardian-v0.2.7/kintrinsic-0.2.7.apk",
+    "sha256": "1b9a9aa2f2352a4fea635c038d31830355f1690d215cca7f3db5dae10a8b4daf",
+    "mirror": "https://nostr.download/1b9a9aa2f2352a4fea635c038d31830355f1690d215cca7f3db5dae10a8b4daf.apk"
   },
   "ward": {
-    "version": "0.8.1",
-    "url": "https://github.com/forgesworn/kintrinsic/releases/download/ward-v0.8.1/kintrinsic-ward-0.8.1.apk",
-    "sha256": "04f72047b5ff029b4634dc4a13dfcc6eb484b8d69cd569e8cd5178654e9d951b",
-    "mirror": "https://nostr.download/04f72047b5ff029b4634dc4a13dfcc6eb484b8d69cd569e8cd5178654e9d951b.apk"
+    "version": "0.8.2",
+    "url": "https://github.com/forgesworn/kintrinsic/releases/download/ward-v0.8.2/kintrinsic-ward-0.8.2.apk",
+    "sha256": "c7371c6b38ab8a0c04b3143c14470e3793abac1393031a1fdcb03e6ea694178d",
+    "mirror": "https://nostr.download/c7371c6b38ab8a0c04b3143c14470e3793abac1393031a1fdcb03e6ea694178d.apk"
   },
   "linux": {
-    "version": "0.8.3",
-    "url": "https://github.com/forgesworn/kintrinsic/releases/download/linux-v0.8.3/kintrinsic_0.8.3_amd64.deb",
-    "sha256": "a12fdbd8a46d0c895d8c02443b1416092033df5f503005a788637510b6fe8891",
-    "mirror": "https://nostr.download/a12fdbd8a46d0c895d8c02443b1416092033df5f503005a788637510b6fe8891.deb"
+    "version": "0.8.4",
+    "url": "https://github.com/forgesworn/kintrinsic/releases/download/linux-v0.8.4/kintrinsic_0.8.4_amd64.deb",
+    "sha256": "3fcf2ad9bb24c89963181a7e2d8f820e0c4ff0bd3f443bb3ae73240a2ebb14f2",
+    "mirror": "https://nostr.download/3fcf2ad9bb24c89963181a7e2d8f820e0c4ff0bd3f443bb3ae73240a2ebb14f2.deb"
   }
 }
