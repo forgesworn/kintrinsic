@@ -30,7 +30,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sy
 # tests ONLY; dev-deps never reach the release .so.
 charter-verify = { path = "../../core/crates/charter-verify", features = ["mock"] }
 charter-sys = { path = "../../core/crates/charter-sys", features = ["mock"] }
-getrandom = "0.2"
+getrandom = "0.3"
 
 # Standalone workspace while core/ stays a sibling; joins nothing.
 [workspace]
