@@ -1,17 +1,7 @@
 import { useEffect, useRef, useCallback, useState } from "react";
-import jsQR from "jsqr";
+import { start, type Camera } from "@forgesworn/qr/camera";
 
-/**
- * Live QR scanner: native getUserMedia + jsQR frame decoding, ported from
- * signet-app's proven component (the "works quite well" one). Differences:
- * - `onScan` returns a boolean — `false` means "that QR wasn't ours", and the
- *   camera KEEPS scanning instead of freezing on a stray code.
- * - Styled with Kintrinsic tokens.
- *
- * Zoom is progressive enhancement: cameras that expose a hardware `zoom`
- * capability get optical zoom (most Android); everyone else gets a digital
- * center-crop zoom so a small laptop-screen QR still fills the frame.
- */
+// Use hardware zoom when available and a centre crop otherwise.
 
 interface Props {
   onScan: (data: string) => boolean;
@@ -60,10 +50,8 @@ export function nextZoom(
 
 export function QRScanner({ onScan, active }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
+  const cameraRef = useRef<Camera | null>(null);
   const trackRef = useRef<MediaStreamTrack | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const doneRef = useRef(false);
   const onScanRef = useRef(onScan);
   const [error, setError] = useState<string | null>(null);
@@ -77,14 +65,8 @@ export function QRScanner({ onScan, active }: Props) {
   onScanRef.current = onScan;
 
   const stopCamera = useCallback(() => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
+    cameraRef.current?.stop();
+    cameraRef.current = null;
     trackRef.current = null;
     if (videoRef.current) {
       videoRef.current.srcObject = null;
@@ -147,22 +129,21 @@ export function QRScanner({ onScan, active }: Props) {
     let mounted = true;
     doneRef.current = false;
 
-    async function start() {
-      try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error("no mediaDevices");
-        }
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: VIDEO_CONSTRAINTS,
-          audio: false,
-        });
-
-        if (!mounted) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        streamRef.current = stream;
-
+    const video = videoRef.current;
+    if (!video) return;
+    cameraRef.current = start(video, (text) => {
+      if (text && !doneRef.current && onScanRef.current(text)) {
+        doneRef.current = true;
+        stopCamera();
+      }
+    }, {
+      video: VIDEO_CONSTRAINTS,
+      interval: 150,
+      region: (source) => scanSourceRect(source.videoWidth, source.videoHeight, hardwareZoomRef.current ? 1 : zoomRef.current),
+      onError: () => {
+        if (mounted) setError("Couldn't open the camera. Check the browser's camera permission, or type the code below instead.");
+      },
+      onStream: (stream) => {
         const track = stream.getVideoTracks()[0] ?? null;
         trackRef.current = track;
         const caps = track?.getCapabilities?.() as Record<string, unknown> | undefined;
@@ -189,58 +170,8 @@ export function QRScanner({ onScan, active }: Props) {
           zoomRef.current = start;
           setZoom(start);
         }
-
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        await video.play();
-
-        scanFrame();
-      } catch {
-        if (mounted) setError("Couldn't open the camera. Check the browser's camera permission, or type the code below instead.");
-      }
-    }
-
-    function scanFrame() {
-      if (!mounted || doneRef.current) return;
-
-      const video = videoRef.current;
-      const canvas = canvasRef.current;
-      if (!video || !canvas || video.readyState < video.HAVE_ENOUGH_DATA) {
-        timerRef.current = setTimeout(scanFrame, 250);
-        return;
-      }
-
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) {
-        timerRef.current = setTimeout(scanFrame, 250);
-        return;
-      }
-
-      const digitalZoom = hardwareZoomRef.current ? 1 : zoomRef.current;
-      const source = scanSourceRect(video.videoWidth, video.videoHeight, digitalZoom);
-      ctx.drawImage(video, source.sx, source.sy, source.sw, source.sh, 0, 0, canvas.width, canvas.height);
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const result = jsQR(imageData.data, imageData.width, imageData.height, {
-        inversionAttempts: "attemptBoth",
-      });
-
-      if (result?.data && !doneRef.current) {
-        // Only stop on a code the caller accepts — a stray QR keeps scanning.
-        if (onScanRef.current(result.data)) {
-          doneRef.current = true;
-          stopCamera();
-          return;
-        }
-      }
-
-      // Scan several times per second so small laptop-screen QRs lock quickly.
-      timerRef.current = setTimeout(scanFrame, 150);
-    }
-
-    start();
+      },
+    });
     return () => {
       mounted = false;
       stopCamera();
@@ -374,7 +305,6 @@ export function QRScanner({ onScan, active }: Props) {
           </span>
         </div>
       )}
-      <canvas ref={canvasRef} style={{ display: "none" }} />
     </div>
   );
 }
