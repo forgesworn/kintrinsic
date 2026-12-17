@@ -14,7 +14,7 @@ export interface QrDataUrlOptions {
 
 /**
  * A PNG data URL of `text` as a black-on-white QR code, drawn by
- * @forgesworn/qr. Encoder only: QRScanner still decodes with jsQR.
+ * @forgesworn/qr.
  * Throws if the text does not fit a QR code or there is no 2D canvas.
  */
 export function qrDataUrl(
