@@ -242,8 +242,12 @@ function parseArgs(argv) {
   return args;
 }
 
-/** Newest apksigner under $ANDROID_HOME/build-tools (mirrors lib.sh's
- * _android_apksigner). */
+/** The build-tools whose apksigner output the parsers were verified against.
+ * Keep equal to lib.sh's ANDROID_BUILD_TOOLS_PIN. */
+const ANDROID_BUILD_TOOLS_PIN = "36.0.0";
+
+/** The pinned apksigner under $ANDROID_HOME/build-tools when installed, else
+ * the newest (mirrors lib.sh's _android_apksigner). */
 function findApksigner() {
   return findBuildTool("apksigner");
 }
@@ -252,6 +256,8 @@ function findBuildTool(tool) {
   const home = process.env.ANDROID_HOME;
   if (!home) throw new Error(`ANDROID_HOME is not set — needed to locate ${tool} for --from-draft`);
   const buildToolsDir = join(home, "build-tools");
+  const pinned = join(buildToolsDir, ANDROID_BUILD_TOOLS_PIN, tool);
+  if (existsSync(pinned)) return pinned;
   let versions;
   try {
     versions = readdirSync(buildToolsDir);
