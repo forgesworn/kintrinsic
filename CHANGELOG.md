@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.86.0 (2026-12-23)
+
+### Features
+
+- use ForgeSworn QR for the guardian and family screens
+
+### Bug Fixes
+
+- read APK signers with the pinned build-tools when publishing a draft (release)
+
+
+
 ## 0.85.0 (2026-12-17)
 
 ### Features
